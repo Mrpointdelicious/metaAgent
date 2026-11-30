@@ -4,6 +4,8 @@
 """
 
 import asyncio
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -37,3 +39,59 @@ def test_15043_direct_and_proxy_prefixes():
     assert normalize_artifact_url(settings, BASE) == DIRECT
     assert normalize_artifact_url(settings, DIRECT + "?access_grant=old") == DIRECT + "?access_grant=old"
     assert normalize_artifact_url(settings, DIRECT.replace(":15043", ":9443")) == BASE.replace(":15043", ":9443")
+
+
+def test_assessment_report_url_is_readable_from_a_non_15043_origin():
+    """Assessment shares the IReGo artifact ref, but its PublicBaseUrl may be
+    localhost/LAN rather than the production 15043 proxy. The history relay
+    must keep the original grant server-side and expose a stable ref."""
+    ref = "irego_scope_v2_" + "c" * 64
+    grant = "patient_artifact_v2.assessment." + "d" * 43
+    local = (
+        "http://10.98.219.185:5043/api/ai/patients/report-artifacts/"
+        f"{ref}/content?access_grant={grant}"
+    )
+    turn = report_turn("生成量表报表", "[Cweb]" + local, 100)
+    assert grant not in turn["assistant"]
+    assert turn["report_bindings"] == {ref: grant}
+
+    rows = [{"id": "c:1", "conversation_id": "c", "answer": turn["assistant"],
+             "report_bindings": turn["report_bindings"]}]
+
+    client = SimpleNamespace(read_report_image=AsyncMock(return_value=b"png"))
+    scope = object()
+    assert asyncio.run(read_history_image(rows, ref, "c:1", scope, client, "c")) == b"png"
+    client.read_report_image.assert_awaited_once_with(ref, grant, scope, "c")
+
+    historical_images(rows, lambda url: url)
+    assert rows[0]["answer"] == (
+        "[Cweb]http://10.98.219.185:5043/api/ai/patients/report-artifacts/"
+        f"{ref}/content"
+    )
+    assert rows[0]["report_artifacts"] == [ref]
+
+
+def test_chatpage_adapter_matches_assessment_urls_on_any_host():
+    """The browser adapter must not pin 192.168.8.160:15043: assessment was
+    verified against a LAN/localhost PublicBaseUrl and silently fell back to
+    the five-minute grant when the host did not match."""
+    path = Path(__file__).resolve().parents[1] / "scripts" / "chatpage" / "report-history.js"
+    line = next(line for line in path.read_text(encoding="utf-8").splitlines()
+                if "const images =" in line)
+    pattern = line.split("const images = /", 1)[1].rsplit("/g;", 1)[0]
+    assert "192.168.8.160:15043" not in pattern
+
+    regex = re.compile(pattern)
+    ref = "irego_scope_v2_" + "e" * 64
+    grant = "patient_artifact_v2.assessment." + "f" * 43
+    path = f"/ai/patients/report-artifacts/{ref}/content?access_grant={grant}"
+    urls = (
+        f"http://10.98.219.185:5043/api{path}",
+        f"http://127.0.0.1:15044/api{path}",
+        f"http://192.168.8.160:15043/aiwebapi{path}",
+        f"https://reports.example.test/api{path}",
+    )
+    for url in urls:
+        match = regex.search(url)
+        assert match is not None, url
+        assert match.group(1) == ref

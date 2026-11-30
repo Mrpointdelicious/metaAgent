@@ -4,14 +4,22 @@
   const pages = [];
   let lastViewer = "";
   let sequence = 0;
-  const images = /https?:\/\/192\.168\.8\.160:15043\/(?:api|aiwebapi)\/ai\/patients\/report-artifacts\/(irego_scope_v2_[0-9a-f]{64})\/content(?:\?[^\s<>\[\]()"'\\]*)?/g;
+  // Any report origin/proxy prefix. The backend re-reads the image by
+  // artifact_ref through the original grant, so the host in the saved URL
+  // only identifies the artifact; it must not pin one deployment address.
+  const images = /https?:\/\/[^\s/]+(?:\/[\w.-]+)*\/ai\/patients\/report-artifacts\/(irego_scope_v2_[0-9a-f]{64})\/content(?:\?[^\s<>\[\]()"'\\]*)?/g;
   const relay = "/chatPage/_report-history/messages";
+
+  const agent = /^http:\/\/(?:127\.0\.0\.1|localhost|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}):5080$/;
+  const knownAgent = (origin) => origin === "http://114.80.41.254:8084" || agent.test(origin);
+  const isAgent = (url) => url.pathname === "/v1/messages" &&
+    (url.origin === location.origin || knownAgent(url.origin));
 
   function history(source, options) {
     const original = new URL(source, location.href);
-    const localAgent = original.origin === "http://192.168.8.160:5080" && original.pathname === "/v1/messages";
-    const siteAgent = original.origin === location.origin && original.pathname === "/api2/messages";
-    if (localAgent || siteAgent) {
+    const siteAgent = original.origin === location.origin &&
+                      ["/api2/messages", "/v1/messages"].includes(original.pathname);
+    if (isAgent(original) || siteAgent) {
       const target = new URL(relay, location.origin);
       target.search = original.search;
       return fetch(target, {...options, mode: "same-origin", redirect: "error", cache: "no-store"});
@@ -26,11 +34,10 @@
 
   function prepare(body, source, token) {
     const request = new URL(source, location.href);
-    const ownProxy = request.origin === location.origin && ["/api2/messages", relay].includes(request.pathname);
-    const knownAgent = ["http://192.168.8.160:5080", "http://114.80.41.254:8084"].includes(request.origin)
-                      && request.pathname === "/v1/messages";
+    const ownProxy = request.origin === location.origin &&
+                     ["/api2/messages", "/v1/messages", relay].includes(request.pathname);
     const cid = request.searchParams.get("conversation_id");
-    if ((!ownProxy && !knownAgent) || !token || !cid || !Array.isArray(body.data)) return body;
+    if ((!ownProxy && !isAgent(request)) || !token || !cid || !Array.isArray(body.data)) return body;
     const viewer = request.searchParams.get("user") + "\n" + token;
     if (lastViewer !== viewer) pages.length = 0;
     lastViewer = viewer;
