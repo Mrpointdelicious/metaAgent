@@ -237,7 +237,8 @@ def test_adapter_replaces_revisions_preserves_gaps_and_does_not_dispatch_actions
     assert frames[-1]["event"] == "message_end"
 
 
-def test_adapter_respects_explicit_replacement_without_goal_ids():
+@pytest.mark.parametrize("revision_goal", [None, "revised-goal"])
+def test_adapter_repeated_revisions_of_the_same_original_answer(revision_goal):
     record = RunRecord(
         run_id="run_sample",
         request_id="request",
@@ -246,9 +247,10 @@ def test_adapter_respects_explicit_replacement_without_goal_ids():
         conversation_id="conversation",
         status="succeeded",
     )
-    for seq, event_id, body in [
-        (1, "old", {"text": "旧回答"}),
-        (2, "new", {"text": "替换后的回答", "revision": 2, "replaces": "old"}),
+    for seq, event_id, goal_id, text, replaces in [
+        (1, "original", None, "旧回答", None),
+        (2, "revision1", revision_goal, "中间稿", "original"),
+        (3, "revision2", None, "最终稿", "original"),
     ]:
         record.events.append(
             OutboundEvent(
@@ -257,11 +259,12 @@ def test_adapter_respects_explicit_replacement_without_goal_ids():
                 run_id=record.run_id,
                 conversation_id=record.conversation_id,
                 seq=seq,
+                goal_id=goal_id,
                 type="answer_part",
-                payload=body,
+                payload={"text": text, "revision": seq, "replaces": replaces},
             )
         )
-    assert DifyEventAdapter().message(record)["answer"] == "替换后的回答"
+    assert DifyEventAdapter().message(record)["answer"] == "最终稿"
 
 
 def test_compat_stream_disconnect_cancels_the_original_application_run():
