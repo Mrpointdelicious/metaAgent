@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 
 import httpx
@@ -20,6 +21,7 @@ from meta_agent.contracts import DomainError
 from meta_agent.domains.routing import route_from_inputs
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 from tests.helpers.runtime import answers, runtime
 from tests.helpers.settings import AppTestSettings
 from tests.test_single_agent import ScriptedModel
@@ -58,6 +60,46 @@ def request(query, pos="大厅", cid="", *, rid=None, scope=None, **inputs):
         raw_inputs={"pos": pos, **inputs},
         protocol="dify",
     )
+
+
+def clinical_scope(
+    *,
+    consultation_id="consult-1",
+    patientphone="13000000002",
+    requesterphone="13000000001",
+    patient_ref="patient_scope_v2_synthetic",
+    encounter_summary="",
+    tenant="tenant",
+    user="actor",
+    client_id="primary",
+):
+    """临床能力必须来自可信授权：就诊号、患者引用与业务手机号一并绑定。"""
+    scope = TrustedScope(tenant, user, role="clinician", consultation_id=consultation_id)
+    grant = ResourceGrant(
+        tenant_id=tenant,
+        user=user,
+        role="clinician",
+        client_id=client_id,
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset(
+            {
+                "clinical.record",
+                "clinical.order",
+                "clinical.prescription",
+                "clinical.scale",
+                "clinical.invite",
+                "clinical.end",
+                "clinical.summary",
+                "clinical.analysis",
+            }
+        ),
+        consultation_id=consultation_id,
+        patient_ref=patient_ref,
+        patient_phone=patientphone,
+        requester_phone=requesterphone,
+        encounter_summary=encounter_summary,
+    )
+    return replace(scope, resource_grant=grant)
 
 
 @pytest.mark.parametrize(
@@ -254,7 +296,9 @@ def test_prescription_selection_is_limited_to_this_consultation_candidates(chose
             activate(
                 container, [category(), "开始问诊", category("处方配置"), f"选择添加[{chosen}]"]
             )
-            first = await app.execute(request("进入", "问诊房间"))
+            # 处方写入草稿属于临床能力：同一就诊的可信授权才能保住同一个私有会话。
+            scope = clinical_scope()
+            first = await app.execute(request("进入", "问诊房间", scope=scope))
             memory = first.context.memory
             memory.set_variable("prescription_ids", [71])
             memory.set_variable("prescription_names", ["合成处方"])
@@ -262,7 +306,7 @@ def test_prescription_selection_is_limited_to_this_consultation_candidates(chose
                 first.context.scope.thread_id(first.record.conversation_id), memory
             )
             selected = await app.execute(
-                request("选第一个", "问诊房间", first.record.conversation_id)
+                request("选第一个", "问诊房间", first.record.conversation_id, scope=scope)
             )
             assert selected.record.status == expected
             if expected == "succeeded":
@@ -384,6 +428,7 @@ def test_real_clinical_handlers_emit_frontend_events_with_synthetic_http(
                     request(
                         "本轮请求",
                         "问诊房间",
+                        scope=clinical_scope(),
                         patientphone="13000000002",
                         requesterphone="13000000001",
                     )
@@ -423,7 +468,12 @@ def test_dify_delivers_validated_scene_command_once_and_never_replays(mode):
     from tests.helpers.runtime import Backend, scene_response
     from tests.test_single_agent import tool_call
 
-    settings = AppTestSettings(service_bearer_token="primary", scene_actions_enabled=True)
+    settings = AppTestSettings(
+        service_bearer_token="primary",
+        scene_actions_enabled=True,
+        # 问诊房间的临床会话只允许交付服务端已发布为公共操作的点位。
+        public_scene_controls={"space": {7: frozenset({"[ClickPoint:]0"})}},
+    )
     with TestClient(create_app(settings)) as client:
         container = client.app.state.container
         backend = Backend()
@@ -482,16 +532,22 @@ def test_clinical_target_changes_keep_private_history_separate():
                 container, [category(), "第一位患者私有内容", category(), "第二位患者"]
             )
             app = container.application
-            scope = TrustedScope("tenant", "doctor", role="clinician")
+            # 患者目标由就诊授权绑定：换目标就必须换授权范围，不能沿用旧会话。
+            first_scope = clinical_scope(
+                patientphone="13000000001", patient_ref="patient_scope_v2_first"
+            )
+            second_scope = clinical_scope(
+                patientphone="13000000002", patient_ref="patient_scope_v2_second"
+            )
             first = await app.execute(
-                request("第一位", "问诊房间", scope=scope, patientphone="13000000001")
+                request("第一位", "问诊房间", scope=first_scope, patientphone="13000000001")
             )
             second = await app.execute(
                 request(
                     "第二位",
                     "问诊房间",
                     first.record.conversation_id,
-                    scope=scope,
+                    scope=second_scope,
                     patientphone="13000000002",
                 )
             )
@@ -504,13 +560,24 @@ def test_clinical_target_changes_keep_private_history_separate():
 
 
 @pytest.mark.parametrize("alias", ["patientphone", "patientPhone", "patient_phone"])
-def test_dify_clinical_lookup_works_without_installing_a_new_identity_provider(alias):
+def test_dify_clinical_lookup_works_without_installing_a_new_identity_provider(alias, monkeypatch):
     from meta_agent.flows.consultation_room import medical_record as mr
 
-    settings = AppTestSettings(service_bearer_token="primary")
+    grant = clinical_scope(
+        tenant="default", user="doctor", encounter_summary="授权摘要：合成病情"
+    ).resource_grant
+
+    async def verified(scope, token, settings):
+        # 模拟可信业务授权方：手机号与本次就诊摘要来自授权，不是客户端自报。
+        return replace(scope, resource_grant=grant)
+
+    monkeypatch.setattr("meta_agent.api.routes.verify_resource", verified)
+
+    # 前端历史页只带 user/role，不带就诊授权；按 owner_key 限定可见范围。
+    settings = AppTestSettings(service_bearer_token="primary", history_scope_relaxed=True)
     with TestClient(create_app(settings)) as client:
         container = client.app.state.container
-        activate(
+        model = activate(
             container, [category("医嘱填写"), "主诉：合成主诉\n诊断：合成诊断\n处理：合成建议"]
         )
         calls = []
@@ -539,6 +606,8 @@ def test_dify_clinical_lookup_works_without_installing_a_new_identity_provider(a
                     "pos": "问诊房间",
                     alias: "13000000002",
                     "requesterphone": "13000000001",
+                    "consultation_id": "consult-1",
+                    "resource_context_token": "synthetic-resource-proof",
                 },
             },
         )
@@ -551,11 +620,10 @@ def test_dify_clinical_lookup_works_without_installing_a_new_identity_provider(a
             and r.url.params["Phone"] == "13000000002"
             for r in calls
         )
-        assert any(
-            r.url.path == httpx.URL(mr.CHAT_RECORDS_URL).path
-            and r.url.params["phone"] == "13000000001"
-            for r in calls
-        )
+        # 新契约：医嘱链路不再按客户端自报手机号读 chat-records，
+        # 院内对话只能来自可信授权绑定的本次就诊摘要。
+        assert not any(r.url.path == httpx.URL(mr.CHAT_RECORDS_URL).path for r in calls)
+        assert "授权摘要：合成病情" in model.seen[-1]
         params = {"user": "doctor", "role": "clinician", "conversation_id": body["conversation_id"]}
         assert client.get("/v1/messages", headers=headers, params=params).status_code == 200
         params["user"] = "another-doctor"

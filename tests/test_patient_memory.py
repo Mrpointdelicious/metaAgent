@@ -134,7 +134,12 @@ def test_agent_updates_context_and_preserves_medical_history_evidence_and_checkp
             result = memory_results(model.seen[1])[0]
             assert result["memory_id"] == str(items[0].id)
             assert result["status"] == "success"
-            history = await c.repository.conversation(SCOPE.thread_id("c1"))
+            # bind_access_scope() rewrites policy_scope, so history and evidence
+            # are persisted under the bound scope selected for this run, not the
+            # raw scope originally passed to the request.
+            history = await c.repository.conversation(
+                run.context.scope.thread_id(run.record.conversation_id)
+            )
             assert "糖尿病" in json.dumps(history.agent_messages, ensure_ascii=False)
             assert "<patient_response_preferences>" not in json.dumps(history.agent_messages)
             clinical = next(
@@ -142,7 +147,7 @@ def test_agent_updates_context_and_preserves_medical_history_evidence_and_checkp
                 for r in run.record.results.values()
                 if r.outputs.get("tool_name") == "get_patient_consultation"
             )
-            assert await c.repository.evidence(SCOPE.scope_hash, clinical.evidence_ids[0])
+            assert await c.repository.evidence(run.record.scope_key, clinical.evidence_ids[0])
             checkpoint = await c.repository.checkpointer.aget_tuple(
                 {"configurable": {"thread_id": run.record.run_id}}
             )

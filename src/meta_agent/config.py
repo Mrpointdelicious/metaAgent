@@ -309,6 +309,8 @@ class Settings(BaseSettings):
     # 在线医生改为 agent 本地查询（直连 webyun 在线医生列表），不再调用 AI_WebApi 的
     # search_doctors 端点。设为 false 可回滚到 .NET 实现。
     doctors_local_enabled: bool = True
+    # 病历填写时查询对话记录的接口；留空则使用 medical_record.CHAT_RECORDS_URL。
+    chat_records_url: str = ""
     # 仅已主动启用旧共享策略的接入允许患者、医生查询运营数据。
     hospital_ops_open_to_all_roles: bool = False
     hospital_directory_public: bool = False

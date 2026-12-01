@@ -28,6 +28,7 @@ from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
 from meta_agent.domains.chat_history import is_chat_history_query
 from meta_agent.domains.scene_instruction import (
+    is_general_knowledge_question,
     is_knowledge_question,
     is_navigation_question,
 )
@@ -83,13 +84,23 @@ class RoleContextMiddleware(AgentMiddleware):
                 "走廊等路线。"
             )
         if is_knowledge_question(ctx.query) and knowledge_tool:
-            prompt += (
-                "\n本轮用户输入是介绍/说明/功能类问题，请先调用资料检索工具"
-                f"（{knowledge_tool}）检索知识库，不要还没检索就先反问用户或凭通用知识作答；"
-                "检索后再判断信息是否足够。"
-                "涉及楼层、科室、布局、场景、医院环境介绍时，必须选 product 领域"
-                "（场景库 scene_kb），不要选 help。"
-            )
+            # 通用常识（外部地理/高校/通识科普）没有本院锚点，允许直接用通用知识回答，
+            # 不再强制检索本院资料库；其余介绍/说明/功能类问题仍走原来的检索约束。
+            if is_general_knowledge_question(ctx.query):
+                prompt += (
+                    "\n本轮用户输入是通用常识问题（如外部地理、高校、通识科普），"
+                    "与本院布局、设备、服务无关：可直接用通用知识简洁回答，"
+                    "不必检索本院资料库，资料库没有相关信息也不算缺失。"
+                    "回答完即可，不要反问用户身体是否舒服，也不要把话题拐到康复或就诊上。"
+                )
+            else:
+                prompt += (
+                    "\n本轮用户输入是介绍/说明/功能类问题，请先调用资料检索工具"
+                    f"（{knowledge_tool}）检索知识库，不要还没检索就先反问用户或凭通用知识作答；"
+                    "检索后再判断信息是否足够。"
+                    "涉及楼层、科室、布局、场景、医院环境介绍时，必须选 product 领域"
+                    "（场景库 scene_kb），不要选 help。"
+                )
         if is_chat_history_query(ctx.query) and any(t.name == "open_chat_history" for t in tools):
             prompt += (
                 "\n本轮用户输入是打开/查看历史对话记录，请调用打开历史对话记录工具"
@@ -445,13 +456,14 @@ class SingleAgentRuntime:
             ctx, "generate_assessment_single_report"
         ):
             return answer
-        if any(
-            r.outputs.get("tool_name") in self._ASSESSMENT_REPORT_TOOLS
-            and r.status in {"succeeded", "partial"}
-            and r.outputs.get("artifact")
-            for r in ctx.record.results.values()
-        ):
-            return answer
+        for result in ctx.record.results.values():
+            if result.outputs.get("tool_name") not in self._ASSESSMENT_REPORT_TOOLS:
+                continue
+            if result.outputs.get("artifact"):
+                return answer
+            # A definitive failure for the selected record must not trigger a new selection.
+            if result.status not in {"succeeded", "partial"} and not result.retryable:
+                return answer
         try:
             await invoke_tool(ctx, "get_assessment_result_analysis", {"selector": "latest_usable"})
             analysis = next(

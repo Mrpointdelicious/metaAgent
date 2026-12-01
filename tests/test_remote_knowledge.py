@@ -30,6 +30,8 @@ SOURCES = [
         "id": "medical",
         "description": "医学文献",
         "domains": ["health"],
+        # 新契约：非 maxkb 源必须显式授权角色，否则对任何角色都不可见。
+        "roles": ["patient"],
         "url": "https://medical.test/search",
         "token": "medical-token",
     },
@@ -37,6 +39,7 @@ SOURCES = [
         "id": "alternative",
         "description": "另一文献库",
         "domains": ["health"],
+        "roles": ["patient"],
         "url": "https://other.test/find",
         "token_env": "OTHER_KNOWLEDGE_TOKEN",
     },
@@ -45,6 +48,7 @@ SOURCES = [
         "description": "医院说明",
         "domains": ["help", "product"],
         "scoped_domains": ["help", "product"],
+        "roles": ["patient"],
         "url": "https://hospital.test/search",
         "token": "hospital-token",
     },
@@ -64,7 +68,7 @@ def response(status="ok"):
 def context(**overrides):
     ctx = SimpleNamespace(
         settings=Settings(_env_file=None, knowledge_sources=SOURCES, **overrides),
-        scope=SimpleNamespace(space_id="hospital-a", scope_hash="scope"),
+        scope=SimpleNamespace(role="patient", space_id="hospital-a", scope_hash="scope"),
         record=SimpleNamespace(request_id=str(uuid4()), metrics={}),
         repository=Repository(InMemoryStore(), Settings(_env_file=None)),
         emitter=SimpleNamespace(persistence_failed=False),
@@ -87,6 +91,7 @@ def mock_http(monkeypatch, handle):
 def test_tool_exposes_configured_sources_without_connection_or_identity_details():
     ctx = SimpleNamespace(
         settings=Settings(_env_file=None, knowledge_sources=SOURCES),
+        scope=SimpleNamespace(role="patient", space_id="hospital-a"),
         query="查资料",
         frontend_context={},
     )
@@ -202,21 +207,24 @@ def test_provider_failure_does_not_switch_source_or_use_local_corpus(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "args",
+    "args,expected_code",
     [
-        {"query": "q", "scope": {"space_id": "other"}},
-        {"query": "q", "source": "not-configured"},
-        {"query": "q", "domain": "help", "source": "medical"},
+        ({"query": "q", "scope": {"space_id": "other"}}, "invalid_knowledge_request"),
+        ({"query": "q", "source": "not-configured"}, "invalid_knowledge_request"),
+        ({"query": "q", "domain": "help", "source": "medical"}, "knowledge_source_unavailable"),
     ],
 )
-def test_model_cannot_override_scope_or_use_an_unconfigured_source(monkeypatch, args):
+def test_model_cannot_override_scope_or_use_an_unconfigured_source(
+    monkeypatch, args, expected_code
+):
     async def check():
         def no_http(req):
             pytest.fail("Invalid tool input must not call any provider")
 
         mock_http(monkeypatch, no_http)
-        with pytest.raises(DomainError):
+        with pytest.raises(DomainError) as rejected:
             await KnowledgeAdapter().execute(SimpleNamespace(task_id="search"), args, context())
+        assert rejected.value.code == expected_code
 
     asyncio.run(check())
 

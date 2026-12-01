@@ -21,7 +21,7 @@ from meta_agent.contracts import (
 )
 from meta_agent.domains.facts import aware_date, pointer_part
 from meta_agent.domains.patient_identity import FACT_LABELS
-from meta_agent.domains.rehab import RehabAdapter
+from meta_agent.domains.rehab import RehabAdapter, long_lived_report_url
 
 ANALYSIS_ARGS = {"detail_level": "standard", "quality_detail": "summary"}
 REPORT_STATUS = {"success", "available", "partial"}
@@ -246,10 +246,18 @@ class IReGoWorkflow:
             result.evidence_ids.append(fresh.evidence_id)
             report_payload = {**report_payload, "expected_source_snapshot": snapshot}
             report_evidence = await self.adapter.fetch(ctx, endpoint, report_payload)
+            # WebApi 的 expires_at 是 5 分钟签名授权有效期，不是内容有效期。
+            # 投影后的 URL 已改写到匿名长期共享端点，因此不能用它判断链接是否过期；
+            # 但仍需在出图前拒绝后端明确返回已过期签名的结果，与 rehab 报告链保持一致。
+            report_data = report_evidence.payload.get("data")
+            original_expiry = (
+                aware_date(report_data.get("expires_at"))
+                if isinstance(report_data, dict)
+                else None
+            )
             artifact = self._artifact(report_evidence)
             if (
-                artifact["expires_at"] is not None
-                and aware_date(artifact["expires_at"]) <= utcnow()
+                original_expiry is not None and original_expiry <= utcnow()
             ) or not await ctx.backend.artifact_available(artifact["url"]):
                 raise DomainError(
                     "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
@@ -278,10 +286,9 @@ class IReGoWorkflow:
         ref, url = data.get("artifact_ref"), data.get("image_url")
         if not isinstance(ref, str) or not ref or not isinstance(url, str) or not url:
             raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
-        expiry = aware_date(data.get("expires_at"))
         return {
             "artifact_ref": ref,
-            "url": url,
-            "expires_at": expiry.isoformat() if expiry else None,
+            "url": long_lived_report_url(url, ref),
+            "expires_at": None,  # 长期共享链接不受 5 分钟授权过期约束
             "evidence_id": evidence.evidence_id,
         }

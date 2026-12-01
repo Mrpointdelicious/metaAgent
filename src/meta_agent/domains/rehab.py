@@ -4,6 +4,7 @@
 """
 
 from typing import Any, Literal
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -23,6 +24,41 @@ class PatientEnvelope(BaseModel):
     meta: dict[str, Any]
     patient_message: str | None = None
     reason_codes: list[str] = []
+
+
+def long_lived_report_url(image_url: str, artifact_ref: str) -> str:
+    """把 WebApi 的 5 分钟签名报告 URL 改写成匿名长期共享链接。
+
+    WebApi 提供 ``GET /api/ai/shared-reports/{ref}/content``：按内容寻址的 artifact_ref
+    从持久卷读取 PNG，无鉴权、不过期。保留原 URL 的 scheme/host（含反代前缀），只替换
+    路径与查询参数。
+
+    查询串带一个形式上的 ``access_grant`` 占位值：现有前端（AIweb WebImage 与 chatPage
+    relay）依赖 ``access_grant=`` 判断是否为可直连的签名链接；共享端点忽略该参数，
+    因此图片可长期直连显示，同时不触发前端的「已过期」回源分支。
+    """
+    if not isinstance(image_url, str) or not image_url:
+        return image_url
+    parts = urlsplit(image_url)
+    # 后端短期端点是 /api/ai/patients/report-artifacts/{ref}/content，
+    # 长期端点是     /api/ai/shared-reports/{ref}/content。
+    # 两者只差 "ai/patients/report-artifacts" -> "ai/shared-reports" 这一段；
+    # host 后的反代前缀（测试服无、正式服 /aiwebapi）必须原样保留，不能重复拼 /api。
+    # 直接做路径段替换，天然兼容任意前缀：
+    #   /api/ai/patients/report-artifacts/...       -> /api/ai/shared-reports/...
+    #   /aiwebapi/ai/patients/report-artifacts/...  -> /aiwebapi/ai/shared-reports/...
+    marker = "/ai/patients/report-artifacts/"
+    ref_path = f"/ai/shared-reports/{quote(str(artifact_ref), safe='')}/content"
+    idx = parts.path.find(marker)
+    if idx >= 0:
+        prefix = parts.path[:idx].rstrip("/")
+        # 无反代前缀且原 URL 也没 /api 段时，补上后端必需的 /api。
+        if not prefix:
+            prefix = "/api"
+        path = prefix + ref_path
+    else:
+        path = "/api" + ref_path
+    return urlunsplit((parts.scheme, parts.netloc, path, "access_grant=longterm", ""))
 
 
 def object_field(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -330,8 +366,8 @@ class RehabAdapter:
                 )
             result.outputs["artifact"] = {
                 "artifact_ref": ref,
-                "url": url,
-                "expires_at": expiry.isoformat() if expiry else None,
+                "url": long_lived_report_url(url, ref),
+                "expires_at": None,  # 长期共享链接不受 5 分钟授权过期约束
                 "evidence_id": evidence.evidence_id,
             }
             result.message = "报告已生成。"

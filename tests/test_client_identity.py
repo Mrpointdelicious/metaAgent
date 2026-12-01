@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,8 @@ from starlette.requests import Request
 
 from meta_agent.agent.tools import tool_allowed
 from meta_agent.api.security import ClientIdentity, require_service_identity
+from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 from tests.helpers.settings import AppTestSettings
 
 
@@ -64,6 +67,8 @@ def _ctx(client: ClientIdentity) -> SimpleNamespace:
             scene_actions_enabled=False,
             doctors_enabled=True,
             knowledge_backend="maxkb",
+            # AppTestSettings 隔离 .env，需显式模拟测试服已开启的开放口径。
+            hospital_ops_open_to_all_roles=True,
         ),
         scope=SimpleNamespace(has_patient=True, role="patient"),
         record=SimpleNamespace(raw_inputs={}),
@@ -95,6 +100,26 @@ def test_hospital_ops_can_be_restricted_to_operator():
     ctx.settings.hospital_ops_open_to_all_roles = False
     assert tool_allowed(ctx, "query_hospital_operations") is False
     assert tool_allowed(ctx, "query_hospital_directory") is False
-    ctx.scope.role = "operator"
+
+    # 运营角色只能由 backoffice 接入方使用，且必须携带机构资源授权。
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="actor",
+        role="operator",
+        client_id="backoffice",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({"hospital.directory", "hospital.metrics"}),
+        hospital_id=1,
+        sections=frozenset({"all"}),
+    )
+    ctx.client = ClientIdentity("backoffice")
+    ctx.scope = TrustedScope(
+        tenant_id="tenant",
+        end_user_id="actor",
+        role="operator",
+        client_id="backoffice",
+        current_business_id=1,
+        resource_grant=grant,
+    )
     assert tool_allowed(ctx, "query_hospital_operations") is True
     assert tool_allowed(ctx, "query_hospital_directory") is True

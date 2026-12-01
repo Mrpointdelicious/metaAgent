@@ -36,6 +36,8 @@ def corpus(approved=True):
                 "source": "synthetic://manual",
                 "approved": approved,
                 "approved_by": "test-fixture",
+                # A document is only visible to the roles explicitly declared on it.
+                "roles": ["patient"],
                 "sections": [
                     {
                         "section_id": "panel",
@@ -140,7 +142,7 @@ def test_physical_expiry_also_removes_checkpoint():
         async with runtime() as (c, _):
             req = request("查询患者信息")
             run = await c.application.execute(req)
-            namespace = c.repository.namespace("runs", req.scope.scope_hash)
+            namespace = c.repository.namespace("runs", run.record.scope_key)
             item = await c.repository.store.aget(namespace, run.record.run_id)
             await c.repository.store.aput(
                 namespace, run.record.run_id, {**item.value, "expires_at": utcnow().timestamp() - 1}

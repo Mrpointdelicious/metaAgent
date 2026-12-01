@@ -5,6 +5,8 @@
 
 import asyncio
 import json
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +19,8 @@ from meta_agent.flows.ai_realtime_analysis import (
     run_analysis,
     wrap_analysis_event,
 )
+from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 
 
 class Memory:
@@ -45,10 +49,35 @@ class Model:
         return SimpleNamespace(content=self.content)
 
 
+def _clinical_scope() -> TrustedScope:
+    """构造带可信就诊授权的临床范围（ConsultationClient 会按能力校验）。"""
+    scope = TrustedScope(
+        "tenant",
+        "doctor",
+        role="clinician",
+        consultation_id="consult-1",
+        agent_kind="ai_realtime_analysis",
+    )
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="doctor",
+        role="clinician",
+        client_id="primary",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({"clinical.analysis"}),
+        consultation_id="consult-1",
+        patient_ref="patient_scope_v2_synthetic",
+        patient_phone="13000000001",
+        requester_phone="13000000002",
+    )
+    return replace(scope, resource_grant=grant)
+
+
 def make_ctx(inputs=None):
     return SimpleNamespace(
         run_id="r1",
         metrics={},
+        scope=_clinical_scope(),
         memory=Memory(),
         llm_budget=Budget(),
         business_inputs=inputs or {},

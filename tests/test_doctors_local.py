@@ -15,6 +15,8 @@
 """
 
 import asyncio
+import time
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -28,7 +30,9 @@ from meta_agent.medical_tools.adapters.platform.doctors import (
     resolve_local_doctors,
 )
 from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 from meta_agent.tools.ai_webapi import AIWebApiClient, BackendCallError
+from tests.helpers.identity import patient_scope
 from tests.helpers.integration import context
 from tests.helpers.runtime import runtime
 from tests.helpers.settings import AppTestSettings
@@ -474,14 +478,31 @@ def test_local_booking_uses_out_of_room_endpoint():
     asyncio.run(check())
 
 
-def test_doctor_adapter_sends_only_space_id(monkeypatch):
+def test_doctor_adapter_sends_only_space_id():
     """请求人手机号不再透传：/api/users 的可见范围只由 spaceId 决定。"""
 
     async def check():
         async with runtime() as (container, backend):
             _single_doctor(backend)
-            ctx = _doctor_ctx(container, "我想挂号")
-            ctx.business_inputs = {"requesterphone": "15800000005"}
+            # business_inputs 现为只读属性：手机号只能来自可信就诊授权。
+            scope = replace(
+                patient_scope("tenant", "actor", "3799", space_id="space", scene_version=7),
+                consultation_id="consult-1",
+            )
+            grant = ResourceGrant(
+                tenant_id="tenant",
+                user="actor",
+                role="patient",
+                client_id="primary",
+                expires_at=int(time.time()) + 3600,
+                capabilities=frozenset({"clinical.basic"}),
+                consultation_id="consult-1",
+                patient_ref=scope.patient_ref,
+                patient_phone="13000000001",
+                requester_phone="15800000005",
+            )
+            ctx = context(container, "我想挂号", scope=replace(scope, resource_grant=grant))
+            assert ctx.business_inputs["requesterphone"] == "15800000005"
             await invoke_tool(ctx, "search_doctors", {})
             calls = [payload for endpoint, payload in backend.calls if endpoint == "search_doctors"]
             assert calls and calls[0]["spaceId"] == "space", calls

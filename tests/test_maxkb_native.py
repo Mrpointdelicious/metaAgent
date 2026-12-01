@@ -1,12 +1,12 @@
 """
 创建日期：2026-10-27
+更新：对齐 MaxKB live 检索契约（登录 → 实时列库 → hit_test）。
 文件功能：验证MaxKB原生API直连、可信医院范围、发布原文和调用预算。
 """
 
 import asyncio
 import hashlib
 import json
-from pathlib import Path
 
 import httpx
 import pytest
@@ -27,52 +27,17 @@ DOC = "22222222-2222-4222-8222-222222222222"
 PARAGRAPH = "33333333-3333-4333-8333-333333333333"
 SPACE = "医院A"
 SPACE_B = "d23735f8-9ad9-4546-9093-685b1b14592c"
+SHORT_B = "d23735f8"
 TEXT = "电脑端按空格键跳跃，按 Shift 键奔跑。"
+DOC_CODE = "abcdef12"  # document_name 中的 __<hex>__ 片段
+# 库名格式：<归属标志>｜<类型>｜<载体>｜<角色>
+LIBRARY = f"{SPACE}｜操作说明｜MaxKB｜operator"
+MULTI_LIBRARY = f"{SPACE},{SHORT_B}｜操作说明｜MaxKB｜operator"
 
 
 @pytest.fixture
-def source_data(tmp_path, monkeypatch):
-    value = {
-        "schema_version": 2,
-        "routes": [
-            {
-                "knowledge_id": KB,
-                "knowledge_type": "sop_kb",
-                "enabled": True,
-                "scope_kind": "space",
-                "space_id": SPACE,
-                "roles": ["operator"],
-            }
-        ],
-        "strategies": {"sop_kb": {"mode": "blend"}},
-        "documents": {
-            DOC: {
-                "id": DOC,
-                "knowledge_id": KB,
-                "published": True,
-                "roles": ["operator"],
-                "scope_kind": "space",
-                "space_id": SPACE,
-                "knowledge_type": "sop_kb",
-                "code": "manual",
-                "name": "操作说明",
-                "revision_sha256": "a" * 64,
-            }
-        },
-        "paragraphs": {
-            PARAGRAPH: {
-                "document_id": DOC,
-                "knowledge_id": KB,
-                "published": True,
-                "text": TEXT,
-                "title": "键盘操作",
-                "page": 2,
-            }
-        },
-    }
-    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    path = tmp_path / "catalog.json"
-    path.write_bytes(raw)
+def source_data(monkeypatch):
+    # live 模式不再读取 catalog 快照；凭据仍来自可信环境变量。
     monkeypatch.setenv("MAXKB_TEST_USER", "native-user")
     monkeypatch.setenv("MAXKB_TEST_PASSWORD", "native-password")
     return {
@@ -82,17 +47,18 @@ def source_data(tmp_path, monkeypatch):
         "url": "http://maxkb.test:18081/admin/api",
         "domains": ["help"],
         "scoped_domains": ["help"],
+        "roles": ["operator"],
         "maxkb": {
             "username_env": "MAXKB_TEST_USER",
             "password_env": "MAXKB_TEST_PASSWORD",
-            "catalog_path": str(path),
-            "catalog_sha256": hashlib.sha256(raw).hexdigest(),
-            "allowed_space_ids": [SPACE],
+            "allowed_space_ids": [SPACE, SPACE_B],
+            "owner_aliases": {SHORT_B: SPACE_B},
         },
     }
 
 
-def mock_native(monkeypatch, *, mode="ok"):
+def mock_native(monkeypatch, *, mode="ok", libraries=None):
+    """模拟 live 链路：登录、列库、hit_test；任何额外调用都视为违规。"""
     seen = []
 
     def handle(request):
@@ -100,13 +66,26 @@ def mock_native(monkeypatch, *, mode="ok"):
         assert request.url.host == "maxkb.test" and request.url.port == 18081
         assert "bridge" not in str(request.url) and "adapter" not in str(request.url)
         if request.url.path.endswith("/user/login"):
+            assert request.method == "POST"
             assert json.loads(request.content) == {
                 "username": "native-user",
                 "password": "native-password",
             }
             return httpx.Response(200, json={"code": 200, "data": {"token": "native-session"}})
         assert request.headers["Authorization"] == "Bearer native-session"
-        if request.url.path.endswith("/hit_test"):
+        if request.method == "GET" and request.url.path.endswith("/workspace/default/knowledge"):
+            names = libraries if libraries is not None else [LIBRARY]
+            return httpx.Response(
+                200,
+                json={"code": 200, "data": [{"id": KB, "name": name} for name in names]},
+            )
+        if request.method == "POST" and request.url.path.endswith("/hit_test"):
+            assert json.loads(request.content) == {
+                "query_text": "电脑端如何跳跃？",
+                "top_number": 24,
+                "similarity": 0,
+                "search_mode": "blend",
+            }
             if mode == "provider_failure":
                 return httpx.Response(
                     200, json={"code": 500, "message": "do-not-log-provider-secret"}
@@ -119,23 +98,18 @@ def mock_native(monkeypatch, *, mode="ok"):
                 else [
                     {
                         "id": PARAGRAPH,
+                        "knowledge_id": KB,
                         "document_id": DOC,
-                        "is_active": True,
+                        "document_name": f"操作说明__{DOC_CODE}__",
+                        "is_active": mode != "disabled",
                         "content": "changed text" if mode == "changed" else TEXT,
                         "comprehensive_score": 0.9,
+                        "title": "键盘操作",
                     }
                 ]
             )
             return httpx.Response(200, json={"code": 200, "data": rows})
-        if "/paragraph/" in request.url.path:
-            return httpx.Response(
-                200,
-                json={
-                    "code": 200,
-                    "data": {"id": PARAGRAPH, "is_active": mode != "disabled", "content": TEXT},
-                },
-            )
-        return httpx.Response(200, json={"code": 200, "data": {"id": DOC, "is_active": True}})
+        pytest.fail(f"unexpected native request: {request.method} {request.url}")
 
     original = httpx.AsyncClient
     monkeypatch.setattr(
@@ -145,7 +119,7 @@ def mock_native(monkeypatch, *, mode="ok"):
     return seen
 
 
-def invoke(data, **changes):
+def invoke(data, *, role=None, **changes):
     payload = {
         "query": "电脑端如何跳跃？",
         "domain": "help",
@@ -154,18 +128,31 @@ def invoke(data, **changes):
     }
     payload.update(changes)
     return asyncio.run(
-        search(KnowledgeSourceConfig(**data), payload, request_id="native-probe", max_bytes=4096)
+        search(
+            KnowledgeSourceConfig(**data),
+            payload,
+            request_id="native-probe",
+            max_bytes=4096,
+            role=role,
+        )
     )
 
 
 def test_calls_native_maxkb_only_and_preserves_sources(source_data, monkeypatch):
     seen = mock_native(monkeypatch)
     value = invoke(source_data)
+    revision = hashlib.sha256(TEXT.encode("utf-8")).hexdigest()[:12]
     assert value["status"] == "ok" and TEXT in value["context"]
-    assert value["sources"][0]["ref"] == "manual@v-aaaaaaaaaaaa#c-33333333333343338333333333333333"
-    assert "2" in value["sources"][0]["locator"]
-    assert len(seen) == 4 and seen[0].method == "POST"
-    assert [r.method for r in seen] == ["POST", "POST", "GET", "GET"]
+    assert value["sources"][0]["ref"] == (
+        f"{DOC_CODE}@v-{revision}#c-{PARAGRAPH.replace('-', '')}"
+    )
+    assert "键盘操作" in value["sources"][0]["locator"]
+    assert "PDF 物理页" not in value["sources"][0]["locator"]
+    # live 契约：登录 → 列库 → hit_test，无 document/paragraph 回查。
+    assert [r.method for r in seen] == ["POST", "GET", "POST"]
+    assert seen[0].url.path.endswith("/user/login")
+    assert seen[1].url.path.endswith("/workspace/default/knowledge")
+    assert seen[2].url.path.endswith(f"/knowledge/{KB}/hit_test")
     assert "native-password" not in str(value) and "native-session" not in str(value)
     assert tool_schema([KnowledgeSourceConfig(**source_data)])["properties"]["source"]["enum"] == [
         "maxkb"
@@ -180,54 +167,59 @@ def test_scope_denial_happens_before_login(source_data, monkeypatch, space):
     assert not seen
 
 
-def multi_space(data):
-    """把 fixture 快照改造成多 space 共享形态：routes 每个 space 一条，documents 带 space_ids。"""
-    path = Path(data["maxkb"]["catalog_path"])
-    value = json.loads(path.read_text(encoding="utf-8"))
-    value["routes"] = [
-        {**route, "space_id": space} for space in (SPACE, SPACE_B) for route in value["routes"]
-    ]
-    for document in value["documents"].values():
-        document["space_ids"] = [SPACE, SPACE_B]
-    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    path.write_bytes(raw)
-    data["maxkb"]["catalog_sha256"] = hashlib.sha256(raw).hexdigest()
-    data["maxkb"]["allowed_space_ids"] = [SPACE, SPACE_B]
-    return data
-
-
 def test_multi_space_tenant_reads_the_same_knowledge(source_data, monkeypatch):
-    mock_native(monkeypatch)
-    value = invoke(multi_space(source_data), scope={"space_id": SPACE_B})
+    # 库名首段的短标志通过 owner_aliases 解析为完整 spaceid。
+    seen = mock_native(monkeypatch, libraries=[MULTI_LIBRARY])
+    value = invoke(source_data, scope={"space_id": SPACE_B})
     assert value["status"] == "ok" and TEXT in value["context"]
+    assert len(seen) == 3
 
 
-def test_space_allowed_but_absent_from_catalog_yields_no_evidence(source_data, monkeypatch):
-    """白名单放行但快照里没有该 space 的路由时必须空结果，且不得发请求。"""
+def test_space_allowed_but_no_visible_library_yields_no_evidence(source_data, monkeypatch):
+    """白名单放行但 live 库列表中无该 space 归属的库时，不得发 hit_test。"""
     seen = mock_native(monkeypatch)
-    data = multi_space(source_data)
-    data["maxkb"]["allowed_space_ids"] = [SPACE, SPACE_B, "未登记院区"]
+    data = {
+        **source_data,
+        "maxkb": {
+            **source_data["maxkb"],
+            "allowed_space_ids": [SPACE, SPACE_B, "未登记院区"],
+        },
+    }
     value = invoke(data, scope={"space_id": "未登记院区"})
     assert value["status"] == "no_evidence" and not value["sources"]
-    assert not seen
+    assert [r.url.path.endswith("/hit_test") for r in seen] == [False, False]
 
 
-def test_catalog_integrity_is_checked_before_network(source_data, monkeypatch):
+def test_live_retrieval_does_not_read_local_catalog(source_data, monkeypatch):
+    """live 模式不依赖本地快照：伪造 catalog 配置仍必须从 MaxKB 实时取证。"""
     seen = mock_native(monkeypatch)
-    source_data["maxkb"]["catalog_sha256"] = "0" * 64
-    with pytest.raises(KnowledgeContractError, match="integrity"):
-        invoke(source_data)
-    assert not seen
+    data = {
+        **source_data,
+        "maxkb": {
+            **source_data["maxkb"],
+            "catalog_path": "does-not-exist.json",
+            "catalog_sha256": "0" * 64,
+        },
+    }
+    value = invoke(data)
+    assert value["status"] == "ok" and TEXT in value["context"]
+    assert len(seen) == 3
 
 
-@pytest.mark.parametrize("mode", ["changed", "provider_failure"])
-def test_errors_do_not_become_empty_evidence_or_expose_provider_details(
-    source_data, monkeypatch, mode
-):
-    mock_native(monkeypatch, mode=mode)
+def test_errors_do_not_become_empty_evidence_or_expose_provider_details(source_data, monkeypatch):
+    mock_native(monkeypatch, mode="provider_failure")
     with pytest.raises(KnowledgeContractError) as error:
         invoke(source_data)
     assert "do-not-log" not in str(error.value)
+
+
+def test_changed_content_yields_fresh_verifiable_reference(source_data, monkeypatch):
+    """live 取证的内容变化是合法的：引用中的版本哈希必须随正文更新。"""
+    mock_native(monkeypatch, mode="changed")
+    value = invoke(source_data)
+    revision = hashlib.sha256("changed text".encode("utf-8")).hexdigest()[:12]
+    assert value["status"] == "ok"
+    assert value["sources"][0]["ref"].startswith(f"{DOC_CODE}@v-{revision}#")
 
 
 @pytest.mark.parametrize("mode", ["disabled", "empty"])
@@ -241,7 +233,7 @@ def test_native_timeout_is_not_retried(source_data, monkeypatch):
     seen = mock_native(monkeypatch, mode="timeout")
     with pytest.raises(httpx.ReadTimeout):
         invoke(source_data)
-    assert len(seen) == 2
+    assert [r.method for r in seen] == ["POST", "GET", "POST"]
 
 
 def test_small_budget_is_enforced(source_data, monkeypatch):
@@ -249,6 +241,15 @@ def test_small_budget_is_enforced(source_data, monkeypatch):
     value = invoke(source_data, limits={"max_context_tokens": 128})
     assert value["status"] in {"partial", "no_evidence"} and value["gaps"]
     assert estimate_tokens({"context": value["context"], "sources": value["sources"]}) <= 128
+
+
+def test_catalog_role_filters_libraries(source_data, monkeypatch):
+    """catalog_role 为 patient 时，operator-only 的库不得进入 hit_test。"""
+    seen = mock_native(monkeypatch)
+    data = {**source_data, "roles": ["operator", "patient"]}
+    value = invoke(data, role="patient")
+    assert value["status"] == "no_evidence" and not value["sources"]
+    assert [r.url.path.endswith("/hit_test") for r in seen] == [False, False]
 
 
 def test_native_credentials_can_be_configured_in_dotenv(source_data, tmp_path, monkeypatch):

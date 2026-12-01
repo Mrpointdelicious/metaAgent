@@ -1,3 +1,8 @@
+"""
+创建日期：2026-11-26
+文件功能：验证量表报告补跑的触发条件和生成流程。
+"""
+
 import asyncio
 from types import SimpleNamespace
 

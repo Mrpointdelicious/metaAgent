@@ -236,3 +236,47 @@ def test_prompt_requires_record_facts_before_followup():
     """已有训练记录时必须先报事实，不能反问工具已返回的时间/地点/次数/项目。"""
     assert "必须先报出工具已确认的具体事实" in SYSTEM_PROMPT
     assert "不得反问患者工具已经返回的日期、地点、次数或项目" in SYSTEM_PROMPT
+
+
+def test_general_knowledge_questions_are_flagged():
+    """外部地理/高校/通识科普属通用常识，可直接用通用知识回答，不强制检索本院资料。"""
+    for query in ["介绍北京大学", "上海在哪", "介绍上海大学", "高血压是什么", "什么是糖尿病"]:
+        route = classify_business_query(query)
+        assert route.general_knowledge is True, query
+        assert route.knowledge is True, query
+        assert route.patient is False, query
+
+
+def test_local_scene_knowledge_is_not_general():
+    """本院布局/界面/设备/服务类介绍仍走资料检索，不能被当成通用常识编造。"""
+    for query in [
+        "二层评估室在哪",
+        "这个按钮干什么用",
+        "康复机器人怎么用",
+        "个人中心是什么",
+    ]:
+        route = classify_business_query(query)
+        assert route.general_knowledge is False, query
+        assert route.knowledge is True, query
+
+
+def test_general_knowledge_excluded_for_patient_ops_navigation():
+    """患者数据、运营数据、问路、混合场景不能因为含介绍词就被判为通用常识。"""
+    for query in ["查我的下肢报告", "门诊量是多少", "怎么去四楼", "带我去五楼并介绍六楼"]:
+        route = classify_business_query(query)
+        assert route.general_knowledge is False, query
+
+
+def test_general_knowledge_guidance_allows_direct_answer():
+    """通用常识提示须明确可直接答、且不要把话题拐到身体不适。"""
+    hint = classify_business_query("介绍北京大学").guidance()
+    assert "可直接用通用知识" in hint
+    assert "不必检索本院资料库" in hint
+    assert "不要反问用户身体是否舒服" in hint
+
+
+def test_prompt_knowledge_class_has_no_health_followup():
+    """知识问答禁止套用「身体还难受吗」这类健康追问话术。"""
+    assert "通用常识类" in SYSTEM_PROMPT
+    assert "不必检索本院资料库" in SYSTEM_PROMPT
+    assert "不要追问，尤其不要问" in SYSTEM_PROMPT

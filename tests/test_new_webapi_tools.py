@@ -4,12 +4,15 @@
 """
 
 import asyncio
+import time
+from dataclasses import replace
 
 import httpx
 import pytest
 
 from meta_agent.contracts import DomainError, Goal, IReTourRequest, Selector
 from meta_agent.orchestration.identity import TrustedScope, trusted_scope_from_inputs
+from meta_agent.orchestration.resources import ResourceGrant
 from meta_agent.tools.ai_webapi import (
     ASSESSMENT_REPORT_ENDPOINTS,
     IRECOG_REPORT_ENDPOINTS,
@@ -27,6 +30,28 @@ from tests.helpers.settings import AppTestSettings
 def request(query, rid="r1", **kwargs):
     kwargs.setdefault("scope", patient_scope("tenant", "actor", "3799"))
     return base_request(query, rid, **kwargs)
+
+
+def operator_scope():
+    """运营角色须绑定 backoffice 接入方，并携带当前机构的可信资源授权。"""
+    scope = TrustedScope(
+        tenant_id="tenant",
+        end_user_id="operator",
+        role="operator",
+        client_id="backoffice",
+        current_business_id=1,
+    )
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="operator",
+        role="operator",
+        client_id="backoffice",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({"hospital.directory", "hospital.metrics"}),
+        hospital_id=1,
+        sections=frozenset({"all"}),
+    )
+    return replace(scope, resource_grant=grant)
 
 
 def tour_report(payload):
@@ -234,16 +259,19 @@ def test_tour_reference_mismatch_fails_without_report():
 
 
 def test_hospital_query_allowed_for_patient_by_default():
-    """产品口径：患者也能查运营数据（含机构目录）。"""
+    """产品口径：开启开放开关后患者也能查运营数据（含机构目录）。
+
+    AppTestSettings 隔离项目 .env，需显式打开测试服已启用的开关。
+    """
 
     async def check():
-        async with runtime() as (c, backend):
+        async with runtime(hospital_ops_open_to_all_roles=True) as (c, backend):
             query = "查询医院1的运营情况"
             run = await c.application.execute(request(query))
             assert run.record.status == "succeeded"
             assert "患者数：10" in answers(run.record)
             assert backend.calls[-1][0] == "query_hospital_operations"
-            operator = TrustedScope("tenant", "operator", role="operator")
+            operator = operator_scope()
             run = await c.application.execute(request(query, "r2", scope=operator))
             assert run.record.status == "succeeded"
             assert backend.calls[-1][0] == "query_hospital_operations"
@@ -259,7 +287,7 @@ def test_hospital_query_can_be_restricted_back_to_operator():
             query = "查询医院1的运营情况"
             rejected = await c.application.execute(request(query))
             assert rejected.record.status == "unsupported" and not backend.calls
-            operator = TrustedScope("tenant", "operator", role="operator")
+            operator = operator_scope()
             run = await c.application.execute(request(query, "r2", scope=operator))
             assert run.record.status == "succeeded"
             assert backend.calls[-1][0] == "query_hospital_operations"

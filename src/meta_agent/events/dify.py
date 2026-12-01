@@ -31,10 +31,15 @@ class DifyEventAdapter:
         artifacts = {}
         for event in record.events:
             if event.type in {"answer_part", "clarification"}:
-                key = event.goal_id or event.event_id
                 replaced_key = event_keys.get(event.payload.get("replaces"))
+                key = event.goal_id or replaced_key or event.event_id
                 if replaced_key is not None and replaced_key != key:
                     visible.pop(replaced_key, None)
+                    # Later revisions may still refer to an event from the previous goal.
+                    event_keys = {
+                        event_id: key if value == replaced_key else value
+                        for event_id, value in event_keys.items()
+                    }
                 visible[key] = history_text(event) if reused else event.payload["text"]
                 event_keys[event.event_id] = key
             elif event.type == "task_failed":
@@ -49,8 +54,13 @@ class DifyEventAdapter:
         )
         answer = "\n\n".join(dict.fromkeys(value for value in text if value.strip()))
         for artifact in artifacts.values():
-            if artifact["url"] not in answer:
-                answer += ("\n\n" if answer else "") + f"![报告图片]({artifact['url']})"
+            # 答复里已带报告链接（如生成报表分支前置的 [Cweb]，URL 会被反代前缀
+            # 改写，与 metadata 里的原始 url 不完全一致）时不再补 markdown 图；
+            # 用 artifact_ref 判断最稳：只要本轮答复引用了同一份制品就视为已展示。
+            ref = str(artifact.get("artifact_ref") or "")
+            if artifact["url"] in answer or (ref and ref in answer):
+                continue
+            answer += ("\n\n" if answer else "") + f"![报告图片]({artifact['url']})"
         if not answer and record.status != "running":
             answer = "本次请求未形成可展示的回答，请查看运行状态或重新提问。"
         message_id = "message_" + record.run_id.removeprefix("run_")

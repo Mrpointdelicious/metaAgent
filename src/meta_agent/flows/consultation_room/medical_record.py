@@ -14,7 +14,8 @@
   ontent（Bearer token + userId=UserId）
      → 原始响应 body（补充信息）；
   5. current_time() 生成当前时间（dateTime=YYYY/M/D）；
-  6. 使用业务授权方限定于本次就诊的可选摘要；
+  6. GET /api/chat-records（Bearer token + phone=requesterphone）取对话记录；
+     手机号缺失或接口不可用时回退到业务授权方限定于本次就诊的可选摘要；
   7. 用 MEDICAL_RECORD_FILL_PROMPT 调用 LLM，生成「基本信息补充」纯文本；
   8. parse_fill_result 把文本封装为
   medical_record_fill 事件，返回 result JSON 字符串。
@@ -44,6 +45,9 @@ USER_ROLE_URL = "http://192.168.8.71:8085/webyun/api/SysUserInfo/GetUserIdAndRol
 TEMPLATE_CONTENT_URL = (
     "http://192.168.8.71:8085/webyun/api/SysMedical/GetMedicalRecordTemplateContent"
 )
+# 能力对齐：从接口读取本次就诊前的对话记录；失败时回退到授权摘要。
+# 测试服地址按历史 agent_test/logs 中已使用的 chat-records 端点保留，正式服为 114.80.41.254:8088。
+CHAT_RECORDS_URL = "http://192.168.8.71:4000/api/chat-records"
 TIMEOUT = 15  # 秒
 
 
@@ -602,6 +606,23 @@ async def _get_template_content(client: Any, token: str, user_id: str) -> str:
     return resp.text
 
 
+def _chat_records_url(settings: Any) -> str:
+    """允许通过 META_AGENT__CHAT_RECORDS_URL 覆盖，默认按环境常量。"""
+    return (getattr(settings, "chat_records_url", "") or CHAT_RECORDS_URL).strip()
+
+
+async def _get_chat_records(client: Any, token: str, phone: str, settings: Any = None) -> str:
+    resp = await _get(
+        client,
+        _chat_records_url(settings) if settings is not None else CHAT_RECORDS_URL,
+        token=token,
+        params={"phone": phone},
+        step="chat_records",
+        label="对话记录查询",
+    )
+    return resp.text
+
+
 def _build_fill_prompt(
     medical_data: dict[str, Any],
     template_body: str,
@@ -643,7 +664,24 @@ async def run_medical_record(ctx: RunContext, query: str, model: Any) -> str:
 
     date_time = current_time()["dateTime"]
 
-    chat_body = client.encounter_summary()
+    # 对话记录是可选输入：手机号缺失或接口不可用都不阻断病历填写，
+    # 回退到业务授权方限定于本次就诊的摘要，避免把话题外数据带进病历。
+    request_phone = _phone(ctx, "requesterphone", "phone")
+    chat_body = ""
+    if request_phone:
+        try:
+            chat_body = await _get_chat_records(client, token, request_phone, ctx.settings)
+        except DomainError as exc:
+            logger.warning(
+                "chat records unavailable, falling back to encounter summary",
+                extra={
+                    "run_id": ctx.record.run_id,
+                    "event_type": "chat_records_unavailable_fallback",
+                    "fields": {"code": exc.code},
+                },
+            )
+    if not chat_body:
+        chat_body = client.encounter_summary()
 
     prompt = _build_fill_prompt(medical_data, template_body, chat_body, query, date_time)
 

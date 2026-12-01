@@ -7,6 +7,8 @@
 import asyncio
 import json
 import random
+import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -15,6 +17,8 @@ import pytest
 import meta_agent.flows.ai_prescription as prescription
 from meta_agent.flows.ai_prescription import params as params_mod
 from meta_agent.flows.ai_prescription import render, slots, webyun
+from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 
 EXTRACTION = {
     "疾病": "脑卒中",
@@ -62,9 +66,34 @@ class _Model:
         return SimpleNamespace(content="")
 
 
+def _clinical_scope(capability: str) -> TrustedScope:
+    """构造带可信就诊授权的临床范围（ConsultationClient 会按能力校验）。"""
+    scope = TrustedScope(
+        "tenant",
+        "doctor",
+        role="clinician",
+        consultation_id="consult-1",
+        agent_kind="ai_prescription",
+    )
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="doctor",
+        role="clinician",
+        client_id="primary",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({capability}),
+        consultation_id="consult-1",
+        patient_ref="patient_scope_v2_synthetic",
+        patient_phone="13000000001",
+        requester_phone="13000000002",
+    )
+    return replace(scope, resource_grant=grant)
+
+
 def _ctx(query="患者脑卒中后走路不稳，想在上海做康复训练，明天下午有号吗？"):
     return SimpleNamespace(
         query=query,
+        scope=_clinical_scope("clinical.prescription"),
         record=SimpleNamespace(run_id="run_rx", metrics={}, goal_statuses={}, status="running"),
         memory=_Memory(),
         settings=SimpleNamespace(
@@ -193,69 +222,81 @@ def test_pick_slot_bumps_today_to_tomorrow_when_full():
     assert picked == f"{tomorrow} 14:00-15:00"
 
 
-# ------------------------- 排班反建与机构名兼容（对齐 Dify 新版） -------------------------
+# ------------------------- 排班与机构名契约（ScheduleInfo 为唯一来源） -------------------------
 
 
-def test_build_schedule_info_from_hospitals_occupied_slots():
-    """新版上游不给 ScheduleInfo，占用时段放在 Hospitals[].occupied_slots。"""
-    item = {
-        "Hospitals": [
-            {
-                "Name": "康复医院A",
-                "occupied_slots": [
-                    "2026/11/17 09:00-10:00",
-                    {"Date": "2026/11/18", "Time": "14:00-15:00"},
-                ],
-            }
+def test_extract_occupied_slots_reads_used_slots_from_schedule():
+    """占用时段以 ScheduleInfo.Schedule 的 Used=1 表达，只读取显式排班表。"""
+    schedule = {
+        "2026/11/17": [
+            {"Time": "09:00-10:00", "Used": 1},
+            {"Time": "10:00-11:00", "Used": 0},
+        ],
+        "2026/11/18": [{"Time": "14:00-15:00", "Used": 1}],
+    }
+
+    assert slots.extract_occupied_slots(schedule) == [
+        "2026/11/17 09:00-10:00",
+        "2026/11/18 14:00-15:00",
+    ]
+
+
+def test_pick_slot_uses_recommended_free_slot():
+    """只留一个空闲时段 Used=0 时直接选它；没有空闲才按目标日期兜底。"""
+    target = (datetime.now() + timedelta(days=2)).strftime("%Y/%m/%d")
+    schedule = {
+        target: [
+            {"Time": slot["Time"], "Used": 0 if slot["Time"] == "14:00-15:00" else 1}
+            for slot in slots.DEFAULT_TIME_SLOTS
         ]
     }
-    built = slots.build_schedule_info(item)
 
-    assert built[0]["TenantName"] == "康复医院A"
-    assert {"Time": "09:00-10:00", "Used": 1} in built[0]["Schedule"]["2026/11/17"]
-    assert {"Time": "14:00-15:00", "Used": 1} in built[0]["Schedule"]["2026/11/18"]
+    assert slots.pick_slot(schedule, target, "下午", random.Random(0)) == f"{target} 14:00-15:00"
 
 
-def test_build_schedule_info_falls_back_to_recommendation():
-    """Hospitals 为空时，用 time_slot_recommendation 反建空闲时段 Used=0。"""
-    item = {
-        "Hospitals": [],
-        "time_slot_recommendation": [{"Hospital": "康复医院B", "Time": "2026/11/17 14:00-15:00"}],
-    }
-    built = slots.build_schedule_info(item)
-
-    assert built[0]["TenantName"] == "康复医院B"
-    assert built[0]["Schedule"]["2026/11/17"] == [{"Time": "14:00-15:00", "Used": 0}]
-
-
-def test_schedule_of_rebuilds_when_no_schedule_info():
-    """item 和 detail 都没有 ScheduleInfo 时，_schedule_of 从 Hospitals 反建。"""
+def test_schedule_of_does_not_rebuild_from_hospitals():
+    """新版只认显式 ScheduleInfo；Hospitals[].occupied_slots 不再被反建成排班。"""
     item = {
         "Hospitals": [{"Name": "康复医院C", "occupied_slots": ["2026/11/17 09:00-10:00"]}]
     }
-    rebuilt = render._schedule_of(item, {})
+    assert render._schedule_of(item, {}) == []
 
-    assert rebuilt[0]["TenantName"] == "康复医院C"
-    assert rebuilt[0]["Schedule"]["2026/11/17"][0]["Used"] == 1
+    detail = {"ScheduleInfo": [{"TenantName": "康复医院C", "Schedule": {}}]}
+    assert render._schedule_of(item, detail) == detail["ScheduleInfo"]
 
 
 def test_schedule_of_prefers_explicit_schedule_info():
-    """item 自带的 ScheduleInfo 优先，不被反建覆盖。"""
+    """item 自带的 ScheduleInfo 优先，不被详情覆盖。"""
     explicit = [{"TenantName": "原始医院", "Schedule": {"2026/11/17": []}}]
     item = {"ScheduleInfo": explicit, "Hospitals": [{"Name": "不应出现", "occupied_slots": []}]}
     assert render._schedule_of(item, {}) == explicit
 
 
-def test_collect_tenant_names_from_hospitals_and_nested_json():
-    """机构名递归兼容 TenantName / Hospitals[].Name / 列表里的 JSON 串。"""
+def test_nearest_hospitals_collects_tenant_names_from_schedule_info():
+    """机构名只从详情的 ScheduleInfo.TenantName 收集后交给 LLM 筛选。"""
+
+    class _LocationModel:
+        def __init__(self):
+            self.prompts = []
+
+        async def ainvoke(self, prompt, config=None):  # noqa: ARG002
+            self.prompts.append(prompt)
+            return SimpleNamespace(content="医院A")
+
+    ctx = _ctx()
+    model = _LocationModel()
     details = {
         "1": {"ScheduleInfo": [{"TenantName": "医院A"}]},
-        "2": {"Hospitals": [{"Name": "医院B"}, {"TenantName": "医院C"}]},
-        "3": {"raw": ['{"Hospitals": [{"Name": "医院D"}]}']},
+        "2": {"ScheduleInfo": [{"TenantName": "医院B"}, {"TenantName": "医院C"}]},
+        "3": {"ScheduleInfo": []},
     }
-    names = prescription.collect_tenant_names(list(details.values()))
 
-    assert names == {"医院A", "医院B", "医院C", "医院D"}
+    selected = asyncio.run(prescription._nearest_hospitals(ctx, model, "上海", details))
+
+    assert selected == "医院A"
+    assert "医院A" in model.prompts[0]
+    assert "医院B" in model.prompts[0]
+    assert "医院C" in model.prompts[0]
 
 
 # ------------------------- 输出契约 -------------------------

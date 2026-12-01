@@ -194,7 +194,10 @@ def test_irecog_session_chain_and_facts():
             assert run.record.status == "succeeded"
             assert "舒尔特方格" in answers(run.record)
             assert "21" in answers(run.record)
-            memory = await c.repository.conversation(SCOPE.thread_id("c1"))
+            # 运行时会绑定可信 scope（policy_scope），必须用本轮实际 scope 定位会话。
+            memory = await c.repository.conversation(
+                run.context.scope.thread_id(run.record.conversation_id)
+            )
             assert memory.current_record and memory.current_record.domain == "irecog"
 
     asyncio.run(check())
@@ -283,7 +286,9 @@ def test_assessment_session_and_report_snapshot_chain():
             assert report[1]["expected_source_snapshot"] == SNAPSHOT
             assert run.record.status == "succeeded"
             assert "GAD-7" in answers(run.record)
-            memory = await c.repository.conversation(SCOPE.thread_id("c1"))
+            memory = await c.repository.conversation(
+                run.context.scope.thread_id(run.record.conversation_id)
+            )
             assert memory.current_record and memory.current_record.domain == "assessment"
 
     asyncio.run(check())
@@ -369,7 +374,7 @@ def test_agent_analysis_uses_domain_contract_and_saves_record_anchor(domain, exp
             )
             assert result.status == "succeeded"
             memory = await container.repository.conversation(
-                SCOPE.thread_id(run.record.conversation_id)
+                run.context.scope.thread_id(run.record.conversation_id)
             )
             assert memory.current_record.domain == domain
             assert memory.current_record.session_ref == item[key]
@@ -402,7 +407,7 @@ def test_agent_rejects_a_different_record_from_the_requested_one(domain):
             run = await container.application.execute(request("读取指定测评结果", scope=SCOPE))
             assert any(r.code == "record_mismatch" for r in run.record.results.values())
             memory = await container.repository.conversation(
-                SCOPE.thread_id(run.record.conversation_id)
+                run.context.scope.thread_id(run.record.conversation_id)
             )
             assert memory.current_record is None
 

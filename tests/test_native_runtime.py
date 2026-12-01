@@ -315,7 +315,7 @@ def test_cancel_stops_inflight_tools_and_completes_status():
             req = request("查看训练历史")
             run = await c.application.start(req)
             await asyncio.wait_for(backend.entered[endpoint].wait(), 1)
-            await c.application.cancel(req.scope.scope_hash, run.record.run_id)
+            await c.application.cancel(run.record.scope_key, run.record.run_id)
             assert endpoint in backend.cancelled
             assert run.record.status == "cancelled"
             assert run.record.events[-1].type == "completed"

@@ -45,7 +45,7 @@ def test_cancel_before_runner_starts_reaches_terminal_state():
         async with runtime() as (c, backend):
             req = request("查询患者信息")
             run = await c.application.start(req)
-            await c.application.cancel(req.scope.scope_hash, run.record.run_id)
+            await c.application.cancel(run.record.scope_key, run.record.run_id)
             assert run.record.status == "cancelled"
             assert run.record.events[-1].type == "completed"
             assert not c.application.active and not backend.calls
@@ -57,10 +57,14 @@ def test_memory_retains_six_turns_and_latest_record():
     async def check():
         async with runtime() as (c, _):
             req = request("解读最近训练")
-            await c.application.execute(req)
+            run = await c.application.execute(req)
             for i in range(8):
                 await c.application.execute(request("你好", f"greet-{i}"))
-            memory = await c.repository.conversation(req.scope.thread_id(req.conversation_id))
+            # The persisted thread is derived from the selected (bound) scope,
+            # not the raw request scope that has not passed capability binding.
+            memory = await c.repository.conversation(
+                run.context.scope.thread_id(run.record.conversation_id)
+            )
             assert len(memory.turns) == 9
             assert memory.current_record.session_ref == "synthetic-session"
             assert all(t["assistant"] for t in memory.turns)
@@ -174,10 +178,14 @@ def test_expired_anchor_is_revalidated_as_same_record():
     async def check():
         async with runtime() as (c, backend):
             req = request("解读最近训练")
-            await c.application.execute(req)
-            memory = await c.repository.conversation(req.scope.thread_id(req.conversation_id))
+            run = await c.application.execute(req)
+            # Evidence is written under the bound scope selected for the run.
+            scope_key = run.context.scope.scope_hash
+            memory = await c.repository.conversation(
+                run.context.scope.thread_id(run.record.conversation_id)
+            )
             await c.repository.delete(
-                "evidence", req.scope.scope_hash, memory.current_record.evidence_id
+                "evidence", scope_key, memory.current_record.evidence_id
             )
             backend.calls.clear()
             await c.application.execute(request("把刚才那次生成图", "r2"))

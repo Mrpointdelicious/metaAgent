@@ -5,9 +5,14 @@
 
 import asyncio
 import json
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 from meta_agent.flows import ai_medical_order
+from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
+from tests.helpers.settings import AppTestSettings
 
 RAW_RECORDS = [
     {"role": "Patient", "timeStamp": 1793085016130, "from": "医生1", "message": "有吗？"},
@@ -44,9 +49,35 @@ class _Emitter:
         self.events.append((event, payload))
 
 
+def _clinical_scope(capability: str) -> TrustedScope:
+    """构造带可信就诊授权的临床范围（FixedTaskFlow 会按能力校验）。"""
+    scope = TrustedScope(
+        "tenant",
+        "doctor",
+        role="clinician",
+        consultation_id="consult-1",
+        agent_kind="ai_medical_order",
+    )
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="doctor",
+        role="clinician",
+        client_id="primary",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({capability}),
+        consultation_id="consult-1",
+        patient_ref="patient_scope_v2_synthetic",
+        patient_phone="13000000001",
+        requester_phone="13000000002",
+    )
+    return replace(scope, resource_grant=grant)
+
+
 def _ctx(query: str) -> SimpleNamespace:
     return SimpleNamespace(
         query=query,
+        scope=_clinical_scope("clinical.order"),
+        settings=AppTestSettings(app_env="test", dry_run=True),
         record=SimpleNamespace(
             run_id="run_order", metrics={}, goal_statuses={}, status="succeeded"
         ),

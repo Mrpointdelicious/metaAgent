@@ -5,6 +5,8 @@
 
 import asyncio
 import json
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +22,8 @@ from meta_agent.api.security import (
 )
 from meta_agent.domains.routing import route_from_inputs
 from meta_agent.flows.consultation_room.subtasks import _summary
+from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 from tests.helpers.settings import AppTestSettings
 
 FUNCTION_CLIENTS = [
@@ -81,6 +85,31 @@ def _request(token: str | None, settings) -> Request:
         "app": SimpleNamespace(state=SimpleNamespace(container=SimpleNamespace(settings=settings))),
     }
     return Request(scope)
+
+
+def clinical_scope(capability: str, *, agent_kind: str = "default", encounter_summary: str = ""):
+    """构造带可信就诊授权的角色范围：临床能力必须绑定当前就诊与业务手机号。"""
+    scope = TrustedScope(
+        "tenant",
+        "doctor",
+        role="clinician",
+        consultation_id="consult-1",
+        agent_kind=agent_kind,
+    )
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="doctor",
+        role="clinician",
+        client_id="primary",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({capability}),
+        consultation_id="consult-1",
+        patient_ref="patient_scope_v2_synthetic",
+        patient_phone="13000000001",
+        requester_phone="13000000002",
+        encounter_summary=encounter_summary,
+    )
+    return replace(scope, resource_grant=grant)
 
 
 def test_registry_merges_legacy_and_function_clients():
@@ -259,9 +288,16 @@ def test_legacy_client_without_whitelist_keeps_all_tools():
     assert tool_allowed(ctx, "get_patient_profile") is True
 
 
-def _task_flow_ctx(query: str = "帮我处理") -> SimpleNamespace:
+def _task_flow_ctx(
+    query: str = "帮我处理",
+    *,
+    capability: str = "clinical.order",
+    agent_kind: str = "ai_medical_order",
+) -> SimpleNamespace:
     return SimpleNamespace(
         query=query,
+        # 固定任务分支现在统一走 require_for_run，上下文必须带可信 scope。
+        scope=clinical_scope(capability, agent_kind=agent_kind),
         memory=SimpleNamespace(turns=[], previous_category=""),
         record=SimpleNamespace(
             run_id="run_flow",
@@ -312,7 +348,9 @@ def test_summary_flow_builds_transcript_and_uses_own_goal():
         "【全部对话总结】\n患者头痛三天，医生询问有无发热。"
     )
     emitter = _FakeEmitter()
-    ctx = _task_flow_ctx("我头痛三天了")
+    ctx = _task_flow_ctx(
+        "我头痛三天了", capability="clinical.summary", agent_kind="ai_summary"
+    )
     ctx.memory = SimpleNamespace(turns=[{"user": "我头痛三天了", "assistant": "有无发热？"}])
     ctx.emitter = emitter
     flow = SummaryFlow(SimpleNamespace(agent_runtime=SimpleNamespace(model=model)))
@@ -368,7 +406,7 @@ def test_summary_flow_accepts_dify_record_array_query():
         "【全部对话总结】\n患者膝关节疼痛两周，医生建议先做功能评估。"
     )
     emitter = _FakeEmitter()
-    ctx = _task_flow_ctx(raw)
+    ctx = _task_flow_ctx(raw, capability="clinical.summary", agent_kind="ai_summary")
     ctx.emitter = emitter
     flow = SummaryFlow(SimpleNamespace(agent_runtime=SimpleNamespace(model=model)))
 
@@ -385,70 +423,61 @@ def test_summary_flow_accepts_dify_record_array_query():
     assert "功能评估" in summary["all"]
 
 
-def test_summary_flow_pulls_chat_records_when_inputs_carry_phone(monkeypatch):
-    """inputs 带手机号且非 dry_run 时，纪要要用院内真实记录，并把时间换成北京时间。"""
-    import meta_agent.flows.ai_summary as summary
+def test_summary_flow_uses_verified_encounter_summary_for_chat_records():
+    """纪要只使用可信授权方绑定的本次就诊摘要，并把 UTC 时间换成北京时间。
+
+    旧实现按 inputs 里的手机号直接登录院内 chat-records 接口；新契约下手机号
+    不能自证授权，院内对话必须由 ResourceGrant 携带并随 capability 校验。
+    """
     from meta_agent.flows.ai_summary import Flow as SummaryFlow
 
-    fetched: list[str] = []
-
-    async def fake_login(client, settings):
-        return "token"
-
-    async def fake_chat_records(client, token, phone):
-        fetched.append(phone)
-        return json.dumps(
-            {
-                "code": 200,
-                "message": "ok",
-                "data": [
-                    {
-                        "timeStamp": "1700000000",
-                        "part": "起止时间：02:10:36-02:12:00 患者说膝盖疼了两周",
-                    }
-                ],
-            },
-            ensure_ascii=False,
-        )
-
-    monkeypatch.setattr(summary, "_login", fake_login)
-    monkeypatch.setattr(summary, "_get_chat_records", fake_chat_records)
-
+    encounter = json.dumps(
+        {
+            "code": 200,
+            "message": "ok",
+            "data": [
+                {"part": "起止时间：02:10:36-02:12:00 患者说膝盖疼了两周"},
+            ],
+        },
+        ensure_ascii=False,
+    )
     model = _FakeModel("【部分对话总结】\n[患者]：膝盖疼两周。\n【全部对话总结】\n同上。")
-    ctx = _task_flow_ctx("把这次问诊整理成纪要")
-    ctx.business_inputs = {"requesterphone": "15932910402", "patientphone": "15932910402"}
-    ctx.settings = SimpleNamespace(dry_run=False)
+    ctx = _task_flow_ctx(
+        "把这次问诊整理成纪要",
+        capability="clinical.summary",
+        agent_kind="ai_summary",
+    )
+    ctx.scope = clinical_scope(
+        "clinical.summary", agent_kind="ai_summary", encounter_summary=encounter
+    )
     ctx.emitter = _FakeEmitter()
     flow = SummaryFlow(SimpleNamespace(agent_runtime=SimpleNamespace(model=model)))
 
     asyncio.run(flow.execute(ctx))
 
-    assert fetched == ["15932910402"]
     assert "膝盖疼了两周" in model.prompt
     # 02:10:36 UTC → 10:10:36 北京时间
     assert "10:10:36-10:12:00" in model.prompt
-    assert ctx.record.metrics["summary_source"] == "chat_records"
+    assert ctx.record.metrics["summary_source"] == "encounter"
 
 
-def test_summary_flow_skips_clinical_call_in_dry_run(monkeypatch):
-    """dry_run 下不能因为 inputs 带手机号就去连院内接口。"""
+def test_summary_flow_ignores_untrusted_phone_inputs():
+    """手机号出现在 inputs 里但授权摘要为空时，纪要只能回退到会话记忆。"""
 
-    async def explode(*args, **kwargs):
-        raise AssertionError("dry_run 不应访问院内接口")
-
-    import meta_agent.flows.ai_summary as summary
     from meta_agent.flows.ai_summary import Flow as SummaryFlow
 
-    monkeypatch.setattr(summary, "_login", explode)
     model = _FakeModel("【部分对话总结】\n本段无有效医疗对话内容。\n【全部对话总结】\n无。")
-    ctx = _task_flow_ctx("总结一下")
-    ctx.business_inputs = {"requesterphone": "15932910402"}
+    ctx = _task_flow_ctx(
+        "总结一下", capability="clinical.summary", agent_kind="ai_summary"
+    )
+    ctx.business_inputs = {"requesterphone": "15932910402", "patientphone": "15932910402"}
     ctx.emitter = _FakeEmitter()
     flow = SummaryFlow(SimpleNamespace(agent_runtime=SimpleNamespace(model=model)))
 
     asyncio.run(flow.execute(ctx))
 
     assert "膝盖疼" not in model.prompt
+    assert "15932910402" not in model.prompt
     assert ctx.record.metrics["summary_source"] == "session"
 
 
@@ -466,7 +495,7 @@ def test_consultation_flow_runs_own_pipeline_and_goal(monkeypatch):
     monkeypatch.setattr(consultation_flow, "run_booking", fake_run_booking)
     model = _FakeModel("")
     emitter = _FakeEmitter()
-    ctx = _task_flow_ctx("我要挂号")
+    ctx = _task_flow_ctx("我要挂号", capability="clinical.basic", agent_kind="ai_consultation")
     ctx.emitter = emitter
     flow = ConsultationFlow(SimpleNamespace(agent_runtime=SimpleNamespace(model=model)))
 
@@ -522,6 +551,8 @@ def test_analysis_subtask_emits_draft(monkeypatch):
     emitter = _FakeEmitter()
     ctx = SimpleNamespace(
         query="分析一下",
+        scope=clinical_scope("clinical.analysis", agent_kind="consultation_room"),
+        settings=SimpleNamespace(),
         record=SimpleNamespace(run_id="run_analysis", metrics={}, goal_statuses={}),
         emitter=emitter,
     )
@@ -539,6 +570,8 @@ def test_summary_subtask_emits_draft_without_writing_clinical_data():
     emitter = _FakeEmitter()
     ctx = SimpleNamespace(
         query="总结一下",
+        scope=clinical_scope("clinical.summary", agent_kind="consultation_room"),
+        settings=SimpleNamespace(),
         memory=SimpleNamespace(turns=[{"user": "我头痛三天了", "assistant": "有无发热？"}]),
         record=SimpleNamespace(run_id="run_summary", metrics={}, goal_statuses={}),
         llm_budget=_FakeBudget(),

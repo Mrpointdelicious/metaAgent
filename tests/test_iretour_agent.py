@@ -12,7 +12,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
-from meta_agent.agent.schemas import GoHistoryArgs, TourHistoryArgs
+from meta_agent.agent.schemas import GoHistoryArgs, SessionArgs, TourHistoryArgs, TrendArgs
 from meta_agent.agent.tools import available_tools, build_tools
 from meta_agent.contracts import DomainError
 from meta_agent.tools.ai_webapi import IRETOUR_REPORT_ENDPOINTS, AIWebApiClient
@@ -28,9 +28,23 @@ def test_tour_history_uses_its_own_filter_contract():
     assert args.model_dump()["record_scope"] == "with_result"
     assert TourHistoryArgs(record_scope="without_result").record_scope == "without_result"
     assert TourHistoryArgs(activity_scope="all").activity_scope == "all"
-    assert GoHistoryArgs(record_scope="past").record_scope == "past"
+    assert GoHistoryArgs(record_scope="reports").record_scope == "reports"
+    assert GoHistoryArgs(record_scope="plans", project_scope="walking").project_scope == "walking"
+    for invalid in (
+        {"record_scope": "past"},
+        {"record_scope": "with_result"},
+        {"project_scope": "unknown"},
+        {"training_state": "interrupted"},
+    ):
+        with pytest.raises(ValidationError):
+            GoHistoryArgs(**invalid)
+    assert SessionArgs(detail_level="summary").detail_level == "summary"
+    assert SessionArgs(detail_level="brief").detail_level == "brief"
+    assert TrendArgs(detail_level="summary").detail_level == "summary"
     with pytest.raises(ValidationError):
-        GoHistoryArgs(record_scope="with_result")
+        SessionArgs(detail_level="compact")
+    with pytest.raises(ValidationError):
+        TrendArgs(detail_level="compact")
 
 
 @pytest.mark.parametrize(
@@ -57,7 +71,10 @@ def test_tour_history_paging_and_selected_session_keep_identity_and_evidence():
                 for r in first.record.results.values()
                 if r.outputs.get("tool_name") == "get_iretour_patient_history"
             )
-            evidence = await c.repository.evidence(SCOPE.scope_hash, task.evidence_ids[0])
+            # 运行时绑定可信 scope 后会写入 policy_scope，证据按本轮实际 scope 保存。
+            evidence = await c.repository.evidence(
+                first.context.scope.scope_hash, task.evidence_ids[0]
+            )
             ref = evidence.payload["data"]["items"][0]["session_ref"]
             activate(
                 c,
@@ -93,7 +110,9 @@ def test_tour_history_paging_and_selected_session_keep_identity_and_evidence():
                 body["system_context"]["patient_identity"]["value"] == "3799" for _, body in calls
             )
             assert not any(name == "resolve_patient_identity" for name, _ in backend.calls)
-            memory = await c.repository.conversation(SCOPE.thread_id("c1"))
+            memory = await c.repository.conversation(
+                first.context.scope.thread_id(first.record.conversation_id)
+            )
             assert ref in json.dumps(memory.agent_messages)
             assert third.record.status == "succeeded"
 

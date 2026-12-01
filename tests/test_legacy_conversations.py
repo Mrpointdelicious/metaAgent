@@ -55,7 +55,14 @@ def app_for(container):
 @pytest.mark.parametrize("entry", ["chat", "messages", "list", "post_messages"])
 def test_verified_old_id_restores_history_and_sanitizes_runtime_state(entry):
     async def check():
-        async with runtime(legacy_conversation_client="primary", service_bearer_token="test") as (
+        async with runtime(
+            legacy_conversation_client="primary",
+            service_bearer_token="test",
+            # Legacy recovery is only admitted in deployments without an extra
+            # access-policy scope; keep the fixture in that configuration so the
+            # ownership checks below are the real gate under test.
+            hospital_ops_open_to_all_roles=True,
+        ) as (
             container,
             _,
         ):
@@ -146,7 +153,10 @@ def test_verified_old_id_restores_history_and_sanitizes_runtime_state(entry):
 )
 def test_unverifiable_or_expired_old_conversations_are_not_recovered(case):
     async def check():
-        async with runtime(legacy_conversation_client="" if case == "disabled" else "primary") as (
+        async with runtime(
+            legacy_conversation_client="" if case == "disabled" else "primary",
+            hospital_ops_open_to_all_roles=True,
+        ) as (
             container,
             _,
         ):
@@ -190,7 +200,9 @@ def test_unverifiable_or_expired_old_conversations_are_not_recovered(case):
 
 def test_migration_resumes_without_overwriting_newer_conversation_state():
     async def check():
-        async with runtime(legacy_conversation_client="primary") as (c, _):
+        async with runtime(
+            legacy_conversation_client="primary", hospital_ops_open_to_all_roles=True
+        ) as (c, _):
             await seed_legacy(c.repository)
             newer = ConversationState(turns=[{"user": "新问题", "assistant": "新回答"}])
             await c.repository.save_conversation(SCOPE.thread_id(CID), newer)

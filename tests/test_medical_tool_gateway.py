@@ -14,9 +14,11 @@ import asyncio
 import httpx
 import pytest
 
+from meta_agent.medical_tools.contracts import ToolContext
 from meta_agent.medical_tools.errors import ToolError
 from meta_agent.medical_tools.gateway import MedicalToolGateway
 from meta_agent.medical_tools.registry import registry, require_enabled
+from meta_agent.orchestration.identity import TrustedScope
 from meta_agent.tools import ai_webapi
 from meta_agent.tools.ai_webapi import AIWebApiClient
 from tests.helpers.settings import AppTestSettings
@@ -38,6 +40,14 @@ def _settings(**kwargs):
     }
     values.update(kwargs)
     return AppTestSettings(**values)
+
+
+def _context(space_id=None):
+    """业务调用必须携带可信 scope；空间类工具还要求 spaceId 与 scope 一致。"""
+    scope = TrustedScope(
+        tenant_id="tenant", end_user_id="actor", role="patient", space_id=space_id
+    )
+    return ToolContext(scope=scope, request_id="req-1", conversation_id="conv-1")
 
 
 def _transport(seen: list[str]):
@@ -106,7 +116,9 @@ def test_gateway_routes_doctors_to_local_platform_endpoint():
         client = AIWebApiClient(_settings(), transport=_transport(seen))
         gateway = MedicalToolGateway(_settings(), backend=client)
         try:
-            body = await gateway.post("search_doctors", {"spaceId": "67ecd511"})
+            body = await gateway.post(
+                "search_doctors", {"spaceId": "67ecd511"}, _context("67ecd511")
+            )
         finally:
             await client.close()
         paths = [httpx.URL(url).path for url in seen]
@@ -123,11 +135,12 @@ def test_gateway_falls_back_to_synthetic_backend():
 
     async def check():
         backend = SyntheticBackend()
-        gateway = MedicalToolGateway(_settings(), backend=backend)
-        await gateway.post("search_doctors", {"spaceId": "space"})
+        # 机构目录对患者开放才能在可信 scope 下调用（模拟测试服 .env 口径）。
+        gateway = MedicalToolGateway(_settings(hospital_ops_open_to_all_roles=True), backend=backend)
+        await gateway.post("search_doctors", {"spaceId": "space"}, _context("space"))
         assert [name for name, _ in backend.calls] == ["search_doctors"]
         assert await gateway.artifact_available("http://x/y.png") is True
-        assert await gateway.directory() == backend.directory_entries
+        assert await gateway.directory(_context()) == backend.directory_entries
 
     asyncio.run(check())
 
@@ -139,7 +152,7 @@ def test_dry_run_never_touches_upstream():
         client = AIWebApiClient(settings, transport=_transport(seen))
         gateway = MedicalToolGateway(settings, backend=client)
         try:
-            await gateway.post("search_doctors", {"spaceId": "space"})
+            await gateway.post("search_doctors", {"spaceId": "space"}, _context("space"))
         finally:
             await client.close()
         assert seen == []

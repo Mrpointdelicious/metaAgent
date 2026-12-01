@@ -138,7 +138,10 @@ def test_agent_history_keeps_tool_refs_for_followup_and_is_patient_scoped():
         async with runtime() as (c, backend):
             activate(c, [tool_call("get_iretour_session_analysis"), AIMessage("这次是平衡训练。")])
             first = await c.application.execute(request("这次训练是什么", scope=SCOPE))
-            memory = await c.repository.conversation(SCOPE.thread_id("c1"))
+            # Conversations are persisted under the capability-bound scope chosen
+            # by the selector, not the raw scope passed to the request.
+            thread = first.context.scope.thread_id(first.record.conversation_id)
+            memory = await c.repository.conversation(thread)
             assert any("synthetic-tour-1" in json.dumps(m) for m in memory.agent_messages)
             other = patient_scope("tenant", "actor", "3780")
             assert not (await c.repository.conversation(other.thread_id("c1"))).agent_messages
@@ -248,7 +251,7 @@ def test_agent_cancellation_stops_inflight_tool_and_emits_completed():
             while "get_patient_consultation" not in backend.entered:
                 await asyncio.sleep(0)
             await backend.entered["get_patient_consultation"].wait()
-            await c.application.cancel(SCOPE.scope_hash, run.record.run_id)
+            await c.application.cancel(run.record.scope_key, run.record.run_id)
             assert run.record.status == "cancelled"
             assert run.record.events[-1].type == "completed"
             assert "get_patient_consultation" in backend.cancelled
@@ -278,7 +281,9 @@ def test_expired_tool_evidence_is_replaced_before_next_model_call():
                 for r in first.record.results.values()
                 if r.outputs.get("tool_name") == "get_patient_consultation"
             )
-            await c.repository.delete("evidence", SCOPE.scope_hash, task.evidence_ids[0])
+            await c.repository.delete(
+                "evidence", first.context.scope.scope_hash, task.evidence_ids[0]
+            )
             activate(
                 c,
                 [
