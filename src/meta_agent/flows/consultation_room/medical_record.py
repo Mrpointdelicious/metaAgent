@@ -30,7 +30,13 @@ import httpx
 
 from meta_agent.adapters.text import model_text
 from meta_agent.application.context import RunContext
+from meta_agent.application.patient_context import remember_patient_basic
 from meta_agent.contracts import DomainError
+from meta_agent.domains.patient_basic import (
+    SOURCE_WEBYUN_MEDICAL,
+    PatientBasic,
+    from_medical_info,
+)
 from meta_agent.observability.trace import CURRENT_RUN_ID
 
 from .client import ConsultationClient
@@ -405,7 +411,12 @@ async def _login_once(client: Any, settings, *, run_id: str | None, attempt: int
             extra={
                 "run_id": run_id,
                 "event_type": "http_call",
-                "fields": {"step": "login", "method": "POST", "url": _login_url(settings), "error": "timeout"},
+                "fields": {
+                    "step": "login",
+                    "method": "POST",
+                    "url": _login_url(settings),
+                    "error": "timeout",
+                },
             },
         )
         raise DomainError(
@@ -578,6 +589,31 @@ async def _get_medical_info(client: Any, token: str, phone: str) -> dict[str, An
     return parse_medical_data(resp.text).get("data", {})
 
 
+async def load_webyun_profile(ctx: RunContext) -> PatientBasic:
+    """读取一次 webyun 患者基本信息，供问诊房间基础问答使用。
+
+    只取 PatientDetails 中的核心字段；不保存全量病历，不缓存 token。
+    无 patientphone 时返回 skipped，不发起网络请求。
+    """
+    phone = _phone(ctx, "patientphone", "phone", "requesterphone")
+    if not phone:
+        return PatientBasic(status="skipped", source=SOURCE_WEBYUN_MEDICAL)
+    client = ConsultationClient(ctx)
+    token = await _login(client, ctx.settings)
+    resp = await _get(
+        client,
+        MEDICAL_INFO_URL,
+        token=token,
+        params={"Phone": phone},
+        step="patient_basic",
+        label="患者基本信息查询",
+    )
+    data = parse_medical_data(resp.text).get("data", {})
+    return from_medical_info(
+        data, sex_codes=getattr(ctx.settings, "patient_basic_sex_codes", None)
+    )
+
+
 async def _get_user_role(client: Any, token: str, phone: str) -> dict[str, str]:
     resp = await _get(
         client,
@@ -631,6 +667,12 @@ async def run_medical_record(ctx: RunContext, query: str, model: Any) -> str:
         )
 
     medical_data = await _get_medical_info(client, token, patient_phone)
+    basic = from_medical_info(
+        medical_data, sex_codes=getattr(ctx.settings, "patient_basic_sex_codes", None)
+    )
+    if basic.status == "loaded":
+        # 同一响应顺手建立会话快照，后续基础问答不再单独取一次。
+        remember_patient_basic(ctx, basic)
 
     user_role = await _get_user_role(client, token, patient_phone)
     user_id = user_role.get("UserId", "")

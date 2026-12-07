@@ -20,6 +20,12 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text  # noqa: F401
+from meta_agent.application.patient_context import ensure_patient_basic
+from meta_agent.domains.patient_basic import (
+    SOURCE_WEBYUN_MEDICAL,
+    PatientBasic,
+    from_medical_info,
+)
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import (
     MEDICAL_INFO_URL,
@@ -27,6 +33,7 @@ from meta_agent.flows.consultation_room.medical_record import (
     _get,
     _login,
     _phone,
+    parse_medical_data,
 )
 from meta_agent.flows.consultation_room.transcript import build_transcript
 
@@ -119,6 +126,51 @@ def format_patient_profile(profile: dict[str, str]) -> str:
     return "\n".join(f"- {label}：{value}" for label, value in profile.items())
 
 
+async def _fetch_profile(ctx: RunContext) -> PatientBasic:
+    """首次分诊时读取一次病历接口；后续轮次由 ensure 的快照复用。"""
+    phone = _phone(ctx, "patientphone", "phone", "requesterphone")
+    if not phone:
+        return PatientBasic(status="skipped", source=SOURCE_WEBYUN_MEDICAL)
+    client = ConsultationClient(ctx)
+    token = await _login(client, ctx.settings)
+    resp = await _get(
+        client,
+        MEDICAL_INFO_URL,
+        token=token,
+        params={"Phone": phone},
+        step="consultation_history",
+        label="病史查询",
+    )
+    data = parse_medical_data(resp.text).get("data", {})
+    return from_medical_info(
+        data, sex_codes=getattr(ctx.settings, "patient_basic_sex_codes", None)
+    )
+
+
+def _profile_for_prompt(basic: PatientBasic) -> dict[str, str]:
+    facts = basic.facts
+    profile: dict[str, str] = {}
+    if facts.get("sex"):
+        profile["性别"] = facts["sex"]
+    if facts.get("age"):
+        profile["年龄"] = f"{facts['age']}岁"
+    if facts.get("height_cm"):
+        profile["身高"] = f"{facts['height_cm']}cm"
+    if facts.get("weight_kg"):
+        profile["体重"] = f"{facts['weight_kg']}kg"
+    if facts.get("diagnosis"):
+        profile["档案诊断"] = facts["diagnosis"]
+    if facts.get("medical_history"):
+        profile["既往病史"] = facts["medical_history"]
+    if facts.get("allergy_history"):
+        profile["过敏史"] = facts["allergy_history"]
+    if facts.get("medication"):
+        profile["用药情况"] = facts["medication"]
+    if facts.get("family_history"):
+        profile["家族史"] = facts["family_history"]
+    return profile
+
+
 def parse_medical_history(body: str) -> dict[str, str]:
     """从病历接口响应提取 MedicalHistory（Dify「提取病史」节点）。"""
     try:
@@ -186,39 +238,19 @@ async def run_triage(ctx: RunContext, model: Any) -> str:
             "consultation_model_unavailable", "分诊模型暂不可用。", outcome="unavailable"
         )
 
-    client = ConsultationClient(ctx)
-    token = ""
+    basic = await ensure_patient_basic(ctx, lambda: _fetch_profile(ctx))
     history_value = "null"
     patient_profile: dict[str, str] = {}
-    phone = _phone(ctx, "patientphone", "phone", "requesterphone")
-    if phone:
-        try:
-            token = await _login(client, ctx.settings)
-            resp = await _get(
-                client,
-                MEDICAL_INFO_URL,
-                token=token,
-                params={"Phone": phone},
-                step="consultation_history",
-                label="病史查询",
-            )
-            history_value = parse_medical_history(resp.text)["history_value"]
-            patient_profile = parse_patient_profile(resp.text)
-        except Exception as exc:  # 病史不可用按无病史分诊继续，不阻断
-            logger.warning(
-                "ai_consultation history unavailable, continuing without",
-                extra={
-                    "run_id": ctx.record.run_id,
-                    "event_type": "consultation_history_unavailable",
-                    "fields": {"error": type(exc).__name__},
-                },
-            )
-    else:
+    if basic is not None and basic.status == "loaded":
+        history_value = basic.facts.get("medical_history") or "null"
+        patient_profile = _profile_for_prompt(basic)
+    if history_value == "null":
         logger.warning(
-            "ai_consultation history skipped, patient phone missing",
+            "ai_consultation history unavailable, continuing without",
             extra={
                 "run_id": ctx.record.run_id,
-                "event_type": "consultation_history_missing_phone",
+                "event_type": "consultation_history_unavailable",
+                "fields": {"status": getattr(basic, "status", "missing")},
             },
         )
 

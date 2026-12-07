@@ -12,6 +12,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+from meta_agent.contracts import ConversationState
 from meta_agent.flows.ai_consultation.booking import (
     extract_doctor_name,
     named_booking_answer,
@@ -78,7 +79,7 @@ def _ctx(query: str) -> SimpleNamespace:
     emitter = _FakeEmitter(record)
     return SimpleNamespace(
         query=query,
-        memory=SimpleNamespace(turns=[]),
+        memory=ConversationState(),
         record=record,
         llm_budget=SimpleNamespace(take=_async_none),
         emitter=emitter,
@@ -99,6 +100,11 @@ def _ctx(query: str) -> SimpleNamespace:
             knowledge_sources=[],
             knowledge_context_tokens=4000,
             max_tool_response_bytes=2_000_000,
+            patient_basic_enabled=True,
+            patient_basic_ttl_seconds=14400,
+            patient_basic_timeout_seconds=3.0,
+            patient_basic_max_chars=700,
+            patient_basic_sex_codes={},
         ),
     )
 
@@ -359,6 +365,50 @@ def test_triage_flow_degrades_without_medical_kb(monkeypatch):
     assert text.startswith("[Answer:]")
     assert ctx.record.metrics["consultation_medical_kb_hit"] == "false"
     assert "（空）" in model.prompt
+
+
+def test_triage_reuses_patient_snapshot_without_second_login(monkeypatch):
+    """连续两次分诊只登录/取病历一次，第二次直接读会话快照。"""
+    import meta_agent.flows.ai_consultation.diagnosis as diagnosis
+
+    body = json.dumps(
+        {"data": {"PatientDetails": {"Sex": "男", "Age": "68", "MedicalHistory": "高血压10年"}}},
+        ensure_ascii=False,
+    )
+    login_calls = 0
+    get_calls = 0
+
+    async def fake_login(client, settings):
+        nonlocal login_calls
+        login_calls += 1
+        return "token"
+
+    class _Resp:
+        text = body
+
+    async def fake_get(client, url, *, token, params, step, label):
+        nonlocal get_calls
+        get_calls += 1
+        return _Resp()
+
+    async def fake_search(ctx, query, domain="health"):
+        return {"status": "ok", "context": "", "sources": [], "gaps": [], "trace_id": "t"}
+
+    monkeypatch.setattr(diagnosis, "_login", fake_login)
+    monkeypatch.setattr(diagnosis, "_get", fake_get)
+    monkeypatch.setattr(diagnosis, "search_maxkb", fake_search)
+    monkeypatch.setattr(diagnosis, "build_transcript", lambda ctx: "用户（本轮）：最近头晕")
+
+    ctx = _ctx("最近头晕")
+    ctx.business_inputs = {"patientphone": "13800000000"}
+    first_model = _FakeModel("请问最近血压控制得怎么样？")
+    asyncio.run(diagnosis.run_triage(ctx, first_model))
+    second_model = _FakeModel("请问睡眠怎么样？")
+    asyncio.run(diagnosis.run_triage(ctx, second_model))
+
+    assert login_calls == 1
+    assert get_calls == 1
+    assert "- 年龄：68岁" in second_model.prompt
 
 
 def test_booking_suffix_wording():

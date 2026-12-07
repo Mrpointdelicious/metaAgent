@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from meta_agent.agent.context import BASIC_COMMAND_SYSTEM_PROMPT
 from meta_agent.agent.results import collect_agent_results
 from meta_agent.agent.tools import BASIC_COMMAND_TOOLS
+from meta_agent.application.patient_context import ensure_patient_basic
 from meta_agent.contracts import DomainError
 from meta_agent.flows.default.post_process import post_process
 from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
@@ -34,7 +35,7 @@ from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_ru
 from .analysis import run_analysis
 from .invite_doctor import run_invite_doctor
 from .medical_order import run_medical_order
-from .medical_record import _extract_content, run_medical_record
+from .medical_record import _extract_content, load_webyun_profile, run_medical_record
 from .prescription import run_prescription
 from .prompts import SUMMARY_PROMPT
 from .scale_assessment import run_scale_assessment
@@ -53,6 +54,8 @@ async def _basic_or_command(
     ctx: RunContext, category: str, reason: str, application: ApplicationService
 ) -> None:
     """基础问答 + 指令：用独立子代理（知识库工具 + 指令工具）作答。"""
+    # 问诊房间基础问答此前完全拿不到患者档案；首次进入时取一次并写入会话快照。
+    await ensure_patient_basic(ctx, lambda: load_webyun_profile(ctx))
     runtime = application.agent_runtime
     if runtime is None:
         raise DomainError(

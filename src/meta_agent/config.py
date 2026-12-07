@@ -292,6 +292,14 @@ class Settings(BaseSettings):
     # “不得提及患者姓名”提示词约束）。默认关闭，联调阶段保持 false。
     patient_brief_include_name: bool = False
     multisource_patient_context_enabled: bool = False
+    # 会话级患者基本信息快照：首轮取一次，后续轮次注入固定提示词，
+    # 不再每轮调用患者信息 API。TTL 到期后下一轮才刷新。
+    patient_basic_enabled: bool = True
+    patient_basic_ttl_seconds: int = Field(default=14400, ge=60, le=86400)
+    patient_basic_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15)
+    patient_basic_max_chars: int = Field(default=700, ge=200, le=2000)
+    # 上游性别数字代码映射（如 {"1":"男","2":"女"}）；留空时数字代码不猜测。
+    patient_basic_sex_codes: dict[str, str] = Field(default_factory=dict)
     iretour_reports_enabled: bool = False
     irecog_reports_enabled: bool = False
     assessment_reports_enabled: bool = False

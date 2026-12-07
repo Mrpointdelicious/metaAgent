@@ -23,6 +23,7 @@ from meta_agent.agent.tools import (
     tool_allowed,
 )
 from meta_agent.application.context import RunContext
+from meta_agent.application.patient_context import ensure_patient_basic, load_v2_profile
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
@@ -285,9 +286,9 @@ class SingleAgentRuntime:
             ctx.system_prompt = system_prompt
             try:
                 messages = await fresh_history(messages_from_dict(ctx.memory.agent_messages), ctx)
-                if enrich_profile and ctx.scope.has_patient:
-                    profile = await invoke_tool(ctx, "get_patient_profile", {})
-                    ctx.record.metrics["patient_profile_context"] = profile
+                if enrich_profile and ctx.scope.has_patient and ctx.patient_basic is None:
+                    # 会话首轮取一次；后续轮次读会话快照，不再调患者信息 API。
+                    await ensure_patient_basic(ctx, lambda: load_v2_profile(ctx))
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"
                 await ctx.emitter.emit("progress", {"stage": "agent", "text": stage_text})
