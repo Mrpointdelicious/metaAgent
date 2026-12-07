@@ -152,13 +152,24 @@ def _record(
     now: float,
 ) -> None:
     ctx.record.metrics["patient_basic_status"] = status
-    if basic is None:
-        return
-    ctx.record.metrics["patient_basic_source"] = basic.source
-    ctx.record.metrics["patient_basic_fields"] = len(basic.facts)
-    ctx.record.metrics["patient_basic_missing"] = list(basic.missing)
-    if basic.fetched_at:
-        ctx.record.metrics["patient_basic_age_seconds"] = round(max(0.0, now - basic.fetched_at), 1)
+    log_fields: dict[str, object] = {"status": status}
+    if basic is not None:
+        ctx.record.metrics["patient_basic_source"] = basic.source
+        ctx.record.metrics["patient_basic_fields"] = len(basic.facts)
+        ctx.record.metrics["patient_basic_missing"] = list(basic.missing)
+        log_fields.update(source=basic.source, field_count=len(basic.facts))
+        if basic.fetched_at:
+            age_seconds = round(max(0.0, now - basic.fetched_at), 1)
+            ctx.record.metrics["patient_basic_age_seconds"] = age_seconds
+            log_fields["age_seconds"] = age_seconds
+    logger.info(
+        "patient basic resolved",
+        extra={
+            "event_type": "patient_basic_resolved",
+            "run_id": getattr(ctx.record, "run_id", ""),
+            "fields": log_fields,
+        },
+    )
 
 
 __all__ = [
