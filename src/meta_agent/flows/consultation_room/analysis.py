@@ -19,6 +19,7 @@ from .medical_record import (
     _get,
     _login,
     _phone,
+    disease_from_basic,
 )
 from .prompts import ANALYSIS_PROMPT
 
@@ -41,33 +42,33 @@ async def run_analysis(ctx: RunContext, query: str, model: Any) -> str:
         )
 
     client = ConsultationClient(ctx, "clinical.analysis")
-    token = await _login(client, ctx.settings)
-
-    # 病情与对话都是可选输入：缺失或接口失败只告警，不阻断；两者都空才明确不可用。
-    disease = ""
-    patient_phone = _phone(ctx, "patientphone", "phone")
-    if patient_phone:
-        try:
-            medical_resp = await _get(
-                client,
-                MEDICAL_INFO_URL,
-                token=token,
-                params={"Phone": patient_phone},
-                step="analysis_medical",
-                label="病历信息查询",
-            )
-            disease = parse_disease(medical_resp.text).get("disease", "")
-        except DomainError as exc:
-            logger.warning(
-                "analysis disease unavailable, continuing",
-                extra={
-                    "run_id": ctx.record.run_id,
-                    "event_type": "consultation_analysis_disease_unavailable",
-                    "fields": {"code": exc.code},
-                },
-            )
-
     chat_body = client.encounter_summary()
+
+    # 病情与对话都是可选输入：优先用会话快照，缺失时才登录取病历。
+    disease = disease_from_basic(ctx.patient_basic)
+    if not disease:
+        patient_phone = _phone(ctx, "patientphone", "phone")
+        if patient_phone:
+            try:
+                token = await _login(client, ctx.settings)
+                medical_resp = await _get(
+                    client,
+                    MEDICAL_INFO_URL,
+                    token=token,
+                    params={"Phone": patient_phone},
+                    step="analysis_medical",
+                    label="病历信息查询",
+                )
+                disease = parse_disease(medical_resp.text).get("disease", "")
+            except DomainError as exc:
+                logger.warning(
+                    "analysis disease unavailable, continuing",
+                    extra={
+                        "run_id": ctx.record.run_id,
+                        "event_type": "consultation_analysis_disease_unavailable",
+                        "fields": {"code": exc.code},
+                    },
+                )
 
     if not disease and not chat_body:
         raise DomainError(

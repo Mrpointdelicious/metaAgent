@@ -15,11 +15,13 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from meta_agent.application.patient_context import ensure_scoped_patient_basic
 from meta_agent.contracts import DomainError
 from meta_agent.observability.trace import CURRENT_RUN_ID
 from meta_agent.orchestration.capabilities import require_for_run
 
 from .classifier import parse_classification
+from .medical_record import load_webyun_profile
 from .prompts import CATEGORIES, CLASSIFIER_PROMPT
 from .subtasks import route
 
@@ -28,6 +30,11 @@ if TYPE_CHECKING:
     from meta_agent.application.service import ApplicationService
 
 logger = logging.getLogger(__name__)
+
+# 这些子任务会用到患者病情/基础信息；分类后先建一次快照，后续子任务复用。
+_PATIENT_BASIC_CATEGORIES = frozenset(
+    {"基础问答", "邀请医生", "处方配置", "量表测评", "医嘱填写", "评估分析"}
+)
 
 
 class Flow:
@@ -84,6 +91,10 @@ class Flow:
                 "fields": {"category": category},
             },
         )
+
+        if category in _PATIENT_BASIC_CATEGORIES:
+            # 有 v2 患者身份走 get_patient_profile；医生房间回退 webyun 基本信息。
+            await ensure_scoped_patient_basic(ctx, lambda: load_webyun_profile(ctx))
 
         # 分类结果不直接输出，只用来选择子流程；由子流程产出 answer_part.text。
         # 子流程全部成功后才把本分支标记为 succeeded，否则失败会保留

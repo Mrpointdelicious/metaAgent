@@ -614,6 +614,31 @@ async def load_webyun_profile(ctx: RunContext) -> PatientBasic:
     )
 
 
+def disease_from_basic(basic: PatientBasic | None) -> str:
+    """从会话快照取第一个病种，避免子任务再次登录+取病历。"""
+    if basic is None or basic.status != "loaded":
+        return ""
+    text = basic.facts.get("medical_history") or basic.facts.get("diagnosis") or ""
+    return text.split("，")[0].split(",")[0].strip()
+
+
+def medical_text_from_basic(basic: PatientBasic | None) -> str:
+    """把快照还原成病历接口的最小形状，供现有解析/LLM 提取函数复用。"""
+    if basic is None or basic.status != "loaded":
+        return ""
+    details: dict[str, str] = {}
+    history = basic.facts.get("medical_history") or basic.facts.get("diagnosis")
+    if history:
+        details["MedicalHistory"] = history
+    if basic.facts.get("diagnosis"):
+        details["DiseaseName"] = basic.facts["diagnosis"]
+    if basic.facts.get("allergy_history"):
+        details["AllergyHistory"] = basic.facts["allergy_history"]
+    if not details:
+        return ""
+    return json.dumps({"data": {"PatientDetails": details}}, ensure_ascii=False)
+
+
 async def _get_user_role(client: Any, token: str, phone: str) -> dict[str, str]:
     resp = await _get(
         client,

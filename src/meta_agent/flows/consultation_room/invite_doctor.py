@@ -21,7 +21,14 @@ from meta_agent.application.context import RunContext
 from meta_agent.contracts import DomainError
 
 from .client import ConsultationClient
-from .medical_record import MEDICAL_INFO_URL, _extract_content, _get, _login, _phone
+from .medical_record import (
+    MEDICAL_INFO_URL,
+    _extract_content,
+    _get,
+    _login,
+    _phone,
+    disease_from_basic,
+)
 from .prompts import DOCTOR_RECOMMEND_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -207,37 +214,38 @@ async def run_invite_doctor(ctx: RunContext, model: Any) -> str:
 
     doctors = _extract_doctors(doctors_resp.text)
 
-    # 病症是可选输入：患者手机号缺失或病历接口不可用都不阻断推荐，告警后按空继续。
-    patient_phone = _phone(ctx, "patientphone", "phone")
-    disease = ""
-    if not patient_phone:
-        logger.warning(
-            "disease skipped, patient phone missing",
-            extra={
-                "run_id": ctx.record.run_id,
-                "event_type": "invite_doctor_disease_skipped",
-            },
-        )
-    else:
-        try:
-            medical_resp = await _get(
-                client,
-                MEDICAL_INFO_URL,
-                token=token,
-                params={"Phone": patient_phone},
-                step="invite_doctor_medical",
-                label="病历信息查询",
-            )
-            disease = parse_disease(medical_resp.text).get("disease", "")
-        except DomainError as exc:
+    # 病症是可选输入：优先用会话快照，缺失时才取病历；患者手机号缺失也不阻断推荐。
+    disease = disease_from_basic(ctx.patient_basic)
+    if not disease:
+        patient_phone = _phone(ctx, "patientphone", "phone")
+        if not patient_phone:
             logger.warning(
-                "disease unavailable, continuing with empty disease",
+                "disease skipped, patient phone missing",
                 extra={
                     "run_id": ctx.record.run_id,
-                    "event_type": "invite_doctor_disease_unavailable",
-                    "fields": {"code": exc.code},
+                    "event_type": "invite_doctor_disease_skipped",
                 },
             )
+        else:
+            try:
+                medical_resp = await _get(
+                    client,
+                    MEDICAL_INFO_URL,
+                    token=token,
+                    params={"Phone": patient_phone},
+                    step="invite_doctor_medical",
+                    label="病历信息查询",
+                )
+                disease = parse_disease(medical_resp.text).get("disease", "")
+            except DomainError as exc:
+                logger.warning(
+                    "disease unavailable, continuing with empty disease",
+                    extra={
+                        "run_id": ctx.record.run_id,
+                        "event_type": "invite_doctor_disease_unavailable",
+                        "fields": {"code": exc.code},
+                    },
+                )
 
     # 有在线医生才走 LLM 推荐；无医生时 arg2 为空，parse_doctor_recommendation 走兜底文案。
     if doctors:

@@ -26,6 +26,7 @@ from .medical_record import (
     _get,
     _login,
     _phone,
+    disease_from_basic,
 )
 from .prompts import MEDICAL_ORDER_PROMPT
 
@@ -96,39 +97,40 @@ async def run_medical_order(ctx: RunContext, query: str, model: Any) -> str:
         )
 
     client = ConsultationClient(ctx, "clinical.order")
-    token = await _login(client, ctx.settings)
 
-    # 患者病情是可选输入：手机号缺失或病历接口不可用都不阻断，告警后按空继续。
-    patient_phone = _phone(ctx, "patientphone", "phone")
-    disease = ""
-    if not patient_phone:
-        logger.warning(
-            "medical order disease skipped, patient phone missing",
-            extra={
-                "run_id": ctx.record.run_id,
-                "event_type": "medical_order_disease_skipped_missing_phone",
-            },
-        )
-    else:
-        try:
-            medical_resp = await _get(
-                client,
-                MEDICAL_INFO_URL,
-                token=token,
-                params={"Phone": patient_phone},
-                step="medical_order_medical",
-                label="病历信息查询",
-            )
-            disease = parse_disease(medical_resp.text).get("disease", "")
-        except DomainError as exc:
+    # 患者病情是可选输入：优先用会话快照，缺失时才登录取病历。
+    disease = disease_from_basic(ctx.patient_basic)
+    if not disease:
+        patient_phone = _phone(ctx, "patientphone", "phone")
+        if not patient_phone:
             logger.warning(
-                "medical order disease unavailable, continuing with empty",
+                "medical order disease skipped, patient phone missing",
                 extra={
                     "run_id": ctx.record.run_id,
-                    "event_type": "medical_order_disease_unavailable_continuing",
-                    "fields": {"code": exc.code},
+                    "event_type": "medical_order_disease_skipped_missing_phone",
                 },
             )
+        else:
+            token = await _login(client, ctx.settings)
+            try:
+                medical_resp = await _get(
+                    client,
+                    MEDICAL_INFO_URL,
+                    token=token,
+                    params={"Phone": patient_phone},
+                    step="medical_order_medical",
+                    label="病历信息查询",
+                )
+                disease = parse_disease(medical_resp.text).get("disease", "")
+            except DomainError as exc:
+                logger.warning(
+                    "medical order disease unavailable, continuing with empty",
+                    extra={
+                        "run_id": ctx.record.run_id,
+                        "event_type": "medical_order_disease_unavailable_continuing",
+                        "fields": {"code": exc.code},
+                    },
+                )
 
     chat_body = client.encounter_summary()
 

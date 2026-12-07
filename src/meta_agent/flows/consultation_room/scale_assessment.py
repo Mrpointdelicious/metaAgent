@@ -37,6 +37,7 @@ from .medical_record import (
     _login,
     _phone,
     _to_text,
+    medical_text_from_basic,
 )
 from .prescription import (
     PRESCRIPTION_INTENT_PROMPT,
@@ -500,37 +501,38 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
 
     conversation = client.encounter_summary()
 
-    # 病历信息（可选）：提取疾病用，缺失/不可用都按空继续。
-    patient_phone = _phone(ctx, "patientphone", "phone")
-    medical_text = ""
-    if not patient_phone:
-        logger.warning(
-            "scale medical info skipped, patient phone missing",
-            extra={
-                "run_id": ctx.record.run_id,
-                "event_type": "scale_medical_skipped_missing_phone",
-            },
-        )
-    else:
-        try:
-            medical_resp = await _get(
-                client,
-                MEDICAL_INFO_URL,
-                token=token,
-                params={"Phone": patient_phone},
-                step="scale_medical",
-                label="病历信息查询",
-            )
-            medical_text = medical_resp.text
-        except DomainError as exc:
+    # 病历信息（可选）：优先用会话快照，缺失时才取病历；都不可用按空继续。
+    medical_text = medical_text_from_basic(ctx.patient_basic)
+    if not medical_text:
+        patient_phone = _phone(ctx, "patientphone", "phone")
+        if not patient_phone:
             logger.warning(
-                "scale medical info unavailable, continuing with empty",
+                "scale medical info skipped, patient phone missing",
                 extra={
                     "run_id": ctx.record.run_id,
-                    "event_type": "scale_medical_unavailable_continuing",
-                    "fields": {"code": exc.code},
+                    "event_type": "scale_medical_skipped_missing_phone",
                 },
             )
+        else:
+            try:
+                medical_resp = await _get(
+                    client,
+                    MEDICAL_INFO_URL,
+                    token=token,
+                    params={"Phone": patient_phone},
+                    step="scale_medical",
+                    label="病历信息查询",
+                )
+                medical_text = medical_resp.text
+            except DomainError as exc:
+                logger.warning(
+                    "scale medical info unavailable, continuing with empty",
+                    extra={
+                        "run_id": ctx.record.run_id,
+                        "event_type": "scale_medical_unavailable_continuing",
+                        "fields": {"code": exc.code},
+                    },
+                )
 
     # 使用已配置模型提取检索词，覆盖当前问诊私有变量。
     last_disease = ctx.memory.get_variable("disease") or ""
