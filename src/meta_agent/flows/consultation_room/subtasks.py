@@ -55,7 +55,7 @@ async def _basic_or_command(
 ) -> None:
     """基础问答 + 指令：用独立子代理（知识库工具 + 指令工具）作答。"""
     # 问诊房间基础问答此前完全拿不到患者档案；首轮由 Flow 预热，直接调用时兜底。
-    if ctx.patient_basic is None:
+    if category == "基础问答" and ctx.patient_basic is None:
         await ensure_scoped_patient_basic(ctx, lambda: load_webyun_profile(ctx))
     runtime = application.agent_runtime
     if runtime is None:
