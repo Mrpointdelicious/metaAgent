@@ -20,7 +20,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text  # noqa: F401
-from meta_agent.application.patient_context import ensure_patient_basic
+from meta_agent.application.patient_context import ensure_scoped_patient_basic
 from meta_agent.domains.patient_basic import (
     SOURCE_WEBYUN_MEDICAL,
     PatientBasic,
@@ -238,7 +238,7 @@ async def run_triage(ctx: RunContext, model: Any) -> str:
             "consultation_model_unavailable", "分诊模型暂不可用。", outcome="unavailable"
         )
 
-    basic = await ensure_patient_basic(ctx, lambda: _fetch_profile(ctx))
+    basic = await ensure_scoped_patient_basic(ctx, lambda: _fetch_profile(ctx))
     history_value = "null"
     patient_profile: dict[str, str] = {}
     if basic is not None and basic.status == "loaded":

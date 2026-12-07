@@ -83,6 +83,20 @@ async def ensure_patient_basic(
     return basic
 
 
+async def ensure_scoped_patient_basic(
+    ctx: RunContext,
+    fallback: Callable[[], Awaitable[PatientBasic]],
+) -> PatientBasic | None:
+    """患者 v2 身份可用时优先走 get_patient_profile，否则走调用方的 webyun 读取。
+
+    问诊房间和 AI 问诊既可能带 v2 患者身份，也可能只有 patientphone：
+    前者更可信，优先用；后者回退到 webyun 病历接口。
+    """
+    if getattr(ctx.scope, "has_patient", False):
+        return await ensure_patient_basic(ctx, lambda: load_v2_profile(ctx))
+    return await ensure_patient_basic(ctx, fallback)
+
+
 def remember_patient_basic(
     ctx: RunContext,
     basic: PatientBasic,
@@ -175,6 +189,7 @@ def _record(
 __all__ = [
     "PATIENT_BASIC_KEY",
     "ensure_patient_basic",
+    "ensure_scoped_patient_basic",
     "load_v2_profile",
     "patient_basic_prompt",
     "remember_patient_basic",

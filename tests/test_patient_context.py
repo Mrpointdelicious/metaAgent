@@ -56,6 +56,52 @@ def test_first_turn_fetches_once_and_second_turn_reads_cache() -> None:
     assert state["fetched_at"] == 100.0
 
 
+def test_scoped_patient_basic_prefers_v2_when_identity_available(monkeypatch) -> None:
+    import meta_agent.application.patient_context as module
+
+    ctx = make_ctx()
+    ctx.scope = SimpleNamespace(has_patient=True)
+    calls: list[str] = []
+
+    async def fake_v2(_ctx):
+        calls.append("v2")
+        return PatientBasic(status="loaded", source=SOURCE_PROJECT_PROFILE, facts={"sex": "男"})
+
+    async def fallback() -> PatientBasic:
+        calls.append("webyun")
+        return PatientBasic(status="loaded", source="webyun_medical_info", facts={"sex": "女"})
+
+    monkeypatch.setattr(module, "load_v2_profile", fake_v2)
+
+    result = asyncio.run(module.ensure_scoped_patient_basic(ctx, fallback))
+
+    assert calls == ["v2"]
+    assert result is not None and result.facts["sex"] == "男"
+
+
+def test_scoped_patient_basic_falls_back_without_v2_identity(monkeypatch) -> None:
+    import meta_agent.application.patient_context as module
+
+    ctx = make_ctx()
+    ctx.scope = SimpleNamespace(has_patient=False)
+    calls: list[str] = []
+
+    async def fake_v2(_ctx):
+        calls.append("v2")
+        return PatientBasic(status="loaded", source=SOURCE_PROJECT_PROFILE, facts={"sex": "男"})
+
+    async def fallback() -> PatientBasic:
+        calls.append("webyun")
+        return PatientBasic(status="loaded", source="webyun_medical_info", facts={"sex": "女"})
+
+    monkeypatch.setattr(module, "load_v2_profile", fake_v2)
+
+    result = asyncio.run(module.ensure_scoped_patient_basic(ctx, fallback))
+
+    assert calls == ["webyun"]
+    assert result is not None and result.facts["sex"] == "女"
+
+
 def test_expired_snapshot_is_refetched() -> None:
     ctx = make_ctx(ttl=60)
     calls = 0
