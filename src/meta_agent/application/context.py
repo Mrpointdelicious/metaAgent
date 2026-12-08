@@ -20,7 +20,9 @@ from meta_agent.infrastructure.repository import Repository
 from meta_agent.medical_tools.contracts import ToolContext
 from meta_agent.medical_tools.gateway import MedicalToolGateway
 from meta_agent.medical_tools.registry import require_enabled
+from meta_agent.memory.reports import ReportLocator
 from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.roles import ROLE_AGENTS, RoleAgentProfile
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,6 @@ class RunContext:
     interrupted: bool = False
     on_result: Any = None
     runtime_guard: Any = None
-    business_inputs: dict[str, str] = field(default_factory=dict)
     # 分支流程可在调用 agent 前设置，用于对最终回答做后处理（如剥离 reasoning 标记）。
     # 签名：processor(answer: str, ctx: RunContext) -> str | Awaitable[str]。
     answer_post_processor: Any = None
@@ -57,6 +58,21 @@ class RunContext:
     system_prompt: str | None = None
     # 认证后的接入方身份（ClientIdentity）；决定工具可见性等按客户端差异，None 表示无客户端约束。
     client: Any = None
+    # Runtime-only preference access; never serialized into conversation history or evidence.
+    preference_owner: str | None = None
+    preference_unavailable: bool = False
+    health_memory_unavailable: bool = False
+    memory_report: ReportLocator | None = None
+    health_report_handle: str | None = None
+
+    @property
+    def profile(self) -> RoleAgentProfile:
+        return ROLE_AGENTS.for_role(self.scope.role)
+
+    @property
+    def business_inputs(self):
+        grant = self.scope.resource_grant
+        return grant.lookup_inputs() if grant and grant.valid_for(self.scope) else {}
 
     @property
     def remaining(self) -> float:
@@ -72,6 +88,7 @@ class RunContext:
             scope=self.scope,
             request_id=self.record.request_id,
             conversation_id=self.record.conversation_id,
+            excluded_tools=self.client.excluded_tools if self.client else frozenset(),
         )
         async with self.tool_slot(priority):
             result = await gateway.execute(endpoint, payload, context)

@@ -29,7 +29,12 @@ async def require_service_identity(request: Request) -> ClientIdentity:
     settings = request.app.state.container.settings
     credentials: HTTPAuthorizationCredentials | None = await _bearer(request)
 
-    if not settings.service_bearer_token and not settings.service_bearer_token_secondary:
+    operator_token = settings.service_bearer_token_operator.get_secret_value()
+    if (
+        not settings.service_bearer_token
+        and not settings.service_bearer_token_secondary
+        and not operator_token
+    ):
         if settings.app_env != "production":
             client = ClientIdentity("primary")
             request.state.client = client
@@ -54,6 +59,8 @@ async def require_service_identity(request: Request) -> ClientIdentity:
         provided, settings.service_bearer_token_secondary
     ):
         client = ClientIdentity("secondary", frozenset(settings.secondary_excluded_tools))
+    elif operator_token and hmac.compare_digest(provided, operator_token):
+        client = ClientIdentity("backoffice")
     else:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

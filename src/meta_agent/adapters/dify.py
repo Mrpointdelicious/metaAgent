@@ -11,6 +11,14 @@ import re
 import time
 from typing import Any
 
+from meta_agent.adapters.chat_content import (
+    filter_legacy_action_delivery,
+    history_save_failure,
+    normalize_artifact_item,
+    project_event,
+    sanitize_display_text,
+    scene_action,
+)
 from meta_agent.contracts import OutboundEvent, RunRecord, identifier
 
 
@@ -42,10 +50,12 @@ class DifyEventFactory:
             "created_at": _now(),
         }
 
-    def message(self, answer: str) -> dict[str, Any]:
+    def message(self, answer: str, metadata: dict | None = None) -> dict[str, Any]:
         body = self._envelope("message")
         body["mode"] = "chat"
         body["answer"] = answer
+        if metadata:
+            body["metadata"] = metadata
         return body
 
     def message_end(self, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -194,8 +204,16 @@ class DifyEventAdapter:
     当作一个 node，串行工具由下一个 progress 或终态事件触发 node_finished。
     """
 
-    def __init__(self, record: RunRecord) -> None:
+    def __init__(self, record: RunRecord, *, structured=False, views=None, settings=None) -> None:
         self.record = record
+        self.structured = structured
+        self.views = {} if views is None else views
+        self.settings = settings
+        self.dispatched_action_ids: list[str] = []
+        self._sent_actions: set[str] = set()
+        self._sent_reports: set[str] = set()
+        self._pending_reports: dict[str, dict] = {}
+        self._save_failure: OutboundEvent | None = None
         self.factory = DifyEventFactory(record.run_id, record.conversation_id)
         self._workflow_started = False
         self._workflow_finished = False
@@ -232,7 +250,11 @@ class DifyEventAdapter:
                 node["index"],
                 _dify_status(outcome),
                 node_type=node_type,
-                outputs=result.outputs if result is not None else None,
+                outputs=(
+                    result.model_dump(mode="json")["outputs"]
+                    if result is not None and self._save_failure is None
+                    else None
+                ),
                 error=error,
             )
         )
@@ -240,7 +262,51 @@ class DifyEventAdapter:
     def _finish_open_nodes(self) -> str:
         return "".join(self._finish_node(tid) for tid in list(self._nodes.keys()))
 
+    def _take_reports(self, links=None):
+        """增量路径只消费已经到达的事件，剩余制品在 completed 时补发。"""
+        reports = []
+        for ref in list(self._pending_reports):
+            if links is not None and ref not in links:
+                continue
+            payload = self._pending_reports.pop(ref)
+            self._sent_reports.add(ref)
+            reports.append(
+                normalize_artifact_item(payload, links.get(ref) if links else None, self.settings)
+            )
+        return reports
+
+    def _structured_message(self, event):
+        text, metadata = project_event(
+            self.record, event, self.views, readonly=False, settings=self.settings
+        )
+        if view := self.views.get(event.event_id):
+            reports = self._take_reports(view.report_links)
+            if reports:
+                metadata["artifacts"] = reports
+        actions = [
+            action
+            for action in metadata.pop("actions", [])
+            if action["action_id"] not in self._sent_actions
+        ]
+        if actions:
+            metadata["actions"] = actions
+            self.dispatched_action_ids = [a["action_id"] for a in actions]
+            self._sent_actions.update(self.dispatched_action_ids)
+        if text:
+            self._answer_texts.append(text)
+        return encode_sse(self.factory.message(text, metadata))
+
     def encode(self, event: OutboundEvent) -> str:
+        self.dispatched_action_ids = []
+        # 模型可以在发送端消费队列之前完成。失败已知时不再交付队列中尚未发送的操作。
+        if event.type == "task_failed" and event.payload.get("code") == "chat_history_save_failed":
+            self._save_failure = event
+        elif self.record.status == "failed" and self._save_failure is None:
+            self._save_failure = history_save_failure(self.record)
+        if self._save_failure is not None:
+            self._pending_reports.clear()
+            if event.type in {"action_ready", "answer_part", "clarification", "artifact_ready"}:
+                return ""
         if event.type == "accepted":
             if self._workflow_started:
                 return ""
@@ -256,32 +322,57 @@ class DifyEventAdapter:
             self._next_index += 1
             self._nodes[task_id] = {"index": index}
             return prefix + encode_sse(self.factory.node_started(task_id, title, index, node_type))
+        if event.type == "artifact_ready" and self.structured:
+            ref = event.payload["artifact_ref"]
+            if ref not in self._sent_reports:
+                self._pending_reports[ref] = event.model_dump(mode="json")["payload"]
+            return ""
         if event.type in {"answer_part", "clarification"}:
-            self._answer_texts.append(event.payload.get("text", ""))
             prefix = self._finish_open_nodes()
+            if self.structured:
+                return prefix + self._structured_message(event)
+            self._answer_texts.append(event.payload.get("text", ""))
             segments = split_answer_segments(event.payload["text"])
             return prefix + "".join(
                 encode_sse(self.factory.message(segment)) for segment in segments
             )
         if event.type == "task_failed":
             prefix = self._finish_open_nodes()
+            text = event.payload.get("text", "")
             return prefix + encode_sse(
                 self.factory.error(
-                    event.payload.get("text", ""),
+                    sanitize_display_text(text) if self.structured else text,
                     code=event.payload.get("code", "agent_execution_failed"),
                 )
             )
         if event.type == "action_ready":
-            frame = self.factory.message(event.payload["command_code"])
-            frame["action_id"] = event.payload["action_id"]
+            action_id = event.payload["action_id"]
+            if action_id in self._sent_actions:
+                return ""
+            if self.structured:
+                action = scene_action(event)
+                if not action:
+                    return ""
+                frame = self.factory.message("", {"actions": [action]})
+            else:
+                frame = self.factory.message(event.payload["command_code"])
+            self._sent_actions.add(action_id)
+            self.dispatched_action_ids = [action_id]
+            frame["action_id"] = action_id
             frame["command_order"] = event.payload["command_order"]
             return encode_sse(frame)
         if event.type == "completed":
             prefix = self._finish_open_nodes()
+            if self._pending_reports:
+                prefix += encode_sse(self.factory.message("", {"artifacts": self._take_reports()}))
             if not self._workflow_finished:
                 self._workflow_finished = True
                 outcome = event.payload.get("outcome", "succeeded")
                 answer = "\n".join(self._answer_texts)
+                if self._save_failure:
+                    answer = sanitize_display_text(self._save_failure.payload["text"])
+                elif self.structured:
+                    answer = sanitize_display_text(answer)
                 prefix += encode_sse(
                     self.factory.workflow_finished(
                         _dify_status(outcome), outputs={"answer": answer}
@@ -292,7 +383,11 @@ class DifyEventAdapter:
                     {
                         **empty_metadata(),
                         "status": self.record.status,
-                        "action_delivery": dict(self.record.action_delivery),
+                        "action_delivery": (
+                            dict(self.record.action_delivery)
+                            if self.structured
+                            else filter_legacy_action_delivery(self.record)
+                        ),
                     }
                 )
             )

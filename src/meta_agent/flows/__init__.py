@@ -41,6 +41,8 @@ def register_flows(application: Any) -> None:
     """把各分支 Flow 注册进 application.flows（由 container 装配时调用）。"""
     # 分支名 -> 分支包；每个包的 __init__.py 导出 Flow 类。
     from meta_agent.flows import consultation_room, default
+    from meta_agent.orchestration.capabilities import CLINICAL_TASKS, OPERATIONS
+    from meta_agent.roles import ROLE_AGENTS
 
     branches = {
         "default": default,
@@ -48,3 +50,8 @@ def register_flows(application: Any) -> None:
     }
     for name, package in branches.items():
         application.flows[name] = package.Flow(application)
+    if any(not profile.flows <= branches.keys() for profile in ROLE_AGENTS.profiles.values()):
+        raise ValueError("角色方案引用了未注册的场景")
+    known = set(OPERATIONS.values()) | set(CLINICAL_TASKS.values()) | {"answer.compose"}
+    if any(not profile.capabilities <= known for profile in ROLE_AGENTS.profiles.values()):
+        raise ValueError("角色方案引用了未注册的能力")

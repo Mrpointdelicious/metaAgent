@@ -7,10 +7,11 @@ import os
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from meta_agent.integrations.knowledge import KnowledgeSourceConfig
+from meta_agent.roles import Role
 
 
 class Settings(BaseSettings):
@@ -38,6 +39,14 @@ class Settings(BaseSettings):
     # 第二个前端的独立 Bearer Token（可选）；命中后按 secondary 客户端处理，
     # 工具可见性受 secondary_excluded_tools 约束（默认去掉挂号）。
     service_bearer_token_secondary: str = ""
+    service_bearer_token_operator: SecretStr = SecretStr("")
+    disabled_agent_roles: frozenset[Role] = frozenset()
+    explicit_role_clients: frozenset[Literal["primary", "secondary"]] = frozenset(
+        {"primary", "secondary"}
+    )
+    public_scene_controls: dict[str, dict[int, frozenset[str]]] = Field(default_factory=dict)
+    resource_authorization_url: AnyHttpUrl | None = None
+    resource_authorization_token: SecretStr = SecretStr("")
     # secondary 客户端禁用的工具名集合（默认去掉挂号 search_doctors）。
     secondary_excluded_tools: list[str] = Field(default_factory=lambda: ["search_doctors"])
     # 允许跨域访问的前端来源（Origin）。浏览器直连本服务时，据此返回 CORS 头；
@@ -47,6 +56,12 @@ class Settings(BaseSettings):
 
     ai_webapi_base_url: str = "http://host.docker.internal:5043/api/ai/patients/tools"
     ai_webapi_bearer_token: str = ""
+    # 患者身份是否强制要求 identity_context_token；过渡期可设为 false 明文放行，
+    # 后续版本改回 true 即可恢复校验。
+    patient_identity_require_token: bool = True
+    # 明文模式下，未显式传 patient_identity 时是否允许患者角色
+    # 从 requesterphone 自动推导 login_name。
+    patient_identity_infer_from_requesterphone: bool = False
     ai_webapi_timeout_seconds: float = Field(default=45.0, gt=0, le=300)
     dry_run: bool = True
     orchestration_mode: Literal["agent", "legacy"] = "agent"
@@ -58,7 +73,17 @@ class Settings(BaseSettings):
     # 自定义 Agent 系统提示词；为空时使用内置 SYSTEM_PROMPT。
     # 设置后整体替换内置提示词，便于不重建镜像就调整回答边界/风格。
     agent_system_prompt: str = ""
+    # 两张记忆表由部署迁移创建于现有 MySQL project 库。
+    patient_memory_enabled: bool = False
+    patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
+    patient_memory_mysql_dsn: SecretStr = SecretStr("")
+    patient_memory_report_url: AnyHttpUrl | None = None
+    patient_memory_medication_review_days: int = Field(default=30, ge=1, le=365)
+    patient_memory_symptom_review_days: int = Field(default=7, ge=1, le=365)
 
+    chat_structured_response_enabled: bool = False
+    chat_history_legacy_read_enabled: bool = True
+    chat_history_mysql_dsn: SecretStr = SecretStr("")
     persistence_backend: Literal["memory", "postgres"] = "memory"
     postgres_dsn: str = ""
     auto_setup_persistence: bool = False
@@ -151,6 +176,7 @@ class Settings(BaseSettings):
     scene_backend_api_key: str = ""
     scene_backend_api_token: SecretStr = SecretStr("")
     knowledge_corpus_path: str = ""
+    knowledge_access_revision: str = Field(default="1", min_length=1, max_length=128)
     # 多知识源统一契约（knowledge-search-v1）；非空时 search_knowledge 优先走此接入。
     knowledge_sources: list[KnowledgeSourceConfig] = Field(default_factory=list, max_length=20)
     # 兼容旧配置名；知识检索统一使用 search_knowledge，不再启用独立企业问答。
@@ -158,6 +184,7 @@ class Settings(BaseSettings):
     knowledge_context_tokens: int = Field(default=4000, ge=128, le=16000)
     # rag-portfolio 接入：health 全局文献 + 按 spaceId 选择的医院 help/product。
     portfolio_enabled: bool = False
+    portfolio_roles: frozenset[Role] = frozenset()
     portfolio_base_url: str = "http://rag-portfolio-api:8000"
     portfolio_token: SecretStr = SecretStr("")
     portfolio_kb_ids: list[str] = Field(default_factory=list)
@@ -191,9 +218,9 @@ class Settings(BaseSettings):
     # 在线医生改为 agent 本地查询（直连 webyun 在线医生列表），不再调用 AI_WebApi 的
     # search_doctors 端点。设为 false 可回滚到 .NET 实现。
     doctors_local_enabled: bool = True
-    # 医院运营数据（机构目录 + 运营查询）默认对所有角色开放（产品要求患者也能查）；
-    # 设为 false 可回滚到仅 operator 可见。
-    hospital_ops_open_to_all_roles: bool = True
+    # 仅已主动启用旧共享策略的接入允许患者、医生查询运营数据。
+    hospital_ops_open_to_all_roles: bool = False
+    hospital_directory_public: bool = False
     doctor_backend_login_url: str = "http://www.ga-robot.com/webyun/api/Login/Login"
     doctor_backend_query_url: str = "http://192.168.8.71:4000/api/users/all"
     doctor_backend_timeout_seconds: float = Field(default=15, gt=0, le=60)
@@ -261,6 +288,19 @@ class Settings(BaseSettings):
 
     def runtime_issues(self) -> list[str]:
         issues = []
+        operator_token = self.service_bearer_token_operator.get_secret_value()
+        if operator_token and operator_token in (
+            self.service_bearer_token,
+            self.service_bearer_token_secondary,
+        ):
+            issues.append("运营后台必须使用与前台不同的服务凭证")
+        url = self.resource_authorization_url
+        if bool(url) != bool(self.resource_authorization_token):
+            issues.append("业务授权校验地址和凭证必须同时配置")
+        if url and (
+            url.scheme != "https" or url.username or url.password or url.query or url.fragment
+        ):
+            issues.append("业务授权校验地址必须是无凭证、查询参数和片段的 HTTPS 地址")
         if self.worker_count != 1 or os.environ.get("WEB_CONCURRENCY", "1") != "1":
             issues.append("v1仅支持一个worker；扩容须实现跨进程租约与事件回放")
         return issues
@@ -278,6 +318,8 @@ class Settings(BaseSettings):
             issues.append("生产环境必须配置 META_AGENT__AI_WEBAPI_BEARER_TOKEN")
         if self.persistence_backend != "postgres":
             issues.append("生产环境必须使用 PostgreSQL 持久化")
+        if not self.chat_history_mysql_dsn.get_secret_value().strip():
+            issues.append("生产环境必须配置 META_AGENT__CHAT_HISTORY_MYSQL_DSN")
         if self.persistence_backend == "postgres" and not self.postgres_dsn:
             issues.append("PostgreSQL 持久化需要 META_AGENT__POSTGRES_DSN")
         if self.auto_setup_persistence:

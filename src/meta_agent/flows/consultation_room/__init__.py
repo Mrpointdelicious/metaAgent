@@ -67,7 +67,6 @@ class Flow:
 
         ctx.memory.previous_category = category
         ctx.record.metrics["task_category"] = category
-        ctx.record.metrics["task_category_reason"] = reason
         logger.info(
             "consultation room classified",
             extra={

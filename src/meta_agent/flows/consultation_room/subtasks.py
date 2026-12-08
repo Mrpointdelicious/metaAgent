@@ -24,11 +24,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
+from meta_agent.adapters.chat_content import build_clinical_view
 from meta_agent.agent.context import BASIC_COMMAND_SYSTEM_PROMPT
 from meta_agent.agent.results import collect_agent_results
 from meta_agent.agent.tools import BASIC_COMMAND_TOOLS
 from meta_agent.contracts import DomainError
 from meta_agent.flows.default.post_process import post_process
+from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
 
 from .invite_doctor import run_invite_doctor
 from .medical_order import run_medical_order
@@ -79,6 +81,25 @@ async def _basic_or_command(
             "replaces": None,
         },
         goal_id="consultation_room:基础问答与指令",
+        answer_view=result.get("view") if isinstance(result, dict) else None,
+    )
+
+
+async def _emit_clinical_answer(
+    ctx: RunContext, result_text: str, *, goal_id: str, allowed_events: set[str]
+) -> None:
+    view = build_clinical_view(result_text, allowed_events)
+    await ctx.emitter.emit(
+        "answer_part",
+        {
+            "text": result_text,
+            "fact_ids": [],
+            "doc_refs": [],
+            "revision": 1,
+            "replaces": None,
+        },
+        goal_id=goal_id,
+        answer_view=view,
     )
 
 
@@ -94,6 +115,7 @@ async def _medical_record(
         )
 
     result = await run_medical_record(ctx, ctx.query, model)
+    require_for_run(ctx, "clinical.record")
 
     ctx.record.goal_statuses["consultation_room:病历填写"] = "succeeded"
     ctx.record.metrics["medical_record_filled"] = True
@@ -105,16 +127,11 @@ async def _medical_record(
             "fields": {"has_result": bool(result)},
         },
     )
-    await ctx.emitter.emit(
-        "answer_part",
-        {
-            "text": result,
-            "fact_ids": [],
-            "doc_refs": [],
-            "revision": 1,
-            "replaces": None,
-        },
+    await _emit_clinical_answer(
+        ctx,
+        result,
         goal_id="consultation_room:病历填写",
+        allowed_events={"medical_record_fill"},
     )
 
 
@@ -126,6 +143,7 @@ async def _invite_doctor(
     model = runtime.model if runtime else None
 
     result = await run_invite_doctor(ctx, model)
+    require_for_run(ctx, "clinical.invite")
 
     ctx.record.goal_statuses["consultation_room:邀请医生"] = "succeeded"
     ctx.record.metrics["invite_doctor_done"] = True
@@ -137,16 +155,11 @@ async def _invite_doctor(
             "fields": {"has_result": bool(result)},
         },
     )
-    await ctx.emitter.emit(
-        "answer_part",
-        {
-            "text": result,
-            "fact_ids": [],
-            "doc_refs": [],
-            "revision": 1,
-            "replaces": None,
-        },
+    await _emit_clinical_answer(
+        ctx,
+        result,
         goal_id="consultation_room:邀请医生",
+        allowed_events={"doctor_recommendation"},
     )
 
 
@@ -158,6 +171,7 @@ async def _prescription(
     model = runtime.model if runtime else None
 
     result = await run_prescription(ctx, ctx.query, model)
+    require_for_run(ctx, "clinical.prescription")
 
     ctx.record.goal_statuses["consultation_room:处方配置"] = "succeeded"
     ctx.record.metrics["prescription_done"] = True
@@ -169,16 +183,11 @@ async def _prescription(
             "fields": {"has_result": bool(result)},
         },
     )
-    await ctx.emitter.emit(
-        "answer_part",
-        {
-            "text": result,
-            "fact_ids": [],
-            "doc_refs": [],
-            "revision": 1,
-            "replaces": None,
-        },
+    await _emit_clinical_answer(
+        ctx,
+        result,
         goal_id="consultation_room:处方配置",
+        allowed_events={"prescription_selection", "prescription_recommendation"},
     )
 
 
@@ -190,6 +199,7 @@ async def _scale_assessment(
     model = runtime.model if runtime else None
 
     result = await run_scale_assessment(ctx, ctx.query, model)
+    require_for_run(ctx, "clinical.scale")
 
     ctx.record.goal_statuses["consultation_room:量表测评"] = "succeeded"
     ctx.record.metrics["scale_assessment_done"] = True
@@ -201,16 +211,11 @@ async def _scale_assessment(
             "fields": {"has_result": bool(result)},
         },
     )
-    await ctx.emitter.emit(
-        "answer_part",
-        {
-            "text": result,
-            "fact_ids": [],
-            "doc_refs": [],
-            "revision": 1,
-            "replaces": None,
-        },
+    await _emit_clinical_answer(
+        ctx,
+        result,
         goal_id="consultation_room:量表测评",
+        allowed_events={"prescription_selection", "prescription_recommendation"},
     )
 
 
@@ -222,6 +227,7 @@ async def _medical_order(
     model = runtime.model if runtime else None
 
     result = await run_medical_order(ctx, ctx.query, model)
+    require_for_run(ctx, "clinical.order")
 
     ctx.record.goal_statuses["consultation_room:医嘱填写"] = "succeeded"
     ctx.record.metrics["medical_order_filled"] = True
@@ -233,16 +239,11 @@ async def _medical_order(
             "fields": {"has_result": bool(result)},
         },
     )
-    await ctx.emitter.emit(
-        "answer_part",
-        {
-            "text": result,
-            "fact_ids": [],
-            "doc_refs": [],
-            "revision": 1,
-            "replaces": None,
-        },
+    await _emit_clinical_answer(
+        ctx,
+        result,
         goal_id="consultation_room:医嘱填写",
+        allowed_events={"medical_advice_fill"},
     )
 
 
@@ -269,16 +270,11 @@ async def _end_consultation(
             "event_type": "end_consultation_done",
         },
     )
-    await ctx.emitter.emit(
-        "answer_part",
-        {
-            "text": _END_CONSULTATION_RESULT,
-            "fact_ids": [],
-            "doc_refs": [],
-            "revision": 1,
-            "replaces": None,
-        },
+    await _emit_clinical_answer(
+        ctx,
+        _END_CONSULTATION_RESULT,
         goal_id="consultation_room:结束问诊",
+        allowed_events={"end_consultation"},
     )
 
 
@@ -304,5 +300,6 @@ async def route(
             "consultation_analysis_not_enabled", "问诊内评估分析暂未启用。", outcome="unsupported"
         )
     handler = HANDLERS.get(category) or _basic_or_command
+    require_for_run(ctx, CLINICAL_TASKS.get(category, "clinical.basic"))
     ctx.record.metrics["subtask"] = category
     await handler(ctx, category, reason, application)

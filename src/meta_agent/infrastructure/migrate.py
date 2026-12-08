@@ -1,6 +1,6 @@
 """
 创建日期：2026-09-12
-文件功能：在部署前显式初始化 LangGraph PostgreSQL Store 和 Checkpoint 表。
+文件功能：在部署前初始化 LangGraph 的聊天持久化表。患者记忆使用 project 库增量 SQL。
 """
 
 import asyncio

@@ -9,8 +9,9 @@ from math import isfinite
 
 from langchain_core.messages import AIMessage, HumanMessage, messages_to_dict
 
-from meta_agent.contracts import ConversationState
+from meta_agent.contracts import ConversationState, DomainError, utcnow
 from meta_agent.domains.routing import route_from_inputs
+from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import LEGACY_PATIENT_KEYS, trusted_scope_from_inputs
 
 
@@ -27,11 +28,40 @@ def legacy_thread_id(scope, conversation_id):
     ).hexdigest()
 
 
+async def read_snapshot(repository, kind, scope, key):
+    """Read-only TTL probe. A failed read must never become a cold start."""
+    try:
+        record = await repository.get_raw(kind, scope, key)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(
+            "chat_history_unavailable",
+            "会话存储暂不可用。",
+            retryable=True,
+            outcome="unavailable",
+        ) from exc
+    if record is None:
+        return None
+    if (
+        not isinstance(record, dict)
+        or type(record.get("expires_at")) not in (int, float)
+        or not isfinite(record["expires_at"])
+        or not isinstance(record.get("value"), dict)
+    ):
+        raise DomainError("chat_history_inconsistent", "会话存储格式异常。")
+    return record if record["expires_at"] > utcnow().timestamp() else None
+
+
 async def load_legacy_conversation(repository, scope, conversation_id):
     # Old indexes did not record the gateway. Its owner must be declared by the
     # deployment, never inferred from whichever client tries the ID first.
     if (
         repository.settings.legacy_conversation_client != scope.client_id
+        or scope.role not in {"patient", "clinician"}
+        or scope.resource_grant is not None
+        or scope.policy_scope
+        or bind_access_scope(scope, repository.settings).policy_scope
         or conversation_id.startswith("conversation_v2_")
         or scope.patient_identity is not None
         or scope.patient_ref is not None
@@ -39,8 +69,15 @@ async def load_legacy_conversation(repository, scope, conversation_id):
         or scope.current_business_id is not None
     ):
         return None
-    meta = await repository.conversation_meta(scope.end_user_id, conversation_id)
-    if not meta or meta.get("conversation_id") != conversation_id:
+    index = await read_snapshot(
+        repository, "conversation_index", scope.end_user_id, conversation_id
+    )
+    meta = index["value"] if index else None
+    if (
+        not meta
+        or meta.get("conversation_id") != conversation_id
+        or meta.get("status", "normal") != "normal"
+    ):
         return None
     if not isinstance(meta.get("name"), str) or any(
         type(meta.get(key)) not in (int, float) or not isfinite(meta[key]) or meta[key] < 0
@@ -81,11 +118,11 @@ async def load_legacy_conversation(repository, scope, conversation_id):
         or meta.get("thread_id") != legacy_thread_id(scope, conversation_id)
     ):
         return None
-    raw = await repository.get("conversations", meta["thread_id"], "state")
+    raw = await read_snapshot(repository, "conversations", meta["thread_id"], "state")
     if raw is None:
         return None
     try:
-        previous = ConversationState.model_validate(raw)
+        previous = ConversationState.model_validate(raw["value"])
     except ValueError:
         return None
     # An old consultation cannot establish separate room/target authorization.
@@ -99,4 +136,9 @@ async def load_legacy_conversation(repository, scope, conversation_id):
         messages.extend([HumanMessage(turn["user"]), AIMessage(turn["assistant"])])
     # Tool results, old evidence, pending actions and arbitrary variables are not
     # transferable authorization. Only the verified owner's dialogue is copied.
-    return meta, ConversationState(turns=turns, agent_messages=messages_to_dict(messages))
+    memory = ConversationState(
+        turns=turns,
+        agent_messages=messages_to_dict(messages),
+        updated_at=previous.updated_at,
+    )
+    return meta, memory, raw["expires_at"]

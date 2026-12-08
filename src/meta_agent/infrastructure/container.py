@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
@@ -21,10 +22,18 @@ from meta_agent.execution.dispatcher import DomainDispatcher
 from meta_agent.execution.scheduler import TaskScheduler
 from meta_agent.flows import register_flows
 from meta_agent.graph.runtime import build_runtime_graph
+from meta_agent.infrastructure.chat_history import (
+    InMemoryChatHistoryRepository,
+    MySQLChatHistoryRepository,
+    chat_history_pool,
+)
 from meta_agent.infrastructure.limiter import PriorityLimiter
 from meta_agent.infrastructure.repository import Repository
 from meta_agent.llm.models import create_planner_model
 from meta_agent.medical_tools.gateway import MedicalToolGateway
+from meta_agent.memory.mysql import MySQLMemoryRepository, project_pool
+from meta_agent.memory.reports import PlatformReportReader
+from meta_agent.memory.service import PatientMemoryService
 from meta_agent.planning.compiler import PlanCompiler
 from meta_agent.planning.parser import ConservativePlanner, IntentPlanner, StructuredIntentPlanner
 from meta_agent.tools.ai_webapi import AIWebApiClient
@@ -43,8 +52,10 @@ class ServiceContainer:
     medical_tools: MedicalToolGateway
     exit_stack: AsyncExitStack
     persistence_status: str
+    chat_history: MySQLChatHistoryRepository | InMemoryChatHistoryRepository
     cleanup_task: asyncio.Task | None = None
     lease_connection: Any = None
+    patient_memory: PatientMemoryService | None = None
 
     async def close(self) -> None:
         await self.application.close()
@@ -56,7 +67,9 @@ class ServiceContainer:
     async def ready(self) -> bool:
         if self.lease_connection:
             await self.lease_connection.execute("SELECT 1")
-        return await self.repository.ready()
+        if not await self.chat_history.ready() or not await self.repository.ready():
+            raise RuntimeError("聊天存储未就绪")
+        return True
 
 
 def create_task_planner(settings: Settings) -> IntentPlanner:
@@ -74,7 +87,9 @@ async def cleanup_loop(container: ServiceContainer) -> None:
             logger.error("TTL cleanup failed error_type=%s", type(exc).__name__)
 
 
-async def create_container(settings: Settings) -> ServiceContainer:
+async def create_container(
+    settings: Settings, *, memory_repository=None, chat_history=None
+) -> ServiceContainer:
     issues = settings.production_issues()
     if issues:
         raise RuntimeError("；".join(issues))
@@ -108,6 +123,33 @@ async def create_container(settings: Settings) -> ServiceContainer:
         else:
             checkpointer, store = InMemorySaver(), InMemoryStore()
             persistence = "memory"
+        if chat_history is None:
+            history_dsn = settings.chat_history_mysql_dsn.get_secret_value().strip()
+            if history_dsn:
+                history_pool = await stack.enter_async_context(chat_history_pool(history_dsn))
+                chat_history = MySQLChatHistoryRepository(history_pool)
+            elif settings.persistence_backend == "memory" or settings.app_env == "test":
+                chat_history = InMemoryChatHistoryRepository()
+            else:
+                raise RuntimeError("持久化聊天历史需要 META_AGENT__CHAT_HISTORY_MYSQL_DSN")
+        if not await chat_history.ready():
+            raise RuntimeError("聊天历史仓储未就绪")
+        patient_memory = None
+        if settings.patient_memory_enabled:
+            if memory_repository is None:
+                dsn = settings.patient_memory_mysql_dsn.get_secret_value()
+                pool = await stack.enter_async_context(project_pool(dsn))
+                memory_repository = MySQLMemoryRepository(pool)
+            reports = None
+            if settings.patient_memory_report_url:
+                reader_client = await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        trust_env=False,
+                        timeout=settings.patient_memory_timeout_seconds,
+                    )
+                )
+                reports = PlatformReportReader(reader_client, settings.patient_memory_report_url)
+            patient_memory = PatientMemoryService(memory_repository, reports)
         client = AIWebApiClient(settings)
         stack.push_async_callback(client.close)
         medical_tools = MedicalToolGateway(settings, backend=client)
@@ -126,7 +168,12 @@ async def create_container(settings: Settings) -> ServiceContainer:
                     }
                 )
             )
-            agent_runtime = SingleAgentRuntime(agent_model, checkpointer=checkpointer, store=store)
+            agent_runtime = SingleAgentRuntime(
+                agent_model,
+                checkpointer=checkpointer,
+                store=store,
+                memory_service=patient_memory,
+            )
         elif settings.answer_mode == "llm_select":
             model = create_planner_model(
                 settings.model_copy(
@@ -139,6 +186,7 @@ async def create_container(settings: Settings) -> ServiceContainer:
             )
         application = ApplicationService(
             settings=settings,
+            chat_history=chat_history,
             planner=ConservativePlanner() if agent_runtime else create_task_planner(settings),
             compiler=PlanCompiler(settings),
             scheduler=TaskScheduler(DomainDispatcher()),
@@ -165,7 +213,9 @@ async def create_container(settings: Settings) -> ServiceContainer:
             medical_tools,
             stack,
             persistence,
+            chat_history=chat_history,
             lease_connection=lease,
+            patient_memory=patient_memory,
         )
         if lease:
 

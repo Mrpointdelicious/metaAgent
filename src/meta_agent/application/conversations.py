@@ -4,35 +4,19 @@
 """
 
 from dataclasses import replace
-from typing import Literal
 
-from pydantic import ConfigDict, Field
-
-from meta_agent.application.legacy_conversations import load_legacy_conversation
-from meta_agent.contracts import DomainError, StrictModel, fingerprint, identifier, utcnow
+from meta_agent.application.chat_sessions import (
+    ChatSessions,
+    inconsistent,
+)
+from meta_agent.application.chat_sessions import (
+    ConversationBinding as ConversationBinding,
+)
+from meta_agent.application.legacy_conversations import read_snapshot
+from meta_agent.contracts import DomainError, fingerprint, identifier
 from meta_agent.domains.routing import route_from_inputs
-from meta_agent.infrastructure.locks import ThreadLockRegistry
+from meta_agent.orchestration.identity import owner_key as owner_key
 from meta_agent.orchestration.identity import space_id_from_inputs
-
-
-class ConversationBinding(StrictModel):
-    model_config = ConfigDict(frozen=True)
-    conversation_id: str
-    owner: str
-    authorization_scope: str
-    agent_kind: Literal["default", "consultation_room"]
-    consultation_context: str = ""
-    consultation_id: str = ""
-    position: str = ""
-    origin_default_conversation_id: str = ""
-    source_app: str = ""
-    caller_conversation_id: str = ""
-    created_at: float = Field(default_factory=lambda: utcnow().timestamp())
-
-
-def owner_key(scope):
-    # A service credential identifies a gateway, never a patient or clinician.
-    return fingerprint([scope.tenant_id, scope.end_user_id, scope.role, scope.client_id])
 
 
 def public_inputs(inputs):
@@ -66,117 +50,33 @@ def consultation_inputs(inputs):
     return values
 
 
-class ConversationSelector:
-    def __init__(self, repository):
-        self.repository = repository
-        self.locks = ThreadLockRegistry()
-
-    async def get(self, scope, conversation_id):
-        data = await self.repository.get(
-            "conversation_bindings_v2", owner_key(scope), conversation_id
-        )
-        if data:
-            # Read bindings written before the temporary provider was withdrawn.
-            data = {
-                key: value for key, value in data.items() if key != "authorized_patient_binding"
-            }
-        return ConversationBinding.model_validate(data) if data else None
-
-    async def save(self, binding):
-        await self.repository.put(
-            "conversation_bindings_v2",
-            binding.owner,
-            binding.conversation_id,
-            binding.model_dump(mode="json"),
-            self.repository.settings.conversation_ttl_seconds,
-        )
-
-    async def _migrate_legacy(self, scope, conversation_id):
-        source = await load_legacy_conversation(self.repository, scope, conversation_id)
-        if source is None:
+class ConversationSelector(ChatSessions):
+    async def _alias_target(self, scope, alias_key):
+        owner = owner_key(scope)
+        target = await self.history.alias(owner, alias_key)
+        if not target and self.settings.chat_history_legacy_read_enabled:
+            old = await read_snapshot(self.repository, "conversation_aliases_v2", owner, alias_key)
+            if old:
+                target = old["value"].get("conversation_id")
+        if not target:
             return None
-        meta, memory = source
-        selected = replace(scope, agent_kind="default", consultation_context="")
-        thread = selected.thread_id(conversation_id)
-        # Do not overwrite newer history when resuming an interrupted migration.
-        if await self.repository.get("conversations", thread, "state") is None:
-            await self.repository.save_conversation(thread, memory)
-        binding = ConversationBinding(
-            conversation_id=conversation_id,
-            owner=owner_key(scope),
-            authorization_scope=scope.scope_hash,
-            agent_kind="default",
-            position=str(meta["inputs"].get("pos", "")),
-            created_at=meta["created_at"],
-        )
-        await self.repository.put(
-            "conversation_index",
-            binding.owner,
-            conversation_id,
-            {**meta, "thread_id": thread, "inputs": public_inputs(meta["inputs"])},
-            self.repository.settings.conversation_ttl_seconds,
-        )
-        await self.save(binding)
+        if not isinstance(target, str) or len(target) > 160:
+            raise inconsistent()
+        binding = await self._lookup(scope, target, alias_key=alias_key)
+        if binding and (binding.owner != owner or binding.authorization_scope != scope.scope_hash):
+            raise inconsistent()
         return binding
-
-    async def lookup(self, scope, conversation_id):
-        async with self.locks.hold(owner_key(scope)):
-            return await self.get(scope, conversation_id) or await self._migrate_legacy(
-                scope, conversation_id
-            )
-
-    async def migrate_history(self, scope):
-        if self.repository.settings.legacy_conversation_client == scope.client_id:
-            for meta in await self.repository.list_conversations(scope.end_user_id):
-                await self.lookup(scope, meta["conversation_id"])
-
-    async def history_scope(self, scope, conversation_id=""):
-        """Recover a unique recorded role within this user/tenant/gateway only."""
-        candidates = []
-        legacy = (
-            await self.repository.list_conversations(scope.end_user_id)
-            if self.repository.settings.legacy_conversation_client == scope.client_id
-            else []
-        )
-        for role in ("patient", "clinician", "operator"):
-            candidate = replace(scope, role=role)
-            ids = (
-                [conversation_id]
-                if conversation_id
-                else [
-                    meta["conversation_id"]
-                    for meta in await self.repository.list_conversations(owner_key(candidate))
-                ]
-                + [meta["conversation_id"] for meta in legacy]
-            )
-            for cid in ids:
-                binding = await self.get(candidate, cid)
-                if binding is not None:
-                    matches = binding.authorization_scope == candidate.scope_hash
-                else:
-                    matches = (
-                        await load_legacy_conversation(self.repository, candidate, cid) is not None
-                    )
-                if matches:
-                    candidates.append(candidate)
-                    break
-        if len(candidates) > 1:
-            raise DomainError(
-                "history_identity_required",
-                "该用户存在多个角色的历史，请提供当前 role 或 identity。",
-            )
-        return candidates[0] if candidates else scope
 
     async def select(self, request):
         inputs, scope = request.raw_inputs, request.scope
         if request.client is not None:
             scope = replace(scope, client_id=request.client.name)
         try:
-            kind = route_from_inputs(inputs).name
+            kind = route_from_inputs(inputs, role=scope.role).name
         except ValueError as exc:
             raise DomainError("invalid_position", str(exc)) from exc
         position = inputs.get("pos", "").strip()
-        business_id = inputs.get("consultation_id", "")
+        business_id = inputs.get("consultation_id", scope.consultation_id)
         source_app = inputs.get("source_app", "")
         caller_id = inputs.get("caller_conversation_id", "")
         if any(
@@ -188,20 +88,33 @@ class ConversationSelector:
         if source_app and not position:
             raise DomainError("bridge_position_required", "桥接请求必须提供当前位置。")
         scope = replace(scope, position=position, consultation_id=business_id)
+        grant = scope.resource_grant
+        if grant and (
+            not grant.valid_for(scope)
+            or any(
+                grant.lookup_inputs().get(key) != value
+                for key, value in consultation_inputs(inputs).items()
+            )
+        ):
+            raise DomainError(
+                "resource_denied", "目标与已验证的业务授权不一致。", outcome="unsupported"
+            )
         target = consultation_inputs(inputs).get("patientphone", "")
         patient = scope.patient_ref or ""
         if target:
             patient = fingerprint([patient, target])
         context = (
-            fingerprint([position, business_id, patient]) if kind == "consultation_room" else ""
+            fingerprint(
+                ["room-access-v1", position, business_id, grant.patient_ref if grant else patient]
+            )
+            if kind == "consultation_room"
+            else ""
         )
         owner = owner_key(scope)
         async with self.locks.hold(owner):
-            binding = (
-                await self.get(scope, request.conversation_id) if request.conversation_id else None
-            )
-            if binding is None and request.conversation_id and not source_app:
-                binding = await self._migrate_legacy(scope, request.conversation_id)
+            binding = None
+            if request.conversation_id and not source_app:
+                binding = await self._lookup(scope, request.conversation_id)
             # Direct requests may only resume a registered ID. Native opaque IDs
             # remain a compatibility alias in the new namespace, without old state.
             if (
@@ -218,24 +131,31 @@ class ConversationSelector:
                 raise DomainError("consultation_position_required", "问诊续聊缺少当前位置。")
             alias_key = fingerprint([source_app, caller_id, kind, context, scope.scope_hash])
             if source_app:
-                alias = await self.repository.get("conversation_aliases_v2", owner, alias_key)
-                if alias:
-                    binding = await self.get(scope, alias["conversation_id"])
+                binding = await self._alias_target(scope, alias_key)
+                if not binding and request.conversation_id:
+                    # Some bridges send the previous internal ID while switching
+                    # rooms. Only use it as an origin within this exact outer session.
+                    previous = await self.get(scope, request.conversation_id)
+                    if (
+                        previous
+                        and previous.source_app == source_app
+                        and previous.caller_conversation_id == caller_id
+                        and previous.agent_kind != kind
+                    ):
+                        binding = previous
             origin = ""
             if binding and binding.authorization_scope == scope.scope_hash:
                 if binding.agent_kind == kind and binding.consultation_context == context:
-                    await self.save(binding)
                     return binding, replace(scope, agent_kind=kind, consultation_context=context)
                 if binding.agent_kind == "default" and kind == "consultation_room":
                     origin = binding.conversation_id
                 elif kind == "default" and binding.origin_default_conversation_id:
-                    previous = await self.get(scope, binding.origin_default_conversation_id)
+                    previous = await self._lookup(scope, binding.origin_default_conversation_id)
                     if (
                         previous
                         and previous.authorization_scope == scope.scope_hash
                         and previous.agent_kind == "default"
                     ):
-                        await self.save(previous)
                         return previous, replace(
                             scope, agent_kind="default", consultation_context=""
                         )
@@ -251,6 +171,7 @@ class ConversationSelector:
                 conversation_id=cid,
                 owner=owner,
                 authorization_scope=scope.scope_hash,
+                access_version=1,
                 agent_kind=kind,
                 consultation_context=context,
                 consultation_id=business_id,
@@ -259,13 +180,22 @@ class ConversationSelector:
                 source_app=source_app,
                 caller_conversation_id=caller_id,
             )
-            await self.save(binding)
-            if source_app:
-                await self.repository.put(
-                    "conversation_aliases_v2",
-                    owner,
-                    alias_key,
-                    {"conversation_id": cid},
-                    self.repository.settings.conversation_ttl_seconds,
+            selected = replace(scope, agent_kind=kind, consultation_context=context)
+            if cid == request.conversation_id:
+                # Failed authorization for a pre-upgrade binding must not allow
+                # a new Native client to claim that still-occupied ID.
+                if self.settings.chat_history_legacy_read_enabled and await read_snapshot(
+                    self.repository, "conversation_bindings_v2", owner, cid
+                ):
+                    raise DomainError("conversation_not_found", "会话不存在或不属于当前用户。")
+                # An opaque Native ID can be new, but an orphaned M1 state means the
+                # durable history was lost. Never silently turn it into a new session.
+                old_state = await read_snapshot(
+                    self.repository, "conversations", selected.thread_id(cid), "state"
                 )
-            return binding, replace(scope, agent_kind=kind, consultation_context=context)
+                if old_state and old_state.get("last_turn_id"):
+                    raise inconsistent()
+            await self.history.create(
+                binding, binding.thread, scope=selected, alias_key=alias_key if source_app else ""
+            )
+            return binding, selected

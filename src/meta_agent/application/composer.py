@@ -9,9 +9,11 @@ from typing import Any
 
 from pydantic import Field
 
+from meta_agent.adapters.chat_content import open_history_url, sanitize_display_text
 from meta_agent.application.context import RunContext
 from meta_agent.context.budget import ContextSelector, estimate_tokens
 from meta_agent.contracts import (
+    AnswerView,
     DomainError,
     FactView,
     StrictModel,
@@ -215,7 +217,16 @@ class ResponseComposer:
     async def emit_answer(
         self, gid: str, text: str, facts: list[str], refs: list[str], ctx: RunContext
     ) -> None:
-        digest = fingerprint([text, facts, refs])
+        # 只从本目标的成功任务取得页面引用；修订内容相同但新增了动作时也须定稿。
+        history_task = next(
+            (
+                t.task_id
+                for t in (ctx.record.plan.tasks if ctx.record.plan else ())
+                if gid in t.goal_ids and open_history_url(ctx.record, t.task_id)
+            ),
+            None,
+        )
+        digest = fingerprint([text, facts, refs, history_task])
         if ctx.answer_fingerprints.get(gid) == digest:
             return
         previous = ctx.answer_events.get(gid)
@@ -229,5 +240,8 @@ class ResponseComposer:
                 "replaces": previous.event_id if previous else None,
             },
             goal_id=gid,
+            answer_view=AnswerView(
+                text=sanitize_display_text(text), open_history_task_id=history_task
+            ),
         )
         ctx.answer_fingerprints[gid], ctx.answer_events[gid] = digest, event

@@ -9,8 +9,10 @@ from typing import Any
 from langgraph.store.base import BaseStore
 from pydantic import Field
 
+from meta_agent.adapters.chat_content import strip_signed_report_urls
 from meta_agent.config import Settings
 from meta_agent.contracts import (
+    AnswerView,
     ConversationState,
     DomainError,
     FactView,
@@ -47,12 +49,43 @@ def resolve_pointer(payload: Any, pointer: str) -> tuple[bool, Any]:
         return False, None
 
 
+def _scrub_messages(value: Any) -> Any:
+    """保留 LangChain 消息配对及结构，只净化文本和敏感凭据。"""
+    if isinstance(value, str):
+        return strip_signed_report_urls(value)
+    if isinstance(value, list):
+        return [_scrub_messages(v) for v in value]
+    if isinstance(value, dict):
+        return {
+            k: _scrub_messages(v)
+            for k, v in value.items()
+            if k.lower()
+            not in {
+                "access_grant",
+                "access_token",
+                "authorization",
+                "identity_context_token",
+                "resource_context_token",
+                "api_key",
+                "password",
+                "token",
+                "refresh_token",
+                "auth_token",
+                "api_token",
+                "id_token",
+                "signature",
+            }
+        }
+    return value
+
+
 class Repository:
     ROOT = "metaagent-v1"
 
     def __init__(self, store: BaseStore, settings: Settings, checkpointer: Any = None) -> None:
         self.store, self.settings, self.checkpointer = store, settings, checkpointer
         self._run_locks = ThreadLockRegistry()
+        self._context_locks = ThreadLockRegistry()
 
     def namespace(self, kind: str, scope: str) -> tuple[str, ...]:
         return (self.ROOT, kind, scope)
@@ -64,18 +97,42 @@ class Repository:
             {"expires_at": utcnow().timestamp() + ttl, "value": value},
         )
 
+    async def get_raw(self, kind: str, scope: str, key: str) -> dict[str, Any] | None:
+        """读取同一快照中的版本、到期时间和数据，不续期、不删除过期项。"""
+        item = await self.store.aget(self.namespace(kind, scope), key)
+        return item.value if item is not None else None
+
     async def get(self, kind: str, scope: str, key: str) -> dict[str, Any] | None:
         item = await self.store.aget(self.namespace(kind, scope), key)
         if item is None:
             return None
         if item.value["expires_at"] <= utcnow().timestamp():
-            await self.delete(kind, scope, key)
+            await self._delete_expired(kind, scope, key)
             return None
         return item.value["value"]
 
+    async def _delete_expired(self, kind: str, scope: str, key: str) -> bool:
+        # 扫描与删除之间可能完成了一轮续聊。只在原条目仍已过期时清理。
+        if kind in {"conversations", "runs", "run_views"}:
+            lock = (
+                self._context_locks.hold(scope)
+                if kind == "conversations"
+                else self._run_locks.hold(key)
+            )
+            async with lock:
+                current = await self.get_raw(kind, scope, key)
+                if current is None or current["expires_at"] > utcnow().timestamp():
+                    return False
+                await self.delete(kind, scope, key)
+        else:
+            await self.delete(kind, scope, key)
+        return True
+
     async def delete(self, kind: str, scope: str, key: str) -> None:
-        if kind == "runs" and self.checkpointer is not None:
-            await self.checkpointer.adelete_thread(key)
+        if kind == "runs":
+            if self.checkpointer is not None:
+                await self.checkpointer.adelete_thread(key)
+            await self.store.adelete(self.namespace("run_views", scope), key)
         await self.store.adelete(self.namespace(kind, scope), key)
 
     async def save_evidence(
@@ -156,27 +213,88 @@ class Repository:
             evidence.payload, fact.path, fact.record_ref
         )
 
-    async def save_conversation(self, thread_id: str, memory: ConversationState) -> None:
-        memory.updated_at = utcnow()
-        # A turn may contain a large answer; retention never stores full tool JSON.
-        # 保留完整会话历史（上限 conversation_turn_limit 轮），供 /v1/messages 返回；
-        # agent 上下文窗口在读取端（parser/context）自行截断，不依赖这里的持久化轮数。
-        # 只截断 user/assistant 文本，保留 created_at 等其余字段。
-        memory.turns = [
+    def _context_value(self, memory: ConversationState) -> dict[str, Any]:
+        value = memory.model_dump(mode="json")
+        value["turns"] = [
             {
-                **t,
-                "user": str(t.get("user", ""))[:2000],
-                "assistant": str(t.get("assistant", ""))[:2000],
+                "user": strip_signed_report_urls(str(t.get("user", "")))[:2000],
+                "assistant": strip_signed_report_urls(str(t.get("assistant", "")))[:2000],
+                **({"created_at": t["created_at"]} if "created_at" in t else {}),
             }
             for t in memory.turns[-self.settings.conversation_turn_limit :]
         ]
-        await self.put(
-            "conversations",
-            thread_id,
-            "state",
-            memory.model_dump(mode="json"),
-            self.settings.conversation_ttl_seconds,
-        )
+        value["agent_messages"] = _scrub_messages(value["agent_messages"])
+        return value
+
+    async def save_conversation(
+        self, thread_id: str, memory: ConversationState, *, last_turn_id: str | None = None
+    ) -> None:
+        async with self._context_locks.hold(thread_id):
+            memory.updated_at = utcnow()
+            value = self._context_value(memory)
+            memory.turns = value["turns"]
+            memory.agent_messages = value["agent_messages"]
+            await self.store.aput(
+                self.namespace("conversations", thread_id),
+                "state",
+                {
+                    "expires_at": memory.updated_at.timestamp()
+                    + self.settings.conversation_ttl_seconds,
+                    "last_turn_id": last_turn_id,
+                    "value": value,
+                },
+            )
+
+    async def mark_conversation(self, thread_id, snapshot, last_turn_id) -> bool:
+        # 仅在持有会话锁或停写迁移租约时调用。拒绝为变化或过期的快照补标。
+        async with self._context_locks.hold(thread_id):
+            current = await self.get_raw("conversations", thread_id, "state")
+            if not current or current != snapshot or current["expires_at"] <= utcnow().timestamp():
+                return False
+            if current.get("last_turn_id") not in (None, last_turn_id):
+                return False
+            value = self._context_value(ConversationState.model_validate(current["value"]))
+            await self.store.aput(
+                self.namespace("conversations", thread_id),
+                "state",
+                {**current, "last_turn_id": last_turn_id, "value": value},
+            )
+            return True
+
+    async def seed_conversation(self, thread_id, memory, expires_at, last_turn_id) -> bool:
+        async with self._context_locks.hold(thread_id):
+            if await self.get_raw("conversations", thread_id, "state") is not None:
+                return False
+            if expires_at <= utcnow().timestamp():
+                return False
+            await self.store.aput(
+                self.namespace("conversations", thread_id),
+                "state",
+                {
+                    "expires_at": expires_at,
+                    "last_turn_id": last_turn_id,
+                    "value": self._context_value(memory),
+                },
+            )
+            return True
+
+    async def save_run_views(self, scope: str, run_id: str, views: dict[str, AnswerView]) -> None:
+        async with self._run_locks.hold(run_id):
+            if views:
+                await self.put(
+                    "run_views",
+                    scope,
+                    run_id,
+                    {
+                        k: v.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+                        for k, v in views.items()
+                    },
+                    self.settings.run_ttl_seconds,
+                )
+
+    async def run_views(self, scope: str, run_id: str) -> dict[str, AnswerView]:
+        data = await self.get("run_views", scope, run_id)
+        return {k: AnswerView.model_validate(v) for k, v in (data or {}).items()}
 
     async def save_conversation_index(
         self,
@@ -269,8 +387,8 @@ class Repository:
             if not expired:
                 return count
             for item in expired:
-                await self.delete(item.namespace[1], item.namespace[2], item.key)
-                count += 1
+                if await self._delete_expired(item.namespace[1], item.namespace[2], item.key):
+                    count += 1
 
     async def ready(self) -> bool:
         await self.store.asearch((self.ROOT,), limit=1)

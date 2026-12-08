@@ -9,6 +9,9 @@
 from dataclasses import dataclass
 from typing import Any
 
+from meta_agent.orchestration.identity import user_role_from_inputs
+from meta_agent.roles import ROLE_AGENTS
+
 
 @dataclass(frozen=True, slots=True)
 class Branch:
@@ -17,19 +20,23 @@ class Branch:
     name: str
 
 
-def route_from_inputs(raw_inputs: dict[str, Any]) -> Branch:
+def is_consultation_position(pos: str) -> bool:
+    if not isinstance(pos, str):
+        raise ValueError("pos 必须是字符串")
+    return "问诊" in pos and "房间" in pos
+
+
+def route_from_inputs(raw_inputs: dict[str, Any], *, role: str | None = None) -> Branch:
     """把前端 inputs 映射到分支名。
 
-    - pos 同时含「问诊」和「房间」（「二楼 问诊1号房间」「三楼问诊房间A」）→ consultation_room
+    - 只有角色方案允许问诊，且 pos 同时含「问诊」和「房间」，才选择 consultation_room。
     - 其余 → default（分支 B，即当前的 agent 默认流程）
 
     「问诊中心」是患者大厅，不含「房间」，仍留在 default 分支。
     规则变复杂时只改这里，别散落到业务代码。
     """
-    pos = raw_inputs.get("pos", "")
-    if not isinstance(pos, str):
-        raise ValueError("pos 必须是字符串")
-    pos = pos.strip()
-    if "问诊" in pos and "房间" in pos:
+    room = is_consultation_position(raw_inputs.get("pos", ""))
+    active_role = role if role is not None else user_role_from_inputs(raw_inputs)
+    if room and "consultation_room" in ROLE_AGENTS.for_role(active_role).flows:
         return Branch(name="consultation_room")
     return Branch(name="default")

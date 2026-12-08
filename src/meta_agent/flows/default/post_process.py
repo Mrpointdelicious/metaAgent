@@ -2,28 +2,17 @@
 创建日期：2026-10-10
 文件功能：默认分支的后处理——把 agent 答复 + 工具结果编译成给前端的协议。
 
-TODO（你在这里接 Dify 里 main() 的逻辑）：
-    post_process(ctx, answer, collected) -> dict
-      - answer    ~ 原 main() 的 arg1（agent 答复文本）
-      - collected ~ 原 main() 的 agent_trace（工具调用 + 原始契约），
-                    由 meta_agent.agent.results.collect_agent_results 产出
-    返回 dict 的 answer 字段（如 "[Answer:]..."）会被作为 answer_part.text
-    下发给前端；dict 里其余字段（command/Cweb/web/...）当前不随事件下发。
-
-    字段对照你 main() 的返回：
-      answer / command / Cweb / web / query_context / evidence_count
-      / command_1..command_5 / timestamp
-
-    移植注意（已确认）：
-      - 工具名映射：KINDS 里的 504 工具名要换成 MetaAgent 工具名；
-      - 契约格式：collected[].raw 直接是新后端契约，无需再拆 504-compact-v1 信封。
+旧协议继续使用 answer。结构化输出与历史展示读取独立视图，避免解析模型文字生成操作。
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.adapters.chat_content import sanitize_display_text
+from meta_agent.contracts import AnswerView, ReportLinks
 from meta_agent.domains.chat_history import build as build_chat_history_url
 from meta_agent.domains.hospital import render_hospital_markdown
 from meta_agent.tools.ai_webapi import normalize_artifact_url
@@ -70,6 +59,7 @@ def _web_page_url(ctx: RunContext) -> str:
     out = build_chat_history_url(
         str(getattr(ctx.scope, "end_user_id", "") or ""),
         str(getattr(ctx.scope, "space_id", "") or ""),
+        role=getattr(ctx.scope, "role", "patient"),
     )
     return out.get("legacy_web") or ""
 
@@ -80,84 +70,82 @@ def post_process(
     collected: list[dict[str, Any]],
     include_timestamp: bool = True,
 ) -> dict[str, Any]:
-    # TODO: 替换成你 Dify 里 main() 的完整逻辑（下面先把指令命令前置到答复前）。
-    # 场景/医生指令段（[ScenePoint:]/[DoctorRecommend:]）已在工具返回时作为独立 message
-    # 实时下发（见 agent.tools.invoke_tool），此处不再拼进最终答复。
+    results = getattr(ctx.record, "results", None) or {}
+    history = next(
+        (
+            item
+            for item in collected
+            if item.get("tool") == "open_chat_history"
+            and item.get("status") == "succeeded"
+            and (item.get("raw") or {}).get("legacy_web")
+            and (item.get("raw") or {}).get("web_url")
+        ),
+        None,
+    )
     command = ""
-    if not command:
-        # 打开历史对话记录：legacy_web 即 "[web]<url>"，前置到答复前。
-        # 单意图（本轮只成功打开了对话记录）时用工具固定短句覆盖答复，
-        # 不采纳 LLM 可能拼出的网址/多余话术；
-        # 多意图（还有其他成功的工具结果，如场景导航、知识检索）时保留 LLM
-        # 答复，只前置 [web]，不能把其他意图的回答覆盖掉。
-        history_item = next(
-            (item for item in collected if item.get("tool") == "open_chat_history"),
-            None,
-        )
-        if history_item is not None:
-            raw = history_item.get("raw") or {}
-            command = raw.get("legacy_web") or ""
-            if command:
-                has_other_results = any(
-                    item.get("tool") not in {"open_chat_history", "get_patient_profile"}
-                    and item.get("status") in {"succeeded", "partial"}
-                    for item in collected
-                )
-                if not has_other_results:
-                    answer = raw.get("patient_message") or answer
-    # 生成报表：报告图片链接前置为 [Cweb]（工具返回啥就输出啥，不改写）；
-    # 有 [Cweb] 就必须有 [web] 页面地址（拼 user/space 生成），二者成对输出；
-    # 答复用品读短句覆盖 LLM 长答复，避免把 markdown 图片或多余话术塞进最终答复。
-    cweb = ""
-    web = ""
+    if history:
+        raw = history["raw"]
+        command = raw["legacy_web"]
+        if not any(
+            item.get("tool") not in {"open_chat_history", "get_patient_profile"}
+            and item.get("status") in {"succeeded", "partial"}
+            for item in collected
+        ):
+            answer = raw.get("patient_message") or answer
+
+    # 旧格式采用第一份报告和首张运营表。新格式按制品 ID 收集全部已核验的结果。
+    links: dict[str, ReportLinks] = {}
+    tables: list[str] = []
+    first_report = first_hospital = None
     for item in collected:
-        raw = item.get("raw") or {}
-        if item.get("tool") not in REPORT_TOOLS or item.get("status") not in {
+        tool = item.get("tool")
+        hospital = tool == "query_hospital_operations"
+        if (not hospital and tool not in REPORT_TOOLS) or item.get("status") not in {
             "succeeded",
             "partial",
         }:
             continue
-        verified = next(
-            (
-                r.outputs.get("artifact")
-                for r in ctx.record.results.values()
-                if r.outputs.get("tool_name") == item.get("tool")
-                and r.status in {"succeeded", "partial"}
-            ),
-            None,
-        )
-        image_url = str((verified or {}).get("url") or "").strip()
-        if not image_url:
+        if hospital:
+            rendered = render_hospital_markdown(item.get("raw") or {})
+            if rendered:
+                tables.append(rendered)
+        task = results.get(item.get("task_id"))
+        if not item.get("task_id"):
+            task = next(
+                (
+                    r
+                    for r in results.values()
+                    if r.outputs.get("tool_name") == tool and r.status in {"succeeded", "partial"}
+                ),
+                None,
+            )
+        if (
+            task is None
+            or task.status not in {"succeeded", "partial"}
+            or task.outputs.get("tool_name") != tool
+        ):
             continue
-        cweb = "[Cweb]" + _public_artifact_url(ctx, image_url)
-        web = _web_page_url(ctx)
-        answer = _report_message(item.get("tool"))
-        break
-    # 医院运营：用确定性表格渲染覆盖 LLM 自由答复（对齐 Dify render 代码节点）；
-    # 报表图片前置为 [Cweb]、完整报告页为 [web]（有 [Cweb] 必须有 [web]），正文仍是表格。
-    for item in collected:
-        if item.get("tool") != "query_hospital_operations":
+        artifact = task.outputs.get("artifact") or {}
+        url = str(artifact.get("url") or "").strip()
+        if not url:
             continue
-        if item.get("status") not in {"succeeded", "partial"}:
-            continue
-        raw = item.get("raw") or {}
-        rendered = render_hospital_markdown(raw)
-        if rendered:
-            answer = rendered
-        verified = next(
-            (
-                r.outputs.get("artifact")
-                for r in ctx.record.results.values()
-                if r.outputs.get("tool_name") == "query_hospital_operations"
-                and r.status in {"succeeded", "partial"}
-            ),
-            None,
-        )
-        report = (verified or {}).get("url")
-        if report:
-            cweb = "[Cweb]" + _public_artifact_url(ctx, report)
-            web = _web_page_url(ctx)
-        break
+        display_url = _public_artifact_url(ctx, url)
+        page_url = _web_page_url(ctx).removeprefix("[web]")
+        if ref := artifact.get("artifact_ref"):
+            links[ref] = ReportLinks(display_url=display_url, page_url=page_url or None)
+        if hospital:
+            first_hospital = first_hospital or (display_url, page_url)
+        elif not first_report:
+            first_report = (display_url, page_url)
+            answer = _report_message(tool)
+
+    cweb = web = ""
+    if first_hospital or first_report:
+        display_url, page_url = first_hospital or first_report
+        cweb = "[Cweb]" + display_url
+        web = "[web]" + page_url if page_url else ""
+    if tables:
+        answer = tables[0]
     # 时间戳作为独立 message 分段下发：前置 [timestamp=…] 进 answer，由 DifyEventAdapter 的
     # split_answer_segments 拆成单独 message（如 "[timestamp=150.26]" + "[Answer:]…"）。
     # 问诊分支由调用方传 include_timestamp=False 关闭。
@@ -165,11 +153,26 @@ def post_process(
     if include_timestamp:
         raw_ts = (ctx.record.raw_inputs or {}).get("timestamp")
         timestamp = str(raw_ts).strip() if raw_ts not in (None, "") else ""
-    timestamp_prefix = "[timestamp=" + timestamp + "]" if timestamp else ""
+    timestamp_prefix = (
+        "[timestamp=" + timestamp + "]"
+        if re.fullmatch(r"\d{1,20}(?:\.\d{1,9})?", timestamp)
+        else ""
+    )
     result = {
         # 最终文本 = [timestamp]时间戳 + 指令命令 + [Cweb]报告图 + [web]页面 + [Answer:]答复，
         # 如 "[timestamp=150.26][Answer:]查到了…"。
         "answer": timestamp_prefix + command + cweb + web + "[Answer:]" + (answer or ""),
+        "view": AnswerView(
+            text=(
+                "运营数据已整理，请查看下方表格。"
+                if tables
+                else sanitize_display_text(answer or "")
+            ),
+            input_timestamp=timestamp if timestamp_prefix else None,
+            report_links=links,
+            table_markdown="\n\n".join(tables) or None,
+            open_history_task_id=history.get("task_id") if history else None,
+        ),
         "command": command,
         "timestamp": timestamp,
         "Cweb": cweb,
@@ -177,7 +180,6 @@ def post_process(
         "query_context": "",
         "evidence_count": str(len(collected)),
     }
-    # 把最终回复完整写进日志，便于按 run_id 排查「输入 → 输出」。
     logger.info(
         "final answer",
         extra={
