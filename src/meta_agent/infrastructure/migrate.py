@@ -21,6 +21,11 @@ async def migrate(settings: Settings) -> None:
         await saver.setup()
     async with AsyncPostgresStore.from_conn_string(dsn) as store:
         await store.setup()
+    if settings.chat_archive_enabled:
+        from meta_agent.archive.store import MySQLArchiveStore, archive_pool
+
+        async with archive_pool(settings.chat_history_mysql_dsn.get_secret_value()) as pool:
+            await MySQLArchiveStore(pool).migrate()
 
 
 if __name__ == "__main__":

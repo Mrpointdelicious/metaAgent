@@ -11,6 +11,10 @@ __pycache__
 /doc/
 doc
 docs
+!docs/chat-v2/content.schema.json
+!docs/chat-v2/minimal/answer-extension.schema.json
+!docs/chat-v2/minimal/chat_history.sql
+!docs/chat-v2/minimal/archive.sql
 dist
 build
 outputs/

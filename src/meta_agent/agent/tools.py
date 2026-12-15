@@ -36,6 +36,10 @@ from meta_agent.agent.schemas import (
     TourReportTrendArgs,
     TourTrendArgs,
 )
+from meta_agent.archive.http import accepted_evidence, backend_calls, collect_backend_calls
+from meta_agent.archive.model import capture_compaction, schema_rejection, tool_trace, validated
+from meta_agent.archive.report import ReportTrace
+from meta_agent.archive.trace import active, capture, span
 from meta_agent.contracts import (
     DomainError,
     HospitalRequest,
@@ -50,12 +54,17 @@ from meta_agent.domains.facts import aware_date
 from meta_agent.domains.hospital import HospitalAdapter
 from meta_agent.domains.irego import IReGoWorkflow
 from meta_agent.domains.knowledge import KnowledgeAdapter
+from meta_agent.domains.rehab import analysis_record_ref
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
 from meta_agent.memory.health import HEALTH_TOOL
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
-from meta_agent.orchestration.capabilities import denial, require_for_run
+from meta_agent.orchestration.capabilities import (
+    denial,
+    patient_history_restricted,
+    require_for_run,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +196,7 @@ def tool_allowed(ctx, name):
     client = getattr(ctx, "client", None)
     return (
         (name in TOOL_SPECS or name in {MEMORY_TOOL_NAME, HEALTH_TOOL})
+        and not (name == "open_chat_history" and patient_history_restricted(ctx))
         and denial(ctx.scope, ctx.settings, name, excluded=client.excluded_tools if client else ())
         is None
         and not (name == MEMORY_TOOL_NAME and ctx.preference_unavailable)
@@ -238,7 +248,7 @@ def build_tools(tool_names=None):
                 description=description,
                 coroutine=invoke,
                 args_schema=schema,
-                handle_validation_error=True,
+                handle_validation_error=schema_rejection,
             )
         )
     return tools
@@ -261,17 +271,7 @@ def _record_tenant(data):
     return session.get("record_tenant") if isinstance(session, dict) else None
 
 
-def _analysis_record_ref(name, data):
-    if "irecog" in name:
-        rows, key = data.get("sessions") or [], "session_ref"
-    elif "assessment" in name:
-        rows, key = data.get("records") or [], "assessment_ref"
-    else:
-        session = data.get("session") or {}
-        return session.get("session_ref") if isinstance(session, dict) else None
-    return next((row.get(key) for row in rows if isinstance(row, dict)), None)
-
-
+@collect_backend_calls
 async def _read(ctx, name, args):
     ref = args.get("session_ref") or args.get("assessment_ref") or ""
     if ("irego" in name and ref.startswith("iretour_s_")) or (
@@ -305,8 +305,19 @@ async def _read(ctx, name, args):
         if cached
         else None
     )
+    if name == "get_patient_profile":
+        capture(
+            "cache.lookup",
+            endpoint=name,
+            cache_layer="agent_profile",
+            pointer_found=bool(cached),
+            hit=bool(evidence),
+            evidence_id=evidence.evidence_id if evidence else None,
+            stale_reason="evidence_expired" if cached and not evidence else None,
+        )
     if evidence:
-        return evidence.payload, evidence, True
+        source_seq = accepted_evidence(evidence, cache_hit=True)
+        return evidence.payload, evidence, True, source_seq
     timeout = (
         ctx.settings.report_timeout_seconds
         if name.startswith("generate_")
@@ -323,12 +334,13 @@ async def _read(ctx, name, args):
         expected_ref
         and ("session_analysis" in name or "result_analysis" in name)
         and isinstance(data, dict)
-        and _analysis_record_ref(name, data) != expected_ref
+        and analysis_record_ref(name, data) != expected_ref
     ):
         raise DomainError("record_mismatch", "工具返回了不同的测评或训练记录。")
     evidence = await ctx.repository.save_evidence(
         ctx.scope.scope_hash, name, ctx.record.request_id, body, version
     )
+    source_seq = accepted_evidence(evidence)
     if name == "get_patient_profile" and body["status"] == "success":
         await ctx.repository.put(
             "cache",
@@ -337,7 +349,7 @@ async def _read(ctx, name, args):
             {"evidence_id": evidence.evidence_id},
             ctx.settings.cache_ttl_seconds,
         )
-    return body, evidence, False
+    return body, evidence, False, source_seq
 
 
 async def _adapter(ctx, name, args, tid):
@@ -372,7 +384,7 @@ async def _adapter(ctx, name, args, tid):
     )
 
 
-async def _read_report(ctx, name, args):
+async def _read_report(ctx, name, args, report):
     """Bind every report family to a fresh analysis of the same selection."""
     longitudinal = "longitudinal" in name
     domain = next(d for d in ("assessment", "irecog", "iretour", "irego") if d in name)
@@ -388,19 +400,68 @@ async def _read_report(ctx, name, args):
         analysis_args["selector"] = "assessment_ref" if domain == "assessment" else "session_ref"
     if domain == "irego":
         analysis_args.update(detail_level="standard", quality_detail="summary")
-    analysis_body, evidence, cache_hit = await _read(ctx, analysis_name, analysis_args)
-    if analysis_body.get("status") not in {"success", "available", "partial"}:
-        return analysis_body, evidence, cache_hit
+    with backend_calls() as ids:
+        analysis = await _read(ctx, analysis_name, analysis_args)
+    analysis_body, evidence, _, _ = analysis
+    status = analysis_body.get("status")
+    if status not in {"success", "available", "partial"}:
+        report.stage(
+            "analysis",
+            "failed",
+            endpoint=analysis_name,
+            analysis_evidence_id=evidence.evidence_id,
+            backend_call_ids=ids,
+            reason=status,
+        )
+        report.finish(None)
+        return analysis
     snapshot = (analysis_body.get("data") or {}).get("source_snapshot")
-    if not isinstance(snapshot, str) or not snapshot:
+    valid = isinstance(snapshot, str) and bool(snapshot)
+    report.stage(
+        "analysis",
+        "failed" if not valid else "partial" if status == "partial" else "ok",
+        endpoint=analysis_name,
+        bound_args=analysis_args,
+        analysis_evidence_id=evidence.evidence_id,
+        snapshot_valid=valid,
+        backend_call_ids=ids,
+        reason=None if valid else "missing_snapshot",
+    )
+    if not valid:
+        report.finish(None)
         raise DomainError("invalid_contract", "分析未返回有效来源快照，无法生成报告。")
-    return await _read(ctx, name, {**args, "expected_source_snapshot": snapshot})
+    with backend_calls() as ids:
+        generated = await _read(ctx, name, {**args, "expected_source_snapshot": snapshot})
+    body, generation_evidence, _, _ = generated
+    status = body.get("status")
+    result = {"success": "ok", "available": "ok", "partial": "partial"}.get(status, "failed")
+    report.stage(
+        "generation",
+        result,
+        endpoint=name,
+        analysis_evidence_id=evidence.evidence_id,
+        generation_evidence_id=generation_evidence.evidence_id,
+        backend_call_ids=ids,
+        expected_snapshot_source="/data/source_snapshot",
+        snapshot_bound=True,
+        business_status=status,
+    )
+    if result == "failed":
+        report.finish(None)
+    return generated
 
 
-async def invoke_tool(ctx, name, args):
+async def invoke_tool(ctx, name, args, *, origin="rule"):
+    with tool_trace(name, args, origin=origin):
+        return await _invoke_tool(ctx, name, args)
+
+
+async def _invoke_tool(ctx, name, args):
     tid = f"agent_tool_{len(ctx.record.results) + 1}"
     started = time.monotonic()
     result = TaskResult(task_id=tid, outputs={"tool_name": name, "arguments": args})
+    report = None
+    source_seq = None
     # Allocate before awaiting so concurrent tools get distinct audit identifiers.
     ctx.record.results[tid] = result
     await ctx.emitter.emit("progress", {"stage": "tool", "text": "正在查询相关信息。"}, task_id=tid)
@@ -410,6 +471,7 @@ async def invoke_tool(ctx, name, args):
                 "tool_not_allowed", "当前身份或配置未启用这项工具。", outcome="unsupported"
             )
         require_for_run(ctx, name, args)
+        validated(args, tid)
         if name in {
             "resolve_scene_instruction",
             "open_chat_history",
@@ -441,9 +503,10 @@ async def invoke_tool(ctx, name, args):
             }
         else:
             if name.startswith("generate_"):
-                body, evidence, cache_hit = await _read_report(ctx, name, args)
+                report = ReportTrace()
+                body, evidence, cache_hit, source_seq = await _read_report(ctx, name, args, report)
             else:
-                body, evidence, cache_hit = await _read(ctx, name, args)
+                body, evidence, cache_hit, source_seq = await _read(ctx, name, args)
             result.status = {"success": "succeeded", "available": "succeeded"}.get(
                 body["status"], body["status"]
             )
@@ -461,7 +524,7 @@ async def invoke_tool(ctx, name, args):
                     None,
                 )
                 if "session_analysis" in name or "result_analysis" in name:
-                    ref = _analysis_record_ref(name, data)
+                    ref = analysis_record_ref(name, data)
                     if isinstance(ref, str) and ref and domain:
                         ctx.memory.current_record = RecordAnchor(
                             domain=domain,
@@ -480,9 +543,10 @@ async def invoke_tool(ctx, name, args):
             if name.startswith("generate_") and result.status in {"succeeded", "partial"}:
                 artifact = IReGoWorkflow._artifact(evidence)
                 expiry = aware_date(artifact["expires_at"])
-                if (expiry and expiry <= utcnow()) or not await ctx.backend.artifact_available(
-                    artifact["url"]
-                ):
+                expired = bool(expiry and expiry <= utcnow())
+                ref = artifact.get("artifact_ref")
+                accessible = await report.check(ctx.backend, ref, artifact["url"], expired)
+                if not accessible:
                     raise DomainError(
                         "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
                     )
@@ -529,6 +593,17 @@ async def invoke_tool(ctx, name, args):
     finally:
         result.elapsed_ms = (time.monotonic() - started) * 1000
         ctx.record.results[tid] = result
+        if report:
+            report.finish(result.code)
+        validated(None, tid, executed=False, error=result.code)
+        capture(
+            "tool.result",
+            task_id=tid,
+            name=name,
+            status=result.status,
+            error_code=result.code,
+            evidence_ids=result.evidence_ids,
+        )
         # 每次工具调用都留一行结果日志（工具名 + 状态 + 错误码）：此前只有模型的
         # call 次数，出问题（如 unavailable）时无法判断是哪个工具、被哪层拒绝。
         logger.info(
@@ -545,4 +620,10 @@ async def invoke_tool(ctx, name, args):
             },
         )
         await ctx.repository.save_run(ctx.record)
-    return compact_result(body, ctx.settings.agent_tool_output_tokens)
+    with span("transform", "compact_result"):
+        compact = compact_result(body, ctx.settings.agent_tool_output_tokens)
+        if active():
+            capture_compaction(
+                tid, body, compact, ctx.settings.agent_tool_output_tokens, source_seq
+            )
+    return compact

@@ -35,6 +35,8 @@ from typing import Any
 
 import httpx
 
+from meta_agent.archive.http import request
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.medical_tools.contracts import ToolContext, ToolRequest, ToolResult
 from meta_agent.medical_tools.errors import ToolError
@@ -103,8 +105,12 @@ async def _login(client: httpx.AsyncClient, settings: Settings) -> str:
     if not phone or not password:
         raise DoctorUpstreamAuthError("doctor login credentials are missing")
     url = (settings.doctor_backend_login_url or DEFAULT_LOGIN_URL).strip()
-    response = await client.post(
+    response = await request(
+        client,
+        "doctors.login",
+        "post",
         url,
+        auth=True,
         json={"Phone": phone, "Password": password},
         timeout=settings.doctor_backend_timeout_seconds,
     )
@@ -126,12 +132,15 @@ async def _bearer(client: httpx.AsyncClient, settings: Settings) -> str:
     cached = _TOKENS.get(phone)
     now = time.monotonic()
     if cached and cached[1] > now:
+        capture("cache.lookup", cache_layer="doctors.login", hit=True)
         return cached[0]
     async with _TOKEN_LOCK:
         cached = _TOKENS.get(phone)
         now = time.monotonic()
         if cached and cached[1] > now:
+            capture("cache.lookup", cache_layer="doctors.login", hit=True)
             return cached[0]
+        capture("cache.lookup", cache_layer="doctors.login", hit=False)
         token = await _login(client, settings)
         _TOKENS[phone] = (token, now + float(settings.doctor_token_ttl_seconds))
         logger.info(
@@ -216,8 +225,12 @@ async def fetch_doctors(
     base = (settings.doctor_backend_query_url or DEFAULT_QUERY_URL).strip()
     separator = "&" if "?" in base else "?"
     url = f"{base}{separator}spaceId={space_id}"
-    response = await client.get(
+    response = await request(
+        client,
+        "doctors.list",
+        "get",
         url,
+        projected={"spaceId": space_id},
         headers={"Authorization": f"Bearer {token}"},
         timeout=settings.doctor_backend_timeout_seconds,
     )

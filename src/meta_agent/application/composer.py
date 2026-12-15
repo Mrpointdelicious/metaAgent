@@ -11,6 +11,8 @@ from pydantic import Field
 
 from meta_agent.adapters.chat_content import open_history_url, sanitize_display_text
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import answer_version, invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.context.budget import ContextSelector, estimate_tokens
 from meta_agent.contracts import (
     AnswerView,
@@ -21,6 +23,7 @@ from meta_agent.contracts import (
     TaskSpec,
     fingerprint,
 )
+from meta_agent.orchestration.capabilities import patient_history_restricted
 
 
 class FactSelection(StrictModel):
@@ -161,6 +164,8 @@ class ResponseComposer:
             "schema": FactSelection.model_json_schema(),
         }
         selected = self.selector.select(goal.query_span, {gid: views}, limit, overhead)[gid]
+        candidates = [v.fact.fact_id for v in selected]
+        source, reason = "rule", "deterministic_selector"
         # Selection is optional. Templates still work if model budget/provider fails.
         if self.model and ctx.llm_budget.calls < ctx.llm_budget.maximum:
             messages = [
@@ -182,7 +187,9 @@ class ResponseComposer:
                     async with asyncio.timeout(
                         min(ctx.settings.answer_timeout_seconds, ctx.remaining)
                     ):
-                        answer = await self.model.ainvoke(messages)
+                        answer = await invoke_traced_model(
+                            self.model, "fact_selector", messages, response_schema=FactSelection
+                        )
                     if isinstance(answer, dict) and "parsed" in answer:
                         usage = getattr(answer.get("raw"), "usage_metadata", None)
                         if usage:
@@ -191,11 +198,25 @@ class ResponseComposer:
                     choice = FactSelection.model_validate(answer)
                     known = {v.fact.fact_id for v in selected}
                     if set(choice.fact_ids) <= known:
+                        source, reason = "model", None
                         selected = [
                             v for v in selected if v.required or v.fact.fact_id in choice.fact_ids
                         ]
-                except Exception:
-                    pass
+                    else:
+                        source, reason = "fallback", "unknown_fact_id"
+                except Exception as exc:
+                    source, reason = "fallback", type(exc).__name__
+            else:
+                source, reason = "fallback", "selector_input_budget"
+        capture(
+            "decision",
+            origin=source,
+            decision_kind="fact_selection",
+            candidates=candidates,
+            selected=[v.fact.fact_id for v in selected],
+            goal_ids=[gid],
+            fallback_code=reason,
+        )
         refs = list(
             dict.fromkeys(ref for result in relevant for ref in result.outputs.get("doc_refs", []))
         )
@@ -222,14 +243,26 @@ class ResponseComposer:
             (
                 t.task_id
                 for t in (ctx.record.plan.tasks if ctx.record.plan else ())
-                if gid in t.goal_ids and open_history_url(ctx.record, t.task_id)
+                if not patient_history_restricted(ctx)
+                and gid in t.goal_ids
+                and open_history_url(ctx.record, t.task_id)
             ),
             None,
         )
         digest = fingerprint([text, facts, refs, history_task])
         if ctx.answer_fingerprints.get(gid) == digest:
+            capture("decision", origin="rule", decision_kind="deduplicate_answer", goal_ids=[gid])
             return
         previous = ctx.answer_events.get(gid)
+        answer_version(
+            "fact_template",
+            text,
+            goal_id=gid,
+            fact_ids=facts,
+            doc_refs=refs,
+            revision=previous.payload["revision"] + 1 if previous else 1,
+            replaces=previous.event_id if previous else None,
+        )
         event = await ctx.emitter.emit(
             "answer_part",
             {

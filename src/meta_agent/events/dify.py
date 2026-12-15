@@ -62,9 +62,11 @@ class DifyEventAdapter:
     def message(
         self, record: RunRecord, *, reused: bool = False, include_scene_actions: bool = True
     ) -> dict[str, Any]:
-        if failure := history_save_failure(record):
+        if failure := record.interruption or history_save_failure(record):
             answer = sanitize_display_text(failure.payload["text"])
             fields = {"artifacts": []}
+        elif reused and record.status == "running":
+            answer, fields = "", {"artifacts": []}
         elif self.structured:
             answer, fields = project_settled(
                 record,

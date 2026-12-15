@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from meta_agent.archive.http import backend_calls, business_args, stream
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.medical_tools.errors import ToolError as BackendCallError
 from meta_agent.medical_tools.registry import (
@@ -35,6 +37,12 @@ from meta_agent.medical_tools.registry import (
 from meta_agent.orchestration.identity import TrustedScope
 
 logger = logging.getLogger(__name__)
+
+# A non-2xx body precedes envelope and patient verification. Project only contract
+# codes used by our integrations. Everything else is identified by its HTTP status.
+_KNOWN_ERROR_REASONS = frozenset(
+    {"PATIENT_IDENTITY_PROOF_INVALID", "PATIENT_IDENTITY_MISMATCH", "IREGO_SOURCE_CHANGED"}
+)
 
 
 async def _read_error_body(response) -> str | None:
@@ -139,6 +147,7 @@ class AIWebApiClient:
         if self.settings.dry_run:
             from meta_agent.tools.demo import demo_response
 
+            capture("gateway.simulated", endpoint=endpoint, simulated=True)
             return demo_response(endpoint, payload)
         base = (
             self.hospital_base
@@ -148,8 +157,15 @@ class AIWebApiClient:
             else self.patient_base
         )
         try:
-            async with self.client.stream(
-                "POST", f"{base}/{endpoint}", json=payload, headers=self.headers(endpoint)
+            async with stream(
+                self.client,
+                endpoint,
+                "POST",
+                f"{base}/{endpoint}",
+                json=payload,
+                headers=self.headers(endpoint),
+                projected=business_args(payload),
+                auth=endpoint == "resolve_patient_identity",
             ) as response:
                 content = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -164,7 +180,12 @@ class AIWebApiClient:
                 try:
                     error = json.loads(content)
                     reasons = error.get("reason_codes") if isinstance(error, dict) else None
-                    if isinstance(reasons, list) and reasons and isinstance(reasons[0], str):
+                    if (
+                        isinstance(reasons, list)
+                        and reasons
+                        and isinstance(reasons[0], str)
+                        and reasons[0] in _KNOWN_ERROR_REASONS
+                    ):
                         reason = reasons[0]
                 except (ValueError, UnicodeDecodeError):
                     pass
@@ -177,7 +198,6 @@ class AIWebApiClient:
                             "endpoint": endpoint,
                             "http_status": code,
                             "reason": reason,
-                            "base": base,
                         },
                     },
                 )
@@ -205,6 +225,7 @@ class AIWebApiClient:
         if self.settings.dry_run:
             from meta_agent.tools.demo import demo_directory
 
+            capture("gateway.simulated", endpoint="query_hospital_directory", simulated=True)
             return demo_directory()
         token = (
             self.settings.ai_webapi_hospital_bearer_token or self.settings.ai_webapi_bearer_token
@@ -213,8 +234,12 @@ class AIWebApiClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            async with self.client.stream(
-                "GET", self.hospital_directory_url, headers=headers
+            async with stream(
+                self.client,
+                "query_hospital_directory",
+                "GET",
+                self.hospital_directory_url,
+                headers=headers,
             ) as response:
                 if not response.is_success:
                     code = response.status_code
@@ -226,7 +251,6 @@ class AIWebApiClient:
                             "fields": {
                                 "endpoint": "directory",
                                 "http_status": code,
-                                "url": self.hospital_directory_url,
                             },
                         },
                     )
@@ -278,14 +302,25 @@ class AIWebApiClient:
             or parts.username
             or parts.password
         ):
+            capture("artifact.probe", result="denied", reason="url_policy")
             return False
+        capture("artifact.probe", result="allowed")
         try:
-            async with self.client.stream("HEAD", url) as response:
-                if response.status_code != 405:
-                    return response.is_success and response.headers.get(
-                        "content-type", ""
-                    ).startswith("image/")
-            async with self.client.stream("GET", url, headers={"Range": "bytes=0-0"}) as response:
+            with backend_calls() as head:
+                async with stream(self.client, "artifact.head", "HEAD", url) as response:
+                    if response.status_code != 405:
+                        return response.is_success and response.headers.get(
+                            "content-type", ""
+                        ).startswith("image/")
+            async with stream(
+                self.client,
+                "artifact.range",
+                "GET",
+                url,
+                headers={"Range": "bytes=0-0"},
+                projected={"range": "bytes=0-0"},
+                fallback_of=head[0] if head else None,
+            ) as response:
                 return response.is_success and response.headers.get("content-type", "").startswith(
                     "image/"
                 )

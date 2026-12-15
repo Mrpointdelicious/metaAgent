@@ -13,6 +13,7 @@ def test_unsafe_production_configuration_is_rejected() -> None:
         ai_webapi_bearer_token="",
         dry_run=True,
         persistence_backend="memory",
+        chat_history_mysql_dsn="",
     )
 
     issues = settings.production_issues()
@@ -21,3 +22,4 @@ def test_unsafe_production_configuration_is_rejected() -> None:
     assert any("DRY_RUN" in issue for issue in issues)
     assert any("AI_WEBAPI_BEARER_TOKEN" in issue for issue in issues)
     assert any("PostgreSQL" in issue for issue in issues)
+    assert any("CHAT_HISTORY_MYSQL_DSN" in issue for issue in issues)

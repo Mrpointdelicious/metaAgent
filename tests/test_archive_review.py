@@ -1,0 +1,108 @@
+"""
+创建日期：2026-12-14
+文件功能：使用完整模拟报告验证归档、迁出、只读复盘、交付和并行计时。
+"""
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
+
+from meta_agent.app import create_app
+from meta_agent.archive.export import Manifest, export_runs
+from meta_agent.archive.recovery import recover_summary
+from meta_agent.archive.review import _exclusive, inspect_package
+from meta_agent.archive.store import ArchiveConflict
+from tests.helpers.runtime import Backend, report_response
+from tests.test_archive_runtime import read
+from tests.test_native_api import payload
+from tests.test_patient_memory import activate
+from tests.test_single_agent import tool_call
+
+
+def test_parallel_children_are_not_double_counted():
+    from meta_agent.archive.review import _task_path
+
+    steps = {
+        "a": dict(start_us=100, end_us=500, duration_us=400, depends_on=[]),
+        "b": dict(start_us=150, end_us=750, duration_us=600, depends_on=[]),
+        "c": dict(start_us=755, end_us=800, duration_us=45, depends_on=["a", "b"]),
+    }
+    assert _task_path(["c"], steps) == {"task_ids": ["b", "c"], "execution_us": 645}
+    assert _task_path(["not_observed"], steps) is None
+    assert _exclusive(100, 800, [(100, 500), (150, 750)]) == 50
+    assert _exclusive(100, 800, [(0, 420), (710, 825)]) == 290
+
+
+@pytest.mark.parametrize("mode", ["blocking", "streaming"])
+def test_report_end_to_end(settings, auth_headers, tmp_path, mode):
+    settings.chat_archive_enabled = True
+    settings.patient_history_restricted = True
+    settings.chat_structured_response_enabled = True
+    with TestClient(create_app(settings)) as client:
+        c = client.app.state.container
+        backend = Backend()
+        tool = "generate_irego_single_session_report"
+        backend.overrides[tool] = report_response
+        c.application.backend = backend
+        activate(
+            c,
+            [tool_call(tool, {"session_ref": "synthetic-session"}), AIMessage(content="原始答复")],
+        )
+        msg = payload(
+            "请把上次 IReGo 训练的报告生成图片给我", response_mode=mode, conversation_id=""
+        )
+        response = client.post("/v1/chat-messages", json=msg, headers=auth_headers)
+        assert response.status_code == 200
+        initial = (
+            response.json() if mode == "blocking" else json.loads(response.text.splitlines()[0][6:])
+        )
+        writer = c.application.archive
+        key = initial["task_id"]
+        row, events = client.portal.call(read, writer, key)
+        assert row["archive_state"] == "complete" and row["model_call_count"] == 2
+        assert row["report_count"] == 1
+        assert client.portal.call(recover_summary, writer.store, row)
+        assert "synthetic-proof-only" not in str(events)
+        calls = len(backend.calls)
+        # The controlled migration window opens after the original request TTL.
+        writer.store._rows[key]["completed_at"] -= timedelta(hours=2)
+        manifest = Manifest(
+            batch_id="synthetic",
+            operator="operator",
+            purpose="test",
+            cutoff=datetime.now(UTC),
+            allow_full=True,
+            runs=[
+                {k: row[k] for k in ("run_id", "tenant_id", "space_id", "thread_id", "owner_key")}
+            ],
+        )
+
+        async def export():
+            return await export_runs(writer.store, manifest, tmp_path, full=True)
+
+        checksum = client.portal.call(export)
+        result = inspect_package(tmp_path, checksum, key)
+        assert all(result["evidence_sequences"].values())
+        assert result["comparison"]["projection_kind"] == "derived"
+        assert "报告" in result["comparison"]["structured"]
+        assert result["comparison"]["artifact_refs"] == ["artifact-synthetic"]
+        stages = next(iter(result["reports"].values()))
+        assert {s["stage"]: s["result"] for s in stages} == dict(
+            analysis="ok",
+            generation="ok",
+            artifact="ok",
+            availability="ok",
+            projection="ok",
+            server_send="ok",
+            client_ack="unknown",
+        )
+        assert not result["deliveries"]
+        assert not result["timings"]["unclosed"]
+        assert calls == len(backend.calls)
+        with pytest.raises(PermissionError):
+            inspect_package(tmp_path, checksum, "other")
+        with pytest.raises(ArchiveConflict):
+            inspect_package(tmp_path, "0" * 64, key)

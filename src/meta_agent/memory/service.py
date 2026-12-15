@@ -14,6 +14,7 @@ from langmem import create_manage_memory_tool
 from pydantic import ValidationError
 
 from meta_agent.application.conversations import owner_key
+from meta_agent.archive.trace import active, capture
 from meta_agent.contracts import DomainError
 from meta_agent.memory.context import render_preferences
 from meta_agent.memory.health import (
@@ -150,6 +151,18 @@ class PatientMemoryService:
             if ctx.preference_owner is not None and ctx.preference_owner != owner:
                 raise PreferenceError("memory_owner_mismatch")
             ctx.preference_owner = owner
+            if active():
+                capture(
+                    "context.memory",
+                    kind="preference",
+                    reason="response_style",
+                    entries=[
+                        {"id": str(i.id), "version": i.updated_at.isoformat()}
+                        for i in snapshot.items
+                    ],
+                    _state="metadata_only",
+                    _reason="preference",
+                )
             return render_preferences(snapshot)
         except Exception:
             ctx.preference_unavailable = True

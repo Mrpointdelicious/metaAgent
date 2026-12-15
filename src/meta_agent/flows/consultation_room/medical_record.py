@@ -30,6 +30,8 @@ import httpx
 
 from meta_agent.adapters.text import model_text
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.observability.trace import CURRENT_RUN_ID
 
@@ -353,7 +355,14 @@ def _extract_content(response: Any) -> str:
         content = "\n".join(
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
         )
-    return model_text(content or "")
+    text = model_text(content or "")
+    capture(
+        "transform",
+        stage="consultation_extract",
+        output=text,
+        response_id=getattr(response, "id", None),
+    )
+    return text
 
 
 async def _login(client: Any, settings) -> str:
@@ -453,6 +462,7 @@ async def _get(
             headers={"Authorization": "Bearer " + token},
             params=params,
             timeout=TIMEOUT,
+            **({"trace_step": step} if isinstance(client, ConsultationClient) else {}),
         )
         resp.raise_for_status()
     except httpx.TimeoutException as exc:
@@ -619,7 +629,9 @@ async def run_medical_record(ctx: RunContext, query: str, model: Any) -> str:
     prompt = _build_fill_prompt(medical_data, template_body, chat_body, query, date_time)
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "consultation.record",
         prompt,
         config={
             "tags": ["consultation_room", "medical_record"],
@@ -629,6 +641,7 @@ async def run_medical_record(ctx: RunContext, query: str, model: Any) -> str:
     fill_text = _extract_content(response)
 
     result = parse_fill_result(medical_data, template_body, fill_text)
+    capture("transform", stage="record_draft", output=result["result"])
 
     # 保留中间产物到会话变量，便于后续分支复用。
     ctx.memory.set_variable("medical_info", medical_data)

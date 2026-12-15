@@ -520,6 +520,8 @@ class RunRecord(StrictModel):
     request_hash: str
     scope_key: str
     conversation_id: str
+    # Small recovery key only. Never copy into public metrics, history or tool inputs.
+    archive_meta: dict[str, Any] | None = None
     status: RunStatus = "running"
     created_at: datetime = Field(default_factory=utcnow)
     events: list[OutboundEvent] = Field(default_factory=list)
@@ -532,6 +534,29 @@ class RunRecord(StrictModel):
     # 可信网关传入的原始 inputs（患者身份之外的透传字段，如 doctorId/tenantId/deviceId 等），
     # 供后续业务判断或取数消费；不参与作用域或幂等计算。
     raw_inputs: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def completed(self) -> OutboundEvent | None:
+        """工作流可以提前设置 status，只有完成事件才能确认运行终态。"""
+        return next((e for e in reversed(self.events) if e.type == "completed"), None)
+
+    @property
+    def confirmed_status(self) -> RunStatus:
+        event = self.completed
+        return event.payload["outcome"] if event else "running"
+
+    @property
+    def interruption(self) -> OutboundEvent | None:
+        if self.confirmed_status != "cancelled":
+            return None
+        return next(
+            (
+                e
+                for e in reversed(self.events)
+                if e.type == "task_failed" and e.payload.get("code") == "process_interrupted"
+            ),
+            None,
+        )
 
 
 class DomainError(RuntimeError):

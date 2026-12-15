@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 
 from meta_agent.agent.results import collect_agent_results
 from meta_agent.application.composer import safe_text
+from meta_agent.archive.model import answer_version
+from meta_agent.archive.trace import capture, span
 
 from . import post_process as post_process_module
 
@@ -31,6 +33,22 @@ class Flow:
 
     async def execute(self, ctx: RunContext) -> None:
         app = self._application
+        mode = (
+            "agent"
+            if app.agent_runtime
+            else "unavailable"
+            if ctx.profile.fallback == "unavailable"
+            else "graph"
+            if app.graph
+            else "plan"
+        )
+        capture(
+            "decision",
+            origin="rule",
+            decision_kind="default_route",
+            selected=[mode],
+            rule_id="runtime_and_role_fallback",
+        )
         if app.agent_runtime or ctx.profile.fallback == "unavailable":
             # agent 只选路 + 调接口；答复文本作为返回值交给后处理，不直接下发。
             if app.agent_runtime:
@@ -42,7 +60,9 @@ class Flow:
             collected = await collect_agent_results(ctx)
             if "scene.act" not in ctx.profile.capabilities:
                 answer = safe_text(answer)
-            result = post_process_module.post_process(ctx, answer, collected)
+                answer_version("safe_text", answer, goal_id="agent")
+            with span("transform", "post_process"):
+                result = post_process_module.post_process(ctx, answer, collected)
             # 前端要的是后处理后的 answer 字段文本（"[Answer:]..."），不是整个 dict。
             text = result.get("answer") if isinstance(result, dict) else result
             await ctx.emitter.emit(
@@ -59,11 +79,12 @@ class Flow:
             )
         elif app.graph:
             await app._enrich_patient_brief(ctx)
-            await app.graph.ainvoke(
-                {"run_id": ctx.record.run_id, "stage": "accepted"},
-                config={"configurable": {"thread_id": ctx.record.run_id}},
-                context=ctx,
-            )
+            with span("orchestration", "graph"):
+                await app.graph.ainvoke(
+                    {"run_id": ctx.record.run_id, "stage": "accepted"},
+                    config={"configurable": {"thread_id": ctx.record.run_id}},
+                    context=ctx,
+                )
         else:
             await app._enrich_patient_brief(ctx)
             await app.plan(ctx)

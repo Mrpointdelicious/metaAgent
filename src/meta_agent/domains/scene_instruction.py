@@ -10,6 +10,7 @@ Python 侧仍校验有序原话覆盖，绝不自行推断可执行指令编码�
 
 import re
 
+from meta_agent.archive.http import collect_backend_calls
 from meta_agent.contracts import DomainError, Goal, TaskResult
 from meta_agent.domains.business_routing import classify_business_query
 from meta_agent.domains.scene import SceneAdapter, numeric_envelope, source_text
@@ -99,6 +100,7 @@ class SceneIntentParser:
 
 
 class SceneCommandResolver:
+    @collect_backend_calls
     async def resolve(self, task, args, ctx):
         if not ctx.settings.scene_enabled or not ctx.scope.space_id:
             raise DomainError(

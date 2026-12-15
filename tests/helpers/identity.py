@@ -3,8 +3,15 @@
 文件功能：提供隔离测试的合成患者身份，不签发真实业务凭证。
 """
 
+import time
+from dataclasses import replace
+
+from meta_agent.medical_tools.contracts import ToolContext
+from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import PatientIdentity, TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 from meta_agent.tools.demo import synthetic_binding
+from tests.helpers.settings import AppTestSettings
 
 
 def patient_scope(
@@ -30,7 +37,7 @@ def patient_scope(
             "data_scope": data_scope,
         }
     )
-    return TrustedScope(
+    scope = TrustedScope(
         tenant_id,
         end_user_id,
         identity,
@@ -43,11 +50,64 @@ def patient_scope(
         ref,
         digest,
     )
+    return bind_access_scope(scope, AppTestSettings())
 
 
 def patient_inputs(value="461", identity_type="project_user_id", **extra):
     return {
+        "role": "patient",
         "patient_identity": {"type": identity_type, "value": str(value)},
         "identity_context_token": "synthetic-proof-only",
         **extra,
     }
+
+
+def clinical_scope(
+    visit="visit-a", patient="target-a", *, scope=None, phone="13000000002", capabilities=None
+):
+    scope = replace(
+        scope or TrustedScope("tenant", "doctor", role="clinician"), consultation_id=visit
+    )
+    grant = ResourceGrant(
+        tenant_id=scope.tenant_id,
+        user=scope.end_user_id,
+        role=scope.role,
+        client_id=scope.client_id,
+        consultation_id=visit,
+        patient_ref=scope.patient_ref or patient,
+        patient_phone=phone,
+        requester_phone="13000000001",
+        encounter_summary="仅限本次就诊的合成摘要",
+        capabilities=capabilities
+        or {
+            "clinical.record",
+            "clinical.order",
+            "clinical.prescription",
+            "clinical.scale",
+            "clinical.invite",
+            "clinical.end",
+        },
+        expires_at=int(time.time()) + 300,
+    )
+    return replace(scope, resource_grant=grant)
+
+
+def operator_scope(hospital=1, sections=("all",)):
+    scope = TrustedScope(
+        "tenant", "operator", role="operator", client_id="backoffice", current_business_id=hospital
+    )
+    grant = ResourceGrant(
+        tenant_id=scope.tenant_id,
+        user=scope.end_user_id,
+        role="operator",
+        client_id="backoffice",
+        hospital_id=hospital,
+        capabilities={"hospital.directory", "hospital.metrics"},
+        sections=sections,
+        expires_at=int(time.time()) + 300,
+    )
+    return replace(scope, resource_grant=grant)
+
+
+def public_tool_context(space_id=None):
+    return ToolContext(TrustedScope("tenant", "actor", space_id=space_id))

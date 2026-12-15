@@ -25,6 +25,7 @@ from meta_agent.medical_tools.adapters.platform.doctors import (
 )
 from meta_agent.medical_tools.errors import ToolError as BackendCallError
 from meta_agent.medical_tools.gateway import MedicalToolGateway
+from tests.helpers.identity import public_tool_context
 from tests.helpers.integration import context
 from tests.helpers.runtime import runtime
 from tests.helpers.settings import AppTestSettings
@@ -125,7 +126,9 @@ def test_default_path_never_calls_webapi():
         )
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
-            body = await client.post("search_doctors", {"spaceId": "space-1"})
+            body = await client.post(
+                "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+            )
         finally:
             await client.close()
         assert body["status"] == 200
@@ -144,7 +147,9 @@ def test_empty_message_maps_to_no_doctor():
         transport, _ = _transport({"code": 200, "message": "暂无在线医生", "data": []})
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
-            body = await client.post("search_doctors", {"spaceId": "space-1"})
+            body = await client.post(
+                "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+            )
         finally:
             await client.close()
         assert body["data"]["count"] == 0
@@ -159,8 +164,12 @@ def test_token_is_cached_across_queries():
         transport, _ = _transport({"code": 200, "message": "暂无在线医生", "data": []}, seen=seen)
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
-            await client.post("search_doctors", {"spaceId": "space-1"})
-            await client.post("search_doctors", {"spaceId": "space-1"})
+            await client.post(
+                "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+            )
+            await client.post(
+                "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+            )
         finally:
             await client.close()
         assert sum(1 for url in seen if url.endswith(LOGIN_PATH)) == 1, seen
@@ -176,7 +185,9 @@ def test_upstream_auth_failure_is_not_reported_as_no_doctor():
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
             with pytest.raises(BackendCallError) as caught:
-                await client.post("search_doctors", {"spaceId": "space-1"})
+                await client.post(
+                    "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+                )
         finally:
             await client.close()
         assert caught.value.code == "doctor_upstream_unauthorized"
@@ -193,7 +204,9 @@ def test_login_without_token_raises_auth_error():
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
             with pytest.raises(BackendCallError) as caught:
-                await client.post("search_doctors", {"spaceId": "space-1"})
+                await client.post(
+                    "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+                )
         finally:
             await client.close()
         assert caught.value.code == "doctor_upstream_unauthorized"
@@ -209,7 +222,9 @@ def test_non_auth_business_error_is_invalid_contract():
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
             with pytest.raises(BackendCallError) as caught:
-                await client.post("search_doctors", {"spaceId": "space-1"})
+                await client.post(
+                    "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+                )
         finally:
             await client.close()
         assert caught.value.code == "invalid_contract"
@@ -223,7 +238,9 @@ def test_upstream_http_error_is_retryable():
         client = MedicalToolGateway(_settings(), transport=transport)
         try:
             with pytest.raises(BackendCallError) as caught:
-                await client.post("search_doctors", {"spaceId": "space-1"})
+                await client.post(
+                    "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+                )
         finally:
             await client.close()
         assert caught.value.code == "http_503"
@@ -245,7 +262,9 @@ def test_rollback_flag_restores_webapi_call():
             _settings(doctors_local_enabled=False), transport=httpx.MockTransport(handler)
         )
         try:
-            body = await client.post("search_doctors", {"spaceId": "space-1"})
+            body = await client.post(
+                "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+            )
         finally:
             await client.close()
         assert body == canned
@@ -259,7 +278,9 @@ def test_dry_run_keeps_demo_response():
     async def check():
         client = MedicalToolGateway(AppTestSettings(dry_run=True))
         try:
-            body = await client.post("search_doctors", {"spaceId": "space-1"})
+            body = await client.post(
+                "search_doctors", {"spaceId": "space-1"}, public_tool_context("space-1")
+            )
         finally:
             await client.close()
         assert body["data"]["count"] == 0

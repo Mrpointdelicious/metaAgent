@@ -10,6 +10,8 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.context.budget import LLMBudget, estimate_tokens
 from meta_agent.contracts import (
@@ -482,14 +484,30 @@ class StructuredIntentPlanner:
             if history:
                 history.pop(0)
             else:
+                capture(
+                    "decision",
+                    origin="rule",
+                    decision_kind="budget_denied",
+                    rule_id="planner_context_overflow",
+                )
                 return clarification("原话与必要上下文超出理解预算，请缩小本轮范围。")
+        capture(
+            "context.built",
+            component="planner",
+            before_count=len(memory.turns),
+            after_count=len(history),
+            token_budget=limit,
+            estimated_tokens=estimate_tokens(messages) + schema_cost,
+        )
         for attempt in range(2):
             if estimate_tokens(messages) + schema_cost > limit:
                 break
             try:
                 await budget.take()
                 async with asyncio.timeout(self.settings.planner_timeout_seconds):
-                    result = await self.model.ainvoke(messages)
+                    result = await invoke_traced_model(
+                        self.model, "planner", messages, response_schema=IntentDecision
+                    )
                 if isinstance(result, dict) and "parsed" in result:
                     raw = result.get("raw")
                     usage = getattr(raw, "usage_metadata", None)
@@ -498,8 +516,24 @@ class StructuredIntentPlanner:
                     result = result["parsed"]
                 if result is None:
                     raise ValueError("missing structured result")
-                return IntentDecision.model_validate(result)
-            except (ValidationError, ValueError, TypeError):
+                decision = IntentDecision.model_validate(result)
+                capture(
+                    "decision",
+                    origin="planner",
+                    decision_kind="intent",
+                    attempt=attempt + 1,
+                    selected=[decision.decision],
+                    goals=decision.goals,
+                )
+                return decision
+            except (ValidationError, ValueError, TypeError) as exc:
+                capture(
+                    "decision",
+                    origin="rule",
+                    decision_kind="plan_rejected",
+                    attempt=attempt + 1,
+                    fallback_code=type(exc).__name__,
+                )
                 if attempt == 0:
                     messages.append(("human", "结构不合法，请完整按给定Schema重新生成。"))
                     continue
@@ -508,4 +542,7 @@ class StructuredIntentPlanner:
             except Exception:
                 # Provider failures never turn an arbitrary utterance into a tool command.
                 break
+        capture(
+            "decision", origin="fallback", decision_kind="intent", rule_id="conservative_planner"
+        )
         return await self.fallback.parse(query, memory, budget, patient_brief=patient_brief)

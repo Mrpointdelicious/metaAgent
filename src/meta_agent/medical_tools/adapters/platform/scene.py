@@ -30,6 +30,8 @@ from typing import Any
 
 import httpx
 
+from meta_agent.archive.http import request
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.medical_tools.contracts import ToolContext, ToolRequest, ToolResult
 from meta_agent.medical_tools.errors import ToolError
@@ -153,8 +155,12 @@ async def _post(client: httpx.AsyncClient, url: str, payload: dict[str, Any], se
             "scene backend credentials missing: set "
             "META_AGENT__SCENE_BACKEND_API_KEY / META_AGENT__SCENE_BACKEND_API_TOKEN"
         )
-    response = await client.post(
+    response = await request(
+        client,
+        "scene.version" if "spaceId" in payload else "scene.points",
+        "post",
         url,
+        projected={"spaceId": payload["spaceId"]} if "spaceId" in payload else None,
         json=payload,
         headers={
             "apikey": key,
@@ -176,9 +182,11 @@ async def fetch_points(
     if raw_version is None:
         raise RuntimeError("场景版本接口未返回有效 version")
     version = int(raw_version)
+    capture("transform", stage="scene.version", output=version)
     points: list[dict[str, Any]] = []
     for sql, prefix in zip(SQL_TEMPLATES, RESULT_PREFIXES, strict=True):
         try:
+            capture("decision", origin="rule", decision_kind="scene.category", selected=[prefix])
             doc = await _post(
                 client,
                 settings.scene_backend_query_url,
@@ -188,7 +196,9 @@ async def fetch_points(
             data = (doc or {}).get("data") if isinstance(doc, dict) else None
             arr = data.get("result") if isinstance(data, dict) else None
             if not isinstance(arr, list):
+                capture("transform", stage="scene.category", result="invalid_contract")
                 continue
+            capture("transform", stage="scene.category", result="ok", count=len(arr))
             for item in arr:
                 if not isinstance(item, dict):
                     continue
@@ -204,7 +214,10 @@ async def fetch_points(
                         "intro": str(item.get("intro") or "").strip(),
                     }
                 )
-        except Exception:
+        except Exception as exc:
+            capture(
+                "transform", stage="scene.category", result="skipped", error_type=type(exc).__name__
+            )
             continue
     return version, points
 

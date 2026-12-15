@@ -84,6 +84,11 @@ class Settings(BaseSettings):
     chat_structured_response_enabled: bool = False
     chat_history_legacy_read_enabled: bool = True
     chat_history_mysql_dsn: SecretStr = SecretStr("")
+    # 独立于归档开关。只有旧接入方迁移期间才显式恢复 M1 的历史入口。
+    patient_history_restricted: bool = True
+    chat_archive_enabled: bool = False
+    chat_archive_queue_mb: int = Field(default=128, ge=1, le=4096)
+    chat_archive_code_revision: str = Field(default="", max_length=64)
     persistence_backend: Literal["memory", "postgres"] = "memory"
     postgres_dsn: str = ""
     auto_setup_persistence: bool = False

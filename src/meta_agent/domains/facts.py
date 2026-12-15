@@ -6,6 +6,7 @@
 from datetime import datetime
 from typing import Any
 
+from meta_agent.archive.trace import active, capture
 from meta_agent.contracts import Fact, FactView, fingerprint
 from meta_agent.infrastructure.repository import EvidenceEnvelope, resolve_pointer
 
@@ -110,6 +111,27 @@ class FactBuilder:
             allowed_uses=uses or ["display"],
         )
         self.views.append(FactView(fact=fact, label=label, topic=topic, required=required))
+        if active():
+            # Resolve the value through the approved payload only. A later target
+            # mismatch must not leave the rejected value in a transform event.
+            capture(
+                "transform",
+                stage="fact",
+                evidence_id=fact.evidence_id,
+                source_version=fact.source_version,
+                facts=[
+                    dict(
+                        fact_id=fact.fact_id,
+                        source_path=path,
+                        semantic_key=key,
+                        unit=unit,
+                        value_status=status,
+                        observed_at=fact.observed_at,
+                        target_path="/value",
+                        transform="json_pointer",
+                    )
+                ],
+            )
 
     def quality(self, prefix: str = "/data/quality") -> None:
         exists, quality = resolve_pointer(self.evidence.payload, prefix)

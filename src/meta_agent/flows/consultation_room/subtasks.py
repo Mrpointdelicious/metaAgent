@@ -28,6 +28,8 @@ from meta_agent.adapters.chat_content import build_clinical_view
 from meta_agent.agent.context import BASIC_COMMAND_SYSTEM_PROMPT
 from meta_agent.agent.results import collect_agent_results
 from meta_agent.agent.tools import BASIC_COMMAND_TOOLS
+from meta_agent.archive.model import answer_version
+from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import DomainError
 from meta_agent.flows.default.post_process import post_process
 from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
@@ -89,6 +91,13 @@ async def _emit_clinical_answer(
     ctx: RunContext, result_text: str, *, goal_id: str, allowed_events: set[str]
 ) -> None:
     view = build_clinical_view(result_text, allowed_events)
+    answer_version(
+        "clinical_projection",
+        result_text,
+        goal_id=goal_id,
+        structured=view,
+        rule_ids=sorted(allowed_events),
+    )
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -300,6 +309,14 @@ async def route(
             "consultation_analysis_not_enabled", "问诊内评估分析暂未启用。", outcome="unsupported"
         )
     handler = HANDLERS.get(category) or _basic_or_command
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="consultation_handler",
+        selected=[handler.__name__],
+        rule_id=category,
+    )
     require_for_run(ctx, CLINICAL_TASKS.get(category, "clinical.basic"))
     ctx.record.metrics["subtask"] = category
-    await handler(ctx, category, reason, application)
+    with span("orchestration", handler.__name__):
+        await handler(ctx, category, reason, application)

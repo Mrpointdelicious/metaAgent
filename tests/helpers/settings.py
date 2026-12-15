@@ -12,6 +12,8 @@ class AppTestSettings(Settings):
     """测试专用 Settings，不读取项目根目录 .env。"""
 
     orchestration_mode: str = "legacy"
+    # Older M1 contract suites explicitly exercise the legacy history-access policy.
+    patient_history_restricted: bool = False
 
     model_config = SettingsConfigDict(
         **{

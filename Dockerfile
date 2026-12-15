@@ -14,6 +14,10 @@ FROM builder AS test
 COPY main.py ./main.py
 COPY interactive.py ./interactive.py
 COPY tests ./tests
+COPY docs/chat-v2/content.schema.json ./docs/chat-v2/content.schema.json
+COPY docs/chat-v2/minimal/answer-extension.schema.json ./docs/chat-v2/minimal/answer-extension.schema.json
+COPY docs/chat-v2/minimal/chat_history.sql ./docs/chat-v2/minimal/chat_history.sql
+COPY docs/chat-v2/minimal/archive.sql ./docs/chat-v2/minimal/archive.sql
 RUN uv sync --locked --extra dev --extra postgres --extra llm-deepseek --no-editable
 CMD ["/opt/venv/bin/pytest"]
 

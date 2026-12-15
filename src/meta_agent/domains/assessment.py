@@ -6,6 +6,7 @@
 
 from datetime import datetime, timedelta
 
+from meta_agent.archive.report import ReportTrace
 from meta_agent.contracts import AssessmentRequest, DomainError, TaskResult, utcnow
 from meta_agent.domains.facts import FactBuilder, aware_date
 from meta_agent.domains.irego import IReGoWorkflow
@@ -310,6 +311,7 @@ class AssessmentWorkflow(IReGoWorkflow):
             )
         snapshot = result.outputs.get("source_snapshot")
         if not isinstance(snapshot, str) or len(snapshot) != 64:
+            ReportTrace().finish("invalid_snapshot")
             if result.status == "succeeded":
                 result.status = "partial"
             result.code = "invalid_contract"

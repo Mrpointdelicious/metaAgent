@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.observability.trace import CURRENT_RUN_ID
 
@@ -45,7 +47,9 @@ class Flow:
         prompt = CLASSIFIER_PROMPT.replace("{{user_input}}", ctx.query).replace(
             "{{previous_category}}", ctx.memory.previous_category or ""
         )
-        response = await model.ainvoke(
+        response = await invoke_traced_model(
+            model,
+            "consultation.classify",
             prompt,
             config={
                 "tags": ["consultation_room", "classifier"],
@@ -64,6 +68,18 @@ class Flow:
         reason = parsed["reason"].strip()
         if category not in CATEGORIES:
             category = "基础问答"
+
+        capture(
+            "decision",
+            origin="model",
+            decision_kind="consultation_classification",
+            candidates=list(CATEGORIES),
+            selected=[category],
+            visible_reason=reason,
+            fallback_code="unknown_category"
+            if parsed["category"].strip() not in CATEGORIES
+            else None,
+        )
 
         ctx.memory.previous_category = category
         ctx.record.metrics["task_category"] = category

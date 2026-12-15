@@ -97,7 +97,7 @@ def request(query, rid="r1", *, scope=None, conversation="c1"):
 
 
 @asynccontextmanager
-async def runtime(**settings):
+async def runtime(*, memory_repository=None, **settings):
     config = AppTestSettings(
         app_env="test",
         dry_run=True,
@@ -105,7 +105,15 @@ async def runtime(**settings):
         planner_mode="deterministic",
         **settings,
     )
-    container = await create_container(config)
+    if (
+        config.patient_memory_enabled
+        and memory_repository is None
+        and not config.patient_memory_mysql_dsn
+    ):
+        from tests.helpers.patient_memory import TestMemoryRepository
+
+        memory_repository = TestMemoryRepository()
+    container = await create_container(config, memory_repository=memory_repository)
     backend = Backend()
     container.application.backend = backend
     try:

@@ -6,6 +6,7 @@
 from pydantic import ValidationError
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import validated
 from meta_agent.contracts import DomainError, TaskResult, TaskSpec
 from meta_agent.domains.assessment import AssessmentWorkflow
 from meta_agent.domains.doctors import DoctorAdapter
@@ -69,6 +70,7 @@ class DomainDispatcher:
                     "anchor_expired", "当前记录来源已过期，请重新定位。", outcome="clarification"
                 )
 
+        validated(arguments, task.task_id)
         if capability == "irego.execute":
             return await self._irego.execute(task, arguments, ctx)
         if capability == "iretour.execute":

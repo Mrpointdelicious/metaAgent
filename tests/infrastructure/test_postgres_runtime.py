@@ -47,7 +47,14 @@ def test_postgres_migration_restart_dedup_lock_and_cleanup():
             # Simulate interruption after an action was durably registered.
             run.record.status = "running"
             run.record.events = [e for e in run.record.events if e.type != "completed"]
-            await c.repository.save_run(run.record)
+            # 直接构造崩溃前快照。常规进度保存不能覆盖已确认的完成事件。
+            await c.repository.put(
+                "runs",
+                run.record.scope_key,
+                run.record.run_id,
+                run.record.model_dump(mode="json"),
+                settings.run_ttl_seconds,
+            )
         finally:
             await c.close()
         c = await create_container(settings)

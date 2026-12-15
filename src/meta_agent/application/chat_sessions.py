@@ -13,6 +13,7 @@ from pydantic import ConfigDict, Field, ValidationError
 
 from meta_agent.adapters.chat_content import sanitize_history_text, sanitize_public_inputs
 from meta_agent.application.legacy_conversations import load_legacy_conversation, read_snapshot
+from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import (
     ConversationState,
     DomainError,
@@ -356,6 +357,13 @@ class ChatSessions:
             return None
         return binding_from_row(row)
 
+    async def has_committed_turn(self, scope, cid: str, run_id: str) -> bool:
+        """核实中断轮次是否可回看，不触发会话选择、旧历史迁移或身份补写。"""
+        self.check_space(scope)
+        row = await self.history.get_for_turn(owner_key(scope), cid, run_id)
+        # 重试尚未选择流程。沿用历史读取的授权检查和已绑定的问诊线程。
+        return self._visible(scope, row)
+
     async def _migrate(self, scope, cid, *, alias_key=""):
         if not self.settings.chat_history_legacy_read_enabled:
             return None
@@ -550,6 +558,12 @@ class ChatSessions:
         expected = progress.last_turn_id
         snapshot = await read_snapshot(self.repository, "conversations", binding.thread, "state")
         if snapshot is None or expected is None:
+            capture(
+                "context.loaded",
+                expected=expected,
+                source=progress.source,
+                cold_start="no_context" if snapshot is None else "no_history",
+            )
             return ConversationState(), expected
         actual = snapshot.get("last_turn_id")
         if (
@@ -580,6 +594,13 @@ class ChatSessions:
                     self.repository, "conversations", binding.thread, "state"
                 )
                 actual = snapshot.get("last_turn_id") if snapshot else None
+        capture(
+            "context.loaded",
+            expected=expected,
+            actual=actual,
+            source=progress.source,
+            cold_start="version_mismatch" if actual != expected else None,
+        )
         if actual != expected:
             logger.warning(
                 "conversation context version mismatch",
@@ -593,21 +614,30 @@ class ChatSessions:
     async def save_turn(self, scope, cid, turn, inputs, memory, expected):
         binding = await self._active(scope, cid)
         thread = binding.thread
-        saved = await self.history.append(
-            binding,
-            thread,
-            turn,
-            expected_last_turn_id=expected,
-            inputs=sanitize_public_inputs(inputs),
-            name=sanitize_history_text(turn.user)[:50] or "新对话",
+        with span("persistence", "history_append"):
+            saved = await self.history.append(
+                binding,
+                thread,
+                turn,
+                expected_last_turn_id=expected,
+                inputs=sanitize_public_inputs(inputs),
+                name=sanitize_history_text(turn.user)[:50] or "新对话",
+            )
+        capture(
+            "history.commit", thread_id=thread, turn_id=saved.turn_id, history_state="committed"
         )
         # A late retry may refer to an already committed, superseded turn.
-        progress = await self.history.progress(thread)
+        with span("persistence", "history_progress"):
+            progress = await self.history.progress(thread)
         if progress.last_turn_id != saved.turn_id:
+            capture("context.save", context_state="superseded", turn_id=saved.turn_id)
             return
         try:
-            await self.repository.save_conversation(thread, memory, last_turn_id=saved.turn_id)
+            with span("persistence", "context_save"):
+                await self.repository.save_conversation(thread, memory, last_turn_id=saved.turn_id)
+            capture("context.save", context_state="committed", turn_id=saved.turn_id)
         except Exception as exc:
+            capture("context.save", context_state="failed", turn_id=saved.turn_id)
             # Durable history is committed. The next turn compares both stores again.
             logger.error(
                 "failed to save context after history commit",

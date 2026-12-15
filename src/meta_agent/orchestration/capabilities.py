@@ -111,6 +111,12 @@ def bind_access_scope(scope, settings, excluded=()):
     return replace(scope, policy_scope=fingerprint(bounds) if bounds else "")
 
 
+def patient_history_restricted(ctx):
+    return getattr(getattr(ctx, "scope", None), "role", None) == "patient" and getattr(
+        getattr(ctx, "settings", None), "patient_history_restricted", True
+    )
+
+
 def denial(scope, settings, operation, *, excluded=(), arguments=None):
     capability = OPERATIONS.get(operation, operation)
     profile = ROLE_AGENTS.for_role(scope.role)
@@ -119,6 +125,12 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
     if (scope.role == "operator") != (getattr(scope, "client_id", None) == "backoffice"):
         return "role_denied"
     if capability not in profile.capabilities:
+        return "role_denied"
+    if (
+        capability == "history.open"
+        and scope.role == "patient"
+        and getattr(settings, "patient_history_restricted", True)
+    ):
         return "role_denied"
     if operation in excluded or any(OPERATIONS.get(name, name) == capability for name in excluded):
         return "client_denied"

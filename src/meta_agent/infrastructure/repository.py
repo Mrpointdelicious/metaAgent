@@ -5,11 +5,14 @@
 
 from datetime import datetime, timedelta
 from typing import Any
+from weakref import WeakValueDictionary
 
 from langgraph.store.base import BaseStore
 from pydantic import Field
 
 from meta_agent.adapters.chat_content import strip_signed_report_urls
+from meta_agent.archive.http import call_ids
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.contracts import (
     AnswerView,
@@ -79,12 +82,20 @@ def _scrub_messages(value: Any) -> Any:
     return value
 
 
+def unconfirmed_completion() -> DomainError:
+    return DomainError(
+        "run_save_unconfirmed", "本轮最终状态未能确认，请先查看聊天历史并核实操作结果。"
+    )
+
+
 class Repository:
     ROOT = "metaagent-v1"
 
     def __init__(self, store: BaseStore, settings: Settings, checkpointer: Any = None) -> None:
         self.store, self.settings, self.checkpointer = store, settings, checkpointer
         self._run_locks = ThreadLockRegistry()
+        # 同一活动对象可连续写进度，替换对象时必须再次核对持久化终态。
+        self._writers: WeakValueDictionary[str, RunRecord] = WeakValueDictionary()
         self._context_locks = ThreadLockRegistry()
 
     def namespace(self, kind: str, scope: str) -> tuple[str, ...]:
@@ -157,6 +168,15 @@ class Repository:
             evidence.evidence_id,
             evidence.model_dump(mode="json"),
             self.settings.evidence_ttl_seconds,
+        )
+        capture(
+            "evidence.stored",
+            evidence_id=evidence.evidence_id,
+            source_version=evidence.source_version,
+            tool=tool,
+            backend_call_ids=call_ids(),
+            _state="metadata_only",
+            _reason="evidence_reference",
         )
         return evidence
 
@@ -352,17 +372,131 @@ class Repository:
 
     async def save_run(self, record: RunRecord) -> None:
         async with self._run_locks.hold(record.run_id):
+            if self._writers.get(record.run_id) is not record:
+                current = await self.get_raw("runs", record.scope_key, record.run_id)
+                if current and RunRecord.model_validate(current["value"]).completed:
+                    return
+                self._writers[record.run_id] = record
+            value = record.model_dump(mode="json")
+            value["status"] = record.confirmed_status
             await self.put(
                 "runs",
                 record.scope_key,
                 record.run_id,
-                record.model_dump(mode="json"),
+                value,
                 self.settings.run_ttl_seconds,
             )
+            if record.completed:
+                self._writers.pop(record.run_id, None)
+
+    async def commit_completion(
+        self, candidate: RunRecord, *, recovery: bool
+    ) -> tuple[RunRecord, bool]:
+        """串行确认完成快照，回执丢失时核对同一事件。返回已存快照及是否为本次写入。"""
+        key, scope = candidate.run_id, candidate.scope_key
+        async with self._run_locks.hold(key):
+            self._writers.pop(key, None)
+            namespace = self.namespace("runs", scope)
+            expires_at = utcnow().timestamp() + self.settings.run_ttl_seconds
+            try:
+                current = await self.get_raw("runs", scope, key)
+                if recovery:
+                    if not current or current["expires_at"] <= utcnow().timestamp():
+                        raise DomainError("conversation_not_found", "运行已过期。")
+                    expires_at = current["expires_at"]
+                if current:
+                    saved = RunRecord.model_validate(current["value"])
+                    if saved.completed:
+                        saved.status = saved.confirmed_status
+                        return saved, False
+                envelope = {"expires_at": expires_at, "value": candidate.model_dump(mode="json")}
+                for attempt in range(2):
+                    try:
+                        await self.store.aput(namespace, key, envelope)
+                        return candidate, True
+                    except Exception:
+                        current = await self.get_raw("runs", scope, key)
+                        if current:
+                            saved = RunRecord.model_validate(current["value"])
+                            if saved.completed:
+                                saved.status = saved.confirmed_status
+                                return saved, saved.completed == candidate.completed
+                        if attempt or not current or current["expires_at"] <= utcnow().timestamp():
+                            raise
+            except DomainError:
+                raise
+            except Exception as exc:
+                raise unconfirmed_completion() from exc
+            raise unconfirmed_completion()
+
+    async def save_delivery(self, record: RunRecord) -> None:
+        """迟到的传输回执只更新动作字段，不覆盖完成事件或刷新 TTL。"""
+        key, scope = record.run_id, record.scope_key
+        async with self._run_locks.hold(key):
+            current = await self.get_raw("runs", scope, key)
+            if not current or current["expires_at"] <= utcnow().timestamp():
+                return
+            value = current["value"].copy()
+            delivery = value.get("action_delivery", {}).copy()
+            for action_id in delivery.keys() & record.action_delivery.keys():
+                delivery[action_id] = record.action_delivery[action_id]
+            value["action_delivery"] = delivery
+            if timing := record.metrics.get("action_transport_ms"):
+                metrics = value["metrics"].copy()
+                metrics["action_transport_ms"] = {
+                    **metrics.get("action_transport_ms", {}),
+                    **timing,
+                }
+                value["metrics"] = metrics
+            await self.store.aput(self.namespace("runs", scope), key, {**current, "value": value})
+
+    async def archive_run(self, scope, run_id):
+        """Read only a live snapshot. Do not refresh or delete an expired PG entry."""
+        item = await self.get_raw("runs", scope, run_id)
+        if item and item["expires_at"] > utcnow().timestamp():
+            return RunRecord.model_validate(item["value"])
+        return None
+
+    async def archive_runs(self):
+        offset = 0
+        while True:
+            rows = await self.store.asearch(
+                (self.ROOT, "runs"),
+                filter={"expires_at": {"$gt": utcnow().timestamp()}},
+                limit=50,
+                offset=offset,
+            )
+            for item in rows:
+                if item.value["value"].get("archive_meta"):
+                    yield RunRecord.model_validate(item.value["value"])
+            if len(rows) < 50:
+                return
+            offset += len(rows)
+
+    async def unfinished_runs(self) -> list[tuple[str, str]]:
+        """先收集未完成运行的键，再恢复。避免更新改变分页顺序。"""
+        result = []
+        now = utcnow().timestamp()
+        offset = 0
+        while True:
+            items = await self.store.asearch(
+                (self.ROOT, "runs"), filter={"expires_at": {"$gt": now}}, limit=100, offset=offset
+            )
+            for item in items:
+                events = item.value["value"].get("events", ())
+                if not any(e["type"] == "completed" for e in events):
+                    result.append((item.namespace[2], item.key))
+            if len(items) < 100:
+                return result
+            offset += len(items)
 
     async def run(self, scope: str, run_id: str) -> RunRecord | None:
         value = await self.get("runs", scope, run_id)
-        return RunRecord.model_validate(value) if value else None
+        if not value:
+            return None
+        record = RunRecord.model_validate(value)
+        record.status = record.confirmed_status
+        return record
 
     async def request_run(self, scope: str, request_id: str) -> RunRecord | None:
         mapping = await self.get("requests", scope, fingerprint(request_id))

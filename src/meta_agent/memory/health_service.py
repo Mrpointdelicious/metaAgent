@@ -6,6 +6,7 @@
 import json
 import re
 
+from meta_agent.archive.trace import active, capture, protect
 from meta_agent.domains.chat_history import is_chat_history_query
 from meta_agent.domains.scene_instruction import is_navigation_question
 from meta_agent.medical_tools.gateway import MedicalToolGateway
@@ -157,6 +158,8 @@ class HealthMemoryService:
                     review_at=item.review_at.isoformat() if item.review_at else None,
                 )
             entries.append(entry)
+            if active():
+                protect(entry.get("statement"), entry.get("points"))
         data = {"items": entries}
         if locator and self.reports:
             try:
@@ -168,6 +171,17 @@ class HealthMemoryService:
                 data["evidence_handle"] = ctx.health_report_handle
         if not entries and not ctx.health_report_handle:
             return ""
+        if active():
+            protect(ctx.health_report_handle)
+            capture(
+                "context.memory",
+                kind="health",
+                entries=[{"id": e["id"], "version": e["version"]} for e in entries],
+                report_handle_present=bool(ctx.health_report_handle),
+                reason="requested_report" if locator else "topic_match",
+                _state="metadata_only",
+                _reason="health_memory",
+            )
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace(
             "<", "\\u003c"
         )

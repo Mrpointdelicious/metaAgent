@@ -16,6 +16,8 @@ from langgraph.store.memory import InMemoryStore
 from meta_agent.agent.runtime import SingleAgentRuntime
 from meta_agent.application.composer import ResponseComposer
 from meta_agent.application.service import ApplicationService
+from meta_agent.archive.store import MemoryArchiveStore, MySQLArchiveStore, archive_pool
+from meta_agent.archive.writer import ArchiveWriter
 from meta_agent.config import Settings
 from meta_agent.contracts import DomainError
 from meta_agent.execution.dispatcher import DomainDispatcher
@@ -88,7 +90,7 @@ async def cleanup_loop(container: ServiceContainer) -> None:
 
 
 async def create_container(
-    settings: Settings, *, memory_repository=None, chat_history=None
+    settings: Settings, *, memory_repository=None, chat_history=None, archive_store=None
 ) -> ServiceContainer:
     issues = settings.production_issues()
     if issues:
@@ -184,7 +186,22 @@ async def create_container(
                     }
                 )
             )
+        archive = None
+        if settings.chat_archive_enabled:
+            if archive_store is None:
+                archive_dsn = settings.chat_history_mysql_dsn.get_secret_value().strip()
+                if archive_dsn:
+                    archive_store = MySQLArchiveStore(
+                        await stack.enter_async_context(archive_pool(archive_dsn))
+                    )
+                elif settings.app_env == "test":
+                    archive_store = MemoryArchiveStore()
+                else:
+                    raise RuntimeError("归档需要配置聊天历史 MySQL")
+            archive = ArchiveWriter(archive_store, settings, repository, chat_history)
+            stack.push_async_callback(archive.close)
         application = ApplicationService(
+            archive=archive,
             settings=settings,
             chat_history=chat_history,
             planner=ConservativePlanner() if agent_runtime else create_task_planner(settings),
@@ -229,6 +246,14 @@ async def create_container(
                     ) from exc
 
             application.runtime_guard = guard
+            await application.recover_interrupted_runs()
+        if archive:
+            try:
+                async with asyncio.timeout(3):
+                    await archive.reconcile()
+            except TimeoutError:
+                logger.warning("archive startup check deferred")
+            archive.start()
         await repository.cleanup()
         container.cleanup_task = asyncio.create_task(
             cleanup_loop(container), name="metaagent:ttl-cleanup"

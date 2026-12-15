@@ -13,6 +13,8 @@ from uuid import UUID
 
 import httpx
 
+from meta_agent.archive.http import backend_calls, stream
+from meta_agent.archive.trace import admission, capture, span
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.integrations.knowledge import (
     KnowledgeAccessDenied,
@@ -56,8 +58,25 @@ class NativeClient:
 
     async def call(self, method, path, body=None):
         headers = {"Authorization": "Bearer " + self.token} if self.token else {}
-        async with self.http.stream(
-            method, str(self.source.url).rstrip("/") + path, headers=headers, json=body
+        auth = path == "/user/login"
+        route = (
+            "maxkb.login"
+            if auth
+            else "maxkb.recall"
+            if method == "POST"
+            else "maxkb.paragraph"
+            if "/paragraph/" in path
+            else "maxkb.document"
+        )
+        async with stream(
+            self.http,
+            route,
+            method,
+            str(self.source.url).rstrip("/") + path,
+            headers=headers,
+            json=body,
+            auth=auth,
+            projected=None if auth else body,
         ) as response:
             response.raise_for_status()
             raw = bytearray()
@@ -177,12 +196,16 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role):
             prefix = "/workspace/" + config.workspace_id + "/knowledge/"
             limiter = asyncio.Semaphore(3)
 
-            async def recall(route):
+            async def recall(route, index):
+                with span("retrieval", "maxkb.recall", branch=index), backend_calls() as ids:
+                    return await recall_published(route, ids)
+
+            async def recall_published(route, ids):
                 knowledge_id = identifier(route["knowledge_id"])
                 profile = published["strategies"][route["knowledge_type"]]
                 if profile["mode"] not in ("embedding", "keywords", "blend"):
                     raise KnowledgeContractError("invalid_maxkb_search_mode")
-                async with limiter:
+                async with admission(limiter, "knowledge_queue"):
                     hits = await client.call(
                         "POST",
                         prefix + knowledge_id + "/hit_test",
@@ -219,9 +242,19 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role):
                     if not math.isfinite(score):
                         raise KnowledgeContractError("invalid_maxkb_score")
                     selected.append((score, doc, {**meta, "id": hit["id"]}, hit["content"]))
+                capture(
+                    "transform",
+                    stage="maxkb.candidates",
+                    backend_call_ids=ids,
+                    count=len(hits),
+                    rejected=len(hits) - len(selected),
+                    _state="metadata_only",
+                    _reason="await_publication_check",
+                )
                 return selected
 
-            tasks = [asyncio.create_task(recall(route)) for route in routes]
+            capture("retrieval.fork", source="maxkb", branches=len(routes))
+            tasks = [asyncio.create_task(recall(route, i)) for i, route in enumerate(routes)]
             try:
                 groups = await asyncio.gather(*tasks)
             finally:
@@ -229,6 +262,13 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                capture(
+                    "retrieval.join",
+                    source="maxkb",
+                    branches=len(tasks),
+                    cancelled=sum(t.cancelled() for t in tasks),
+                    failed=sum(not t.cancelled() and t.exception() is not None for t in tasks),
+                )
             ranked = sorted(
                 [row for group in groups for row in group], key=lambda row: (-row[0], row[2]["id"])
             )[:6]
@@ -237,17 +277,37 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role):
                 doc_path = (
                     prefix + identifier(doc["knowledge_id"]) + "/document/" + identifier(doc["id"])
                 )
-                live_doc = await client.call("GET", doc_path)
-                live_paragraph = await client.call(
-                    "GET", doc_path + "/paragraph/" + identifier(meta["id"])
-                )
+                with backend_calls() as ids:
+                    live_doc = await client.call("GET", doc_path)
+                    live_paragraph = await client.call(
+                        "GET", doc_path + "/paragraph/" + identifier(meta["id"])
+                    )
                 if (
                     live_doc.get("is_active") is not True
                     or live_paragraph.get("is_active") is not True
                 ):
+                    capture(
+                        "transform",
+                        stage="maxkb.publication",
+                        backend_call_ids=ids,
+                        result="inactive",
+                    )
                     continue
                 if live_paragraph["content"] != text:
+                    capture(
+                        "transform",
+                        stage="maxkb.publication",
+                        backend_call_ids=ids,
+                        result="content_changed",
+                    )
                     raise KnowledgeContractError("maxkb_published_evidence_changed")
+                capture(
+                    "transform",
+                    stage="maxkb.publication",
+                    backend_call_ids=ids,
+                    result="ok",
+                    paragraph_id=meta["id"],
+                )
                 rows.append((doc, meta, text))
     except TimeoutError as exc:
         raise httpx.ReadTimeout("Native MaxKB retrieval deadline exceeded") from exc

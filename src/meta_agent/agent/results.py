@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.trace import capture
+
 if TYPE_CHECKING:
     from meta_agent.application.context import RunContext
 
@@ -25,6 +27,14 @@ async def collect_agent_results(ctx: RunContext) -> list[dict[str, Any]]:
         if result.evidence_ids:
             evidence = await ctx.repository.evidence(ctx.scope.scope_hash, result.evidence_ids[0])
             raw = evidence.payload if evidence else None
+        capture(
+            "transform",
+            stage="post_process_source",
+            task_id=tid,
+            evidence_ids=result.evidence_ids,
+            source_available=raw is not None,
+            status=result.status,
+        )
         items.append(
             {
                 "task_id": tid,

@@ -10,6 +10,8 @@ from typing import Annotated, Literal, Self
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, model_validator
 
+from meta_agent.archive.http import call_ids, collect_backend_calls, stream
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import fingerprint, utcnow
 from meta_agent.memory.health import HealthItem, Topic
 from meta_agent.memory.schemas import PreferenceError
@@ -97,7 +99,31 @@ class PlatformReportReader:
             raise ValueError("报告回源地址需要 HTTPS 或本机回环 HTTP")
         self.client, self.url = client, endpoint
 
+    @collect_backend_calls
     async def read(self, ctx, locator):
+        try:
+            report = await self._read(ctx, locator)
+        except PreferenceError:
+            capture(
+                "memory.report_lookup",
+                result="unavailable",
+                backend_call_ids=call_ids(),
+                _state="metadata_only",
+                _reason="restricted_memory",
+            )
+            raise
+        capture(
+            "memory.report_lookup",
+            authorized=True,
+            report_ref=report.report_ref,
+            revision=report.revision,
+            backend_call_ids=call_ids(),
+            _state="metadata_only",
+            _reason="restricted_memory",
+        )
+        return report
+
+    async def _read(self, ctx, locator):
         scope = ctx.scope
         if not (scope.has_patient and scope.identity_context_token and scope.health_memory_consent):
             raise PreferenceError("report_unavailable")
@@ -110,8 +136,13 @@ class PlatformReportReader:
             scope_fingerprint=scope.scope_fingerprint,
         )
         try:
-            async with self.client.stream(
-                "POST", self.url, json=payload, follow_redirects=False
+            async with stream(
+                self.client,
+                "memory.report_lookup",
+                "POST",
+                self.url,
+                json=payload,
+                follow_redirects=False,
             ) as response:
                 if response.status_code != 200:
                     raise PreferenceError("report_unavailable")

@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://metaagent.example/schemas/chat-structured/minimal/answer-extension.schema.json",
+  "title": "最小改造选项 · answer 与增量业务字段",
+  "description": "仅校验含 answer 的对象及其可选扩展。阻塞聊天消息、带 answer 的 SSE message 帧、历史行使用此根定义；工作流汇总的 data.outputs 使用 #/$defs/ReadOnlyAnswer。HTTP 请求、错误、历史分页外层、其他 SSE 帧及原有外层字段由现行接口契约规定。",
+  "$ref": "#/$defs/AnswerObject",
+  "if": {
+    "anyOf": [
+      {
+        "required": ["metadata"],
+        "properties": {
+          "metadata": { "required": ["reused"], "properties": { "reused": { "const": true } } }
+        }
+      },
+      { "required": ["query", "conversation_id"] }
+    ]
+  },
+  "then": { "$ref": "#/$defs/ReadOnlyAnswer" },
+  "$defs": {
+    "AnswerObject": {
+      "type": "object",
+      "required": ["answer"],
+      "properties": {
+        "answer": { "$ref": "../content.schema.json#/$defs/Answer" },
+        "metadata": {
+          "type": "object",
+          "description": "保留本响应原有的 metadata 键及其值。",
+          "properties": {
+            "input_timestamp": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 30,
+              "description": "仅从本轮原后处理会输出的 [timestamp=…] 取值。服务端沿用 Python re.fullmatch 的 Unicode 十进制数字校验，整数 1 至 20 位，可跟小数点及 1 至 9 位小数。保留可见数字和尾零，无有效时间戳则省略。"
+            },
+            "actions": { "type": "array", "items": { "$ref": "#/$defs/Action" } },
+            "artifacts": { "type": "array", "items": { "$ref": "#/$defs/Artifact" } },
+            "clinical_events": { "type": "array", "items": { "$ref": "#/$defs/ClinicalEvent" } },
+            "table_markdown": {
+              "type": "string",
+              "description": "原业务渲染的报表 Markdown，包括标题、表格、数值、单位和来源说明。"
+            }
+          },
+          "additionalProperties": true
+        },
+        "input_timestamp": false, "actions": false, "artifacts": false, "clinical_events": false, "table_markdown": false
+      },
+      "additionalProperties": true
+    },
+    "ReadOnlyAnswer": {
+      "title": "工作流汇总、重试及历史回看",
+      "$ref": "#/$defs/AnswerObject",
+      "properties": {
+        "action_id": false,
+        "command_order": false,
+        "metadata": {
+          "properties": {
+            "actions": { "maxItems": 0 },
+            "clinical_events": { "maxItems": 0 }
+          }
+        }
+      },
+      "description": "汇总和回看只承载展示内容。动作与问诊操作字段可以省略，出现时须为空数组。"
+    },
+    "Action": {
+      "type": "object",
+      "required": ["type", "action_id", "command_order"],
+      "properties": {
+        "action_id": { "type": "string", "minLength": 1 },
+        "command_order": { "type": "integer", "minimum": 1 }
+      },
+      "oneOf": [
+        {
+          "required": ["command_code"],
+          "properties": {
+            "type": { "const": "scene_command" },
+            "command_code": {
+              "type": "string",
+              "pattern": "^\\[(Telepor|ScenePoint|ClickPoint|GamePoint):\\][0-9]+(?![\\s\\S])",
+              "description": "复用本轮 action_ready 中已验证的原始场景编码和 Telepor 拼写。"
+            }
+          }
+        },
+        {
+          "required": ["url"],
+          "properties": {
+            "type": { "const": "open_page" },
+            "url": { "type": "string", "minLength": 1, "description": "打开页面操作产生的地址。" }
+          }
+        }
+      ]
+    },
+    "Artifact": {
+      "type": "object",
+      "required": ["artifact_ref", "url", "evidence_id"],
+      "properties": {
+        "artifact_ref": { "type": "string" },
+        "url": { "type": "string", "description": "原制品 URL。" },
+        "evidence_id": { "type": "string", "description": "原制品证据标识。" },
+        "expires_at": { "type": ["string", "null"], "description": "沿用原制品记录的到期时间。" },
+        "display_url": { "type": "string", "minLength": 1, "description": "原 [Cweb] 的实际展示地址，可含公开路径重写。缺省时沿用 url。" },
+        "page_url": { "type": "string", "minLength": 1, "description": "随图提供的 [web] 页面入口，供用户点击。" }
+      },
+      "additionalProperties": true
+    },
+    "ClinicalEvent": {
+      "type": "object",
+      "required": ["event", "display_text", "payload"],
+      "description": "保留本轮获授权的问诊子流程生成的原对象。display_text 保留原文及既有标记，外层 answer 提供可直接显示的文字。服务端校验对象来源。",
+      "properties": {
+        "event": { "type": "string", "minLength": 1 },
+        "display_text": { "type": "string" },
+        "payload": { "type": "object" }
+      },
+      "additionalProperties": true
+    }
+  },
+  "examples": [
+    {
+      "event": "message", "task_id": "run_1", "id": "msg_1", "message_id": "msg_1", "conversation_id": "conv_1", "created_at": 1800000000,
+      "mode": "chat", "answer": "",
+      "action_id": "action_1", "command_order": 1,
+      "metadata": { "actions": [{ "type": "scene_command", "command_code": "[ClickPoint:]0", "action_id": "action_1", "command_order": 1 }] }
+    },
+    {
+      "event": "message", "task_id": "run_2", "id": "msg_2", "message_id": "msg_2", "conversation_id": "conv_2", "created_at": 1800000000,
+      "mode": "chat", "answer": "是否结束本次问诊？",
+      "metadata": { "clinical_events": [{ "event": "end_consultation", "display_text": "[Answer:]是否结束本次问诊？\n", "payload": {} }] }
+    },
+    {
+      "event": "message", "task_id": "run_3", "id": "msg_3", "message_id": "msg_3", "conversation_id": "conv_1", "created_at": 1800000000,
+      "mode": "chat", "answer": "单次训练报告已生成，请查看下方图片。",
+      "metadata": {
+        "status": "succeeded", "request_id": "req_3", "reused": false, "tool_calls": 1, "llm_calls": 1,
+        "knowledge_retrieval": [], "action_delivery": {}, "input_timestamp": "150.260",
+        "artifacts": [{
+          "artifact_ref": "report_01", "url": "https://example.test/api/report.png", "evidence_id": "e_01", "expires_at": null,
+          "display_url": "https://example.test/aiwebapi/report.png", "page_url": "https://example.test/chatPage/?user=demo&spaceId=s1&role=patient"
+        }]
+      }
+    },
+    {
+      "id": "conv_1:1", "conversation_id": "conv_1", "query": "打开历史记录", "answer": "已为您打开历史对话记录。",
+      "created_at": 1800000000, "inputs": {}, "feedback": null, "retriever_resources": [], "message_files": []
+    },
+    {
+      "answer": "已为您打开历史对话记录。",
+      "metadata": { "actions": [{ "type": "open_page", "action_id": "action_4", "command_order": 1, "url": "https://example.test/chatPage/" }] }
+    },
+    {
+      "answer": "本期共有 12 次问诊。",
+      "metadata": { "table_markdown": "| 指标 | 数量 |\n| --- | ---: |\n| 问诊次数 | 12 |" }
+    },
+    { "answer": "当前空间没有在线医生。" }
+  ]
+}

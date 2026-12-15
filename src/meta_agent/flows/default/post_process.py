@@ -12,9 +12,11 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.chat_content import sanitize_display_text
+from meta_agent.archive.model import answer_version
 from meta_agent.contracts import AnswerView, ReportLinks
 from meta_agent.domains.chat_history import build as build_chat_history_url
 from meta_agent.domains.hospital import render_hospital_markdown
+from meta_agent.orchestration.capabilities import patient_history_restricted
 from meta_agent.tools.ai_webapi import normalize_artifact_url
 
 logger = logging.getLogger(__name__)
@@ -51,11 +53,9 @@ def _public_artifact_url(ctx: RunContext, url: str) -> str:
 
 
 def _web_page_url(ctx: RunContext) -> str:
-    """生成报表时与 [Cweb] 成对输出的 [web] 页面地址。
-
-    有 [Cweb] 就必须有 [web]；地址与「打开历史对话记录」完全一致（复用同一个
-    chat_history.build），保证两个入口拼出的 user/space 链接不漂移。
-    """
+    """受限患者只能打开已授权报告，不附加聊天历史入口。"""
+    if patient_history_restricted(ctx):
+        return ""
     out = build_chat_history_url(
         str(getattr(ctx.scope, "end_user_id", "") or ""),
         str(getattr(ctx.scope, "space_id", "") or ""),
@@ -71,11 +71,14 @@ def post_process(
     include_timestamp: bool = True,
 ) -> dict[str, Any]:
     results = getattr(ctx.record, "results", None) or {}
+    rules = []
+    restricted = patient_history_restricted(ctx)
     history = next(
         (
             item
             for item in collected
-            if item.get("tool") == "open_chat_history"
+            if not restricted
+            and item.get("tool") == "open_chat_history"
             and item.get("status") == "succeeded"
             and (item.get("raw") or {}).get("legacy_web")
             and (item.get("raw") or {}).get("web_url")
@@ -84,6 +87,7 @@ def post_process(
     )
     command = ""
     if history:
+        rules.append("open_history")
         raw = history["raw"]
         command = raw["legacy_web"]
         if not any(
@@ -92,6 +96,7 @@ def post_process(
             for item in collected
         ):
             answer = raw.get("patient_message") or answer
+            rules.append("history_only")
 
     # 旧格式采用第一份报告和首张运营表。新格式按制品 ID 收集全部已核验的结果。
     links: dict[str, ReportLinks] = {}
@@ -138,6 +143,7 @@ def post_process(
         elif not first_report:
             first_report = (display_url, page_url)
             answer = _report_message(tool)
+            rules.append("report_notice")
 
     cweb = web = ""
     if first_hospital or first_report:
@@ -146,6 +152,7 @@ def post_process(
         web = "[web]" + page_url if page_url else ""
     if tables:
         answer = tables[0]
+        rules.append("hospital_table")
     # 时间戳作为独立 message 分段下发：前置 [timestamp=…] 进 answer，由 DifyEventAdapter 的
     # split_answer_segments 拆成单独 message（如 "[timestamp=150.26]" + "[Answer:]…"）。
     # 问诊分支由调用方传 include_timestamp=False 关闭。
@@ -180,6 +187,13 @@ def post_process(
         "query_context": "",
         "evidence_count": str(len(collected)),
     }
+    answer_version(
+        "post_process",
+        result["answer"],
+        structured=result["view"],
+        rule_ids=rules,
+        artifact_refs=list(links),
+    )
     logger.info(
         "final answer",
         extra={

@@ -144,7 +144,9 @@ uv run python main.py
 
 ## 持久化与部署
 
-生产必须配置服务/后端令牌，关闭 `DRY_RUN`，使用 PostgreSQL。v1 只支持单 worker 和单副本，同一数据库的第二实例会因 advisory lock 拒绝启动。实例锁连接失效后停止新操作。部署时显式执行迁移，运行时不做生产 DDL。
+生产必须配置服务/后端令牌，关闭 `DRY_RUN`，使用 PostgreSQL 运行库，并通过 `META_AGENT__CHAT_HISTORY_MYSQL_DSN` 连接独立配置的 MySQL 8.0 聊天库。先执行[聊天三表 DDL](src/meta_agent/infrastructure/chat_history.sql)，按 [M1 上线与迁移说明](docs/chat-v2/minimal/README.md) 完成停写迁移和核验。v1 只支持单 worker 和单副本，同一数据库的第二实例会因 advisory lock 拒绝启动。实例锁连接失效后停止新操作。部署时显式执行迁移，运行时不做生产 DDL。
+
+[M2 全链路归档](docs/chat-v2/minimal/archive_runtime.md)默认关闭。启用 `META_AGENT__CHAT_ARCHIVE_ENABLED` 后，迁移命令还会在聊天库创建[归档三表](docs/chat-v2/minimal/archive.sql)。患者历史访问限制独立默认开启。手动迁出与离线复盘见[运维说明](docs/chat-v2/minimal/archive_export.md)。
 
 ### 当前本机 Docker 部署（2026-10-08）
 

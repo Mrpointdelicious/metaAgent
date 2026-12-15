@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from meta_agent.archive.trace import admission, capture, span
 from meta_agent.config import Settings
 from meta_agent.context.budget import LLMBudget
 from meta_agent.contracts import ConversationState, DomainError, Goal, RunRecord
@@ -90,6 +91,7 @@ class RunContext:
             conversation_id=self.record.conversation_id,
             excluded_tools=self.client.excluded_tools if self.client else frozenset(),
         )
+        capture("gateway.input", endpoint=endpoint, arguments=payload)
         async with self.tool_slot(priority):
             result = await gateway.execute(endpoint, payload, context)
         return result.domain_payload()
@@ -107,5 +109,6 @@ class RunContext:
             if isinstance(self.tool_limiter, PriorityLimiter)
             else self.tool_limiter
         )
-        async with lease:
-            yield
+        async with admission(lease, "tool_queue", priority=priority):
+            with span("limiter", "tool_execute", priority=priority):
+                yield

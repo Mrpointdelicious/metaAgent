@@ -16,7 +16,8 @@ from typing import Any
 from urllib.parse import quote
 
 from meta_agent.application.context import RunContext
-from meta_agent.contracts import TaskResult, TaskSpec
+from meta_agent.contracts import DomainError, TaskResult, TaskSpec
+from meta_agent.orchestration.capabilities import patient_history_restricted
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,8 @@ class ChatHistoryAdapter:
 
     async def execute(self, task: TaskSpec, args: dict[str, Any], ctx: RunContext) -> TaskResult:
         del args
+        if patient_history_restricted(ctx):
+            raise DomainError("role_denied", "当前角色未获得历史回看权限。", outcome="unsupported")
         # user_id 来自输入 user（end_user_id），space_id 来自输入 spaceid（scope.space_id）。
         out = build(ctx.scope.end_user_id, ctx.scope.space_id or "", role=ctx.scope.role)
         evidence = await ctx.repository.save_evidence(

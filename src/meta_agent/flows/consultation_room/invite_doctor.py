@@ -18,6 +18,8 @@ import logging
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import active, capture, protect
 from meta_agent.contracts import DomainError
 
 from .client import ConsultationClient
@@ -246,9 +248,21 @@ async def run_invite_doctor(ctx: RunContext, model: Any) -> str:
                 "invite_doctor_model_unavailable", "医生推荐模型暂不可用。", outcome="unavailable"
             )
         prompt = _build_prompt(json.dumps(doctors, ensure_ascii=False), disease)
+        safe_prompt = None
+        if active():
+            # The prompt embeds the whole directory in prose. Project before interpolation.
+            candidates = []
+            for doctor in doctors:
+                if isinstance(doctor, dict):
+                    protect(doctor.get("phone"))
+                    candidates.append({"id": doctor.get("id")})
+            safe_prompt = _build_prompt(json.dumps(candidates, ensure_ascii=False), disease)
         await ctx.llm_budget.take()
-        response = await model.ainvoke(
+        response = await invoke_traced_model(
+            model,
+            "consultation.invite",
             prompt,
+            archive_prompt=safe_prompt,
             config={
                 "tags": ["consultation_room", "invite_doctor"],
                 "metadata": {"component": "consultation_room_invite_doctor"},
@@ -259,6 +273,14 @@ async def run_invite_doctor(ctx: RunContext, model: Any) -> str:
         llm_text = ""
 
     final = parse_doctor_recommendation(doctors_resp.text, llm_text)
+    capture(
+        "decision",
+        origin="model" if doctors else "fallback",
+        decision_kind="invite_candidates",
+        candidate_count=len(doctors),
+        selected=final["doctor_ids"],
+        fallback_code=None if doctors else "no_doctors",
+    )
 
     ctx.record.metrics["invite_doctor_online_count"] = len(doctors)
     # 新建/覆盖两个会话变量，供后续分支复用。

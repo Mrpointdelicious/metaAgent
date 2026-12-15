@@ -19,6 +19,7 @@ from meta_agent.adapters.chat_content import (
     sanitize_public_inputs,
     strip_signed_report_urls,
 )
+from meta_agent.archive.trace import admission, span
 from meta_agent.contracts import ConversationProgress, DomainError, HistoryTurn
 from meta_agent.orchestration.identity import owner_key, thread_id_for_scope
 
@@ -78,7 +79,7 @@ _INSERT_TURN = (
 
 
 @asynccontextmanager
-async def chat_history_pool(dsn: str):
+async def chat_history_pool(dsn: str, *, maxsize: int = 8):
     """Use a separate pool even if patient memory uses the same database."""
     url = urlsplit(dsn)
     options = parse_qs(url.query, keep_blank_values=True)
@@ -104,7 +105,7 @@ async def chat_history_pool(dsn: str):
         connect_timeout=5,
         ssl=create_default_context() if options else None,
         minsize=0,
-        maxsize=8,
+        maxsize=maxsize,
         pool_recycle=300,
     )
     try:
@@ -330,6 +331,12 @@ class InMemoryChatHistoryRepository(ChatHistoryRepository):
     async def get(self, owner, conversation_id):
         return _expose(deepcopy(self._rows.get((owner, conversation_id))))
 
+    async def get_for_turn(self, owner, conversation_id, turn_id):
+        row = self._rows.get((owner, conversation_id))
+        if row and any(t.turn_id == turn_id for t in self._turns[row["thread_id"]]):
+            return _expose(deepcopy(row))
+        return None
+
     async def _thread_exists(self, thread_id):
         return thread_id in self._threads
 
@@ -460,7 +467,7 @@ class MySQLChatHistoryRepository(ChatHistoryRepository):
         try:
             async with (
                 asyncio.timeout(30),
-                self.pool.acquire() as conn,
+                admission(self.pool.acquire(), "db_pool_wait") as conn,
                 conn.cursor(aiomysql.DictCursor) as cur,
             ):
                 yield conn, cur
@@ -477,7 +484,8 @@ class MySQLChatHistoryRepository(ChatHistoryRepository):
             async with self._cursor() as (conn, cur):
                 await conn.begin()
                 try:
-                    result = await write(cur)
+                    with span("db", "history_tx", attempt=attempt + 1):
+                        result = await write(cur)
                 except BaseException:
                     if not conn.closed:
                         try:
@@ -488,7 +496,8 @@ class MySQLChatHistoryRepository(ChatHistoryRepository):
                     raise
                 try:
                     async with asyncio.timeout(5):
-                        await conn.commit()
+                        with span("db", "history_commit", attempt=attempt + 1):
+                            await conn.commit()
                 except (MySQLError, OSError, EOFError):
                     conn.close()
                     if attempt:
@@ -514,6 +523,17 @@ class MySQLChatHistoryRepository(ChatHistoryRepository):
             await cur.execute(
                 "SELECT * FROM agent_conversation WHERE owner_key=%s AND conversation_id=%s",
                 (owner, conversation_id),
+            )
+            return _decode_row(await cur.fetchone())
+
+    async def get_for_turn(self, owner, conversation_id, turn_id):
+        # 同一快照核对属主、线程和精确轮次。后续提问可能已推进 last_turn_id。
+        async with self._cursor() as (_, cur):
+            await cur.execute(
+                "SELECT c.* FROM agent_conversation c JOIN agent_conversation_turn t "
+                "ON t.thread_id=c.thread_id AND t.turn_id=%s "
+                "WHERE c.owner_key=%s AND c.conversation_id=%s",
+                (turn_id, owner, conversation_id),
             )
             return _decode_row(await cur.fetchone())
 
@@ -609,10 +629,11 @@ class MySQLChatHistoryRepository(ChatHistoryRepository):
 
     async def append(self, binding, thread_id, turn, *, expected_last_turn_id, inputs, name):
         async def write(cur):
-            await cur.execute(
-                "SELECT * FROM agent_conversation WHERE thread_id=%s FOR UPDATE", (thread_id,)
-            )
-            row = _decode_row(await cur.fetchone())
+            with span("db", "history_row_for_update"):
+                await cur.execute(
+                    "SELECT * FROM agent_conversation WHERE thread_id=%s FOR UPDATE", (thread_id,)
+                )
+                row = _decode_row(await cur.fetchone())
             _check_binding(row, binding, thread_id)
             await cur.execute(
                 "SELECT seq, turn_id FROM agent_conversation_turn WHERE thread_id=%s "

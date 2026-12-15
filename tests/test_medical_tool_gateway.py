@@ -17,7 +17,7 @@ from meta_agent.medical_tools.gateway import MedicalToolGateway
 from meta_agent.orchestration.identity import TrustedScope
 from meta_agent.tools.ai_webapi import AIWebApiClient
 from meta_agent.tools.demo import demo_response
-from tests.helpers.identity import patient_scope
+from tests.helpers.identity import operator_scope, patient_scope, public_tool_context
 from tests.helpers.settings import AppTestSettings
 
 
@@ -121,7 +121,9 @@ def test_hospital_directory_and_query_share_gateway_keep_get_post_and_existing_h
             calls.append(request)
             if request.method == "GET":
                 return httpx.Response(200, json=entries)
-            return httpx.Response(200, json=demo_response("query_hospital_operations", {}))
+            return httpx.Response(
+                200, json=demo_response("query_hospital_operations", json.loads(request.content))
+            )
 
         gateway = MedicalToolGateway(
             AppTestSettings(
@@ -132,10 +134,11 @@ def test_hospital_directory_and_query_share_gateway_keep_get_post_and_existing_h
             transport=httpx.MockTransport(handler),
         )
         try:
-            directory = await gateway.execute("query_hospital_directory", {})
+            context = ToolContext(operator_scope())
+            directory = await gateway.execute("query_hospital_directory", {}, context)
             assert directory.domain_payload() == {"directory": entries}
             arguments = {"hospital_id": 1, "scope": "institution"}
-            await gateway.execute("query_hospital_operations", arguments)
+            await gateway.execute("query_hospital_operations", arguments, context)
             assert [(r.method, r.url.path) for r in calls] == [
                 ("GET", "/api/ai/hospital-operations/directory"),
                 ("POST", "/api/ai/hospital-operations/tools/query_hospital_operations"),
@@ -175,7 +178,9 @@ def test_doctor_auth_errors_keep_original_mapping_without_extra_calls(code, http
         )
         try:
             with pytest.raises(ToolError) as caught:
-                await gateway.execute("search_doctors", {"spaceId": "space"})
+                await gateway.execute(
+                    "search_doctors", {"spaceId": "space"}, public_tool_context("space")
+                )
             assert caught.value.code == (
                 f"http_{code}" if http_status else "doctor_upstream_unauthorized"
             )

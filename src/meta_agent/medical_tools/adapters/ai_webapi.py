@@ -3,6 +3,7 @@
 文件功能：将稳定工具请求映射到 AI_WebApi，保留已有患者 v2 身份与数据范围。
 """
 
+from meta_agent.archive.trace import capture
 from meta_agent.medical_tools.contracts import (
     HOSPITAL_METRICS,
     ToolContext,
@@ -36,6 +37,14 @@ class AIWebApiAdapter:
         payload = request.payload()
         if context and request.name in PATIENT_ENDPOINTS:
             payload = context.scope.patient_payload(payload, context.conversation_id)
+            capture(
+                "gateway.binding",
+                endpoint=request.name,
+                source="trusted_scope",
+                changed_paths=["system_context", "data_scope"],
+                _state="metadata_only",
+                _reason="trusted_identity",
+            )
         body = await self.backend.post(request.name, payload)
         if grant and request.name == "query_hospital_operations":
             body = scoped_hospital_response(body, grant, payload)
@@ -46,6 +55,7 @@ class AIWebApiAdapter:
                 body,
                 binding=request.name == "resolve_patient_identity",
             )
+            capture("gateway.verified", endpoint=request.name, scope_matches=True)
         return ToolResult(tool_name=request.name, payload=body)
 
 

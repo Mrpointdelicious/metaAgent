@@ -13,6 +13,7 @@ import httpx
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, model_validator
 
+from meta_agent.archive.http import stream
 from meta_agent.roles import USER_ROLES, Role
 
 Domain = Literal["health", "product", "help"]
@@ -167,11 +168,14 @@ async def search(source, payload, *, request_id, max_bytes, role):
         httpx.AsyncClient(
             timeout=source.timeout_seconds, follow_redirects=False, trust_env=False
         ) as client,
-        client.stream(
+        stream(
+            client,
+            "knowledge.search",
             "POST",
             str(source.url),
             headers={"Authorization": "Bearer " + token, "X-Request-ID": request_id},
             json=payload,
+            projected=payload,
         ) as response,
     ):
         response.raise_for_status()
