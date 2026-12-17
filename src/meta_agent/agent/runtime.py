@@ -39,8 +39,10 @@ from meta_agent.domains.scene_instruction import (
     is_knowledge_question,
     is_navigation_question,
 )
+from meta_agent.memory.context import without_health_calls
+from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
-from meta_agent.memory.service import build_memory_tool, tool_result
+from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +65,8 @@ class RoleContextMiddleware(AgentMiddleware):
 
     async def _execute_tool(self, request, handler):
         ctx = request.runtime.context
-        if request.tool_call["name"] == MEMORY_TOOL_NAME:
-            if self.memory_service is None or not tool_allowed(ctx, MEMORY_TOOL_NAME):
+        if request.tool_call["name"] in MEMORY_TOOLS:
+            if self.memory_service is None or not tool_allowed(ctx, request.tool_call["name"]):
                 return tool_result(request, "memory_not_available")
             return await self.memory_service.wrap_tool_call(request, handler)
         if (
@@ -168,18 +170,26 @@ class RoleContextMiddleware(AgentMiddleware):
             prompt += "\n" + client.prompt_suffix
         if self.memory_service is None or ctx.preference_unavailable:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
-        token_estimate = estimate_tokens(
-            {
-                "prompt": prompt,
-                "messages": messages_to_dict(messages),
-                "tools": [
-                    t.args_schema
-                    if isinstance(t.args_schema, dict)
-                    else t.args_schema.model_json_schema()
-                    for t in tools
-                ],
-            }
-        )
+        if self.memory_service is None or ctx.health_memory_unavailable:
+            tools = [tool for tool in tools if tool.name != HEALTH_TOOL]
+        model_input = {
+            "prompt": prompt,
+            "messages": messages_to_dict(messages),
+            "tools": [
+                t.args_schema
+                if isinstance(t.args_schema, dict)
+                else t.args_schema.model_json_schema()
+                for t in tools
+            ],
+        }
+        token_estimate = estimate_tokens(model_input)
+        if token_estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens:
+            for block in private_blocks.copy():
+                if block.startswith("\n<patient_health_memory>"):
+                    private_blocks.remove(block)
+                    prompt = prompt.replace(block, "")
+                    ctx.health_session.visible.clear()
+                    token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         context_seq = None
         if active():
             selected = [t.name for t in tools]
@@ -284,6 +294,8 @@ class SingleAgentRuntime:
         memory_service = self.memory_service if include_memory else None
         if memory_service is not None:
             tools = [*tools, build_memory_tool()]
+            if memory_service.health is not None:
+                tools.append(build_health_tool())
         return create_agent(
             model=self.model,
             tools=tools,
@@ -444,7 +456,9 @@ class SingleAgentRuntime:
                     },
                     goal_id=goal_id,
                 )
-            # The natural answer is retained alongside complete tool-call pairs, not a fixed plan.
+            # 原始患者消息和最终回答照常保留，避免把健康写入参数再存为历史工具消息。
+            if ctx.health_session is not None:
+                history = without_health_calls(history)
             ctx.memory.agent_messages = messages_to_dict(
                 bounded_history(history, ctx.settings.agent_history_tokens)
             )
@@ -473,6 +487,9 @@ class SingleAgentRuntime:
             return answer
         finally:
             CURRENT_RUN.reset(token)
+            if ctx.health_session is not None:
+                await ctx.health_session.close()
+                ctx.health_session = None
 
     # 模型没执行动作时常见的道歉话术，用于判断答复是否可被导航结果替换。
     _SCENE_APOLOGY = re.compile(

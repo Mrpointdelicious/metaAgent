@@ -8,7 +8,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from meta_agent.archive.trace import admission, capture, span
 from meta_agent.config import Settings
@@ -23,6 +23,9 @@ from meta_agent.medical_tools.gateway import MedicalToolGateway
 from meta_agent.medical_tools.registry import require_enabled
 from meta_agent.orchestration.identity import TrustedScope
 from meta_agent.roles import ROLE_AGENTS, RoleAgentProfile
+
+if TYPE_CHECKING:
+    from meta_agent.memory.health_service import HealthSession
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,8 @@ class RunContext:
     # Runtime-only preference access; never serialized into conversation history or evidence.
     preference_owner: str | None = None
     preference_unavailable: bool = False
+    health_session: "HealthSession | None" = field(default=None, repr=False)
+    health_memory_unavailable: bool = False
     # Whitelisted arguments for the authenticated fixed flow, held for this run only.
     flow_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     # Fallback clinical lookup inputs used only when disable_capability_policy=True.

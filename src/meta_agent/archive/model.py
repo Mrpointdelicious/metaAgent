@@ -17,9 +17,8 @@ from typing import Any
 from langchain_core.messages import AIMessage, ToolMessage
 
 from meta_agent.archive.trace import active, capture, current_span, protect, span
-from meta_agent.memory.schemas import TOOL_NAME
+from meta_agent.memory.schemas import MEMORY_TOOLS as MEMORY_NAMES
 
-MEMORY_NAMES = frozenset({TOOL_NAME})
 _ASSESSMENT_RULE = "assessment_report_intent_without_artifact"
 
 

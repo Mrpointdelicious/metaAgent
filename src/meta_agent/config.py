@@ -166,9 +166,16 @@ class Settings(BaseSettings):
     # 自定义 Agent 系统提示词；为空时使用内置 SYSTEM_PROMPT。
     # 设置后整体替换内置提示词，便于不重建镜像就调整回答边界/风格。
     agent_system_prompt: str = ""
-    # 长期记忆仅保存非医疗枚举偏好；启用前执行显式数据库迁移。
+    # 普通患者长期偏好及获授权的本人自述。向量配置留空时保留主题查询。
     patient_memory_enabled: bool = False
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
+
+    patient_embedding_url: str = ""
+    patient_embedding_model: str = Field(default="", max_length=128)
+    patient_embedding_revision: str = Field(default="", max_length=128)
+    patient_embedding_dim: int = Field(default=1024, ge=1, le=16000)
+    patient_embedding_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
+    patient_embedding_min_similarity: float = Field(default=0.65, ge=0, le=1)
 
     persistence_backend: Literal["memory", "postgres"] = "memory"
     postgres_dsn: str = ""
@@ -383,6 +390,14 @@ class Settings(BaseSettings):
         if len({source.id for source in sources}) != len(sources):
             raise ValueError("knowledge source IDs must be unique")
         return sources
+
+    @model_validator(mode="after")
+    def validate_embedding(self):
+        if self.patient_embedding_url and not (
+            self.patient_embedding_model.strip() and self.patient_embedding_revision.strip()
+        ):
+            raise ValueError("配置患者向量服务时须指定模型及修订版本")
+        return self
 
     @model_validator(mode="after")
     def validate_client_registry(self):

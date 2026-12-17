@@ -29,6 +29,8 @@ from meta_agent.infrastructure.limiter import PriorityLimiter
 from meta_agent.infrastructure.repository import Repository
 from meta_agent.llm.models import create_planner_model
 from meta_agent.medical_tools.gateway import MedicalToolGateway
+from meta_agent.memory.embedding import EmbeddingService
+from meta_agent.memory.health_store import InMemoryHealthRepository, PostgresHealthRepository
 from meta_agent.memory.repository import InMemoryPreferenceRepository
 from meta_agent.memory.service import PatientMemoryService
 from meta_agent.planning.compiler import PlanCompiler
@@ -144,9 +146,29 @@ async def create_container(settings: Settings) -> ServiceContainer:
                 if settings.auto_setup_persistence:
                     await preference_repository.setup()
                 await preference_repository.ready()
+                health_repository = PostgresHealthRepository(pool)
+                if settings.auto_setup_persistence:
+                    await health_repository.setup()
+                await health_repository.ready()
             else:
                 preference_repository = InMemoryPreferenceRepository()
-            patient_memory = PatientMemoryService(preference_repository)
+                health_repository = InMemoryHealthRepository()
+            embedding = None
+            if settings.patient_embedding_url:
+                try:
+                    if settings.auto_setup_persistence:
+                        await health_repository.setup_vector()
+                    await health_repository.vector_ready()
+                    embedding = EmbeddingService(health_repository, settings)
+                    stack.push_async_callback(embedding.close)
+                except Exception as exc:
+                    logger.warning(
+                        "Patient vector search unavailable, using topics only: %s",
+                        type(exc).__name__,
+                    )
+            patient_memory = PatientMemoryService(
+                preference_repository, health_repository, embedding
+            )
         client = AIWebApiClient(settings)
         stack.push_async_callback(client.close)
         repository = Repository(store, settings, checkpointer, chat_history=history)

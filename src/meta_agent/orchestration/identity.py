@@ -85,6 +85,9 @@ class TrustedScope:
         default=False, repr=False, compare=False, kw_only=True
     )
 
+    # 只取可信身份回包，不接受前端 inputs 或模型参数。授权撤回不改变 M1 会话键。
+    health_memory_consent: bool = field(default=False, kw_only=True, repr=False, compare=False)
+
     @property
     def has_patient(self) -> bool:
         # 与 11-17 旧部署版口径一致：require_identity_token=false 时 allow_unsigned=True，
@@ -156,7 +159,11 @@ class TrustedScope:
         if body["status"] not in {"success", "partial"} or data.get("binding_status") != "resolved":
             raise DomainError("identity_unresolved", "无法确认患者身份。", outcome="unavailable")
         return replace(
-            self, patient_ref=data["patient_ref"], scope_fingerprint=query["scope_fingerprint"]
+            self,
+            patient_ref=data["patient_ref"],
+            scope_fingerprint=query["scope_fingerprint"],
+            health_memory_consent=bool(self.identity_context_token)
+            and data.get("health_memory_consent") is True,
         )
 
 

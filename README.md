@@ -20,6 +20,22 @@
 - 运行结果以已保存的 `completed` 事件为准。在幂等窗口内（默认 30 分钟），若记录已保存但进程在确认完成前退出，重试返回中断，保留记录，不重跑业务工具。
 - 默认 `META_AGENT__PATIENT_HISTORY_RESTRICTED=true`。患者可以继续当前会话，不能自行列出历史、查询旧消息或打开历史页面。授权回看使用原有接口，并校验接入方、租户、用户、角色、空间和业务授权。
 
+## P1 / P2 普通患者长期记忆
+
+仅普通患者主 Agent 可用。开启 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好仍按账号读取。健康记忆要求签名身份，现有 `resolve_patient_identity` 成功绑定并在 `data.health_memory_consent` 返回布尔值 `true`。该授权按请求核验，缺失、免签或撤回后新请求不读写健康记忆。使用工具白名单的客户端在原有 `get_patient_profile` 等业务权限基础上添加 `manage_patient_health_memory`。不采信前端自报的授权或患者范围。
+
+| 阶段 | PostgreSQL 表 | 行为 |
+| --- | --- | --- |
+| P1 | [memory.patient_health_memory](src/meta_agent/memory/health.sql) | Agent 通过 LangMem 直接保存或更正本人原句，不做二次确认。按主题、患者和授权范围读取 |
+| P2 | [memory.agent_memory_embedding](src/meta_agent/memory/vector.sql) | 仅对有效自述建立索引，语义与主题结果合并去重、回源校验，最多注入 3 条 |
+
+症状和用药分别在记录 7 天和 30 天后停止召回。到期不自动删除。目标、习惯、病史、过敏持续保留至停用或删除。删除由中台负责，源表物理删除时向量级联清理。现有问答和医疗证据留存策略不变。问诊、其他角色、子智能体、报告、M1 聊天历史和 M2 归档均不作为长期记忆来源。
+
+1. 沿用 M1 的 PostgreSQL 连接。只启用 P1 时保留空的 `META_AGENT__PATIENT_EMBEDDING_URL`。
+2. P2 需在数据库服务器安装匹配主版本的 pgvector，在目标库执行 `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`。默认 Compose 镜像不含扩展。新建环境可用 `META_AGENT_POSTGRES_IMAGE` 指定含 pgvector 的 PostgreSQL 15 镜像。已有环境按原发行版安装扩展，先验证数据卷和备份恢复兼容性。
+3. 按 [.env.example](.env.example) 填写获准处理患者文本的向量服务完整端点、模型名、修订、维度和最低余弦相似度。接口接受 `POST /v1/embeddings`，请求体为 `{"model":"模型名","input":["文本"]}`，响应为 `{"data":[{"index":0,"embedding":[1.0,0.0]}]}`。仅使用经授权的服务，禁止设置含患者凭证的 URL。更换模型或预处理时更新修订。
+4. 配置后执行 `python -m meta_agent.infrastructure.migrate` 再启动服务。P2 直接参与回答。每轮至多编码一次问题，写入提交后在本轮授权内异步补齐向量。未完成的条目在后续同范围的相关请求中重试。向量服务异常时仍可按主题读取，关闭向量服务不删除源数据。
+
 ## M2 运行归档（可选）
 
 M2 将普通聊天和六个问诊分支的排查记录异步写入 PostgreSQL 的 `archive` schema。默认关闭。在线恢复仅依据 M1 的完成事件，归档不参与模型上下文、患者记忆或历史查询。详见[启用、复盘与每 14 天手动迁出](docs/m2-postgres.md)和[三张表的 DDL](src/meta_agent/archive/schema.sql)。

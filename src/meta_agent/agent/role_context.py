@@ -8,7 +8,7 @@ import json
 from meta_agent.agent.context import bounded_history, preference_aware_prompt
 from meta_agent.archive.trace import capture, protect
 from meta_agent.memory.context import project_preference_history
-from meta_agent.memory.schemas import memory_enabled
+from meta_agent.memory.schemas import HEALTH_TOOL, memory_enabled
 
 
 async def model_context(ctx, messages, memory_service, *, private_blocks=None):
@@ -29,7 +29,14 @@ async def model_context(ctx, messages, memory_service, *, private_blocks=None):
                 _reason="patient_preferences",
             )
             prompt = preference_aware_prompt(prompt) + memory
-        # 不将旧偏好工具调用及回执带入问诊或记忆已禁用的模型输入。
+        if memory_service and memory_enabled(ctx, HEALTH_TOOL) and memory_service.health:
+            block = await memory_service.health.model_context(ctx)
+            if block:
+                if private_blocks is not None:
+                    private_blocks.append(block)
+                protect(block)
+                prompt += block
+        # 不将旧记忆工具调用及回执带入问诊或记忆已禁用的模型输入。
         history = project_preference_history(history)
         patient = ctx.record.metrics.get("patient_profile_context")
         if patient and ctx.scope.has_patient:

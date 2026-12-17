@@ -58,8 +58,8 @@ from meta_agent.domains.rehab import analysis_record_ref
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
+from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, memory_enabled
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
-from meta_agent.memory.schemas import memory_enabled
 from meta_agent.orchestration.capabilities import denial, require_for_run
 
 logger = logging.getLogger(__name__)
@@ -190,9 +190,13 @@ TOOL_SPECS = {
 def tool_allowed(ctx, name):
     if name == MEMORY_TOOL_NAME and (not memory_enabled(ctx) or ctx.preference_unavailable):
         return False
+    if name == HEALTH_TOOL and (
+        not memory_enabled(ctx, HEALTH_TOOL) or ctx.health_memory_unavailable
+    ):
+        return False
     client = getattr(ctx, "client", None)
     return (
-        (name in TOOL_SPECS or name == MEMORY_TOOL_NAME)
+        (name in TOOL_SPECS or name in MEMORY_TOOLS)
         and (not client or client.allowed_tools is None or name in client.allowed_tools)
         and denial(ctx.scope, ctx.settings, name, excluded=client.excluded_tools if client else ())
         is None

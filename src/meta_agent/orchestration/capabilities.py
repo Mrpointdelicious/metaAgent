@@ -14,8 +14,8 @@ from meta_agent.medical_tools.registry import (
     IRETOUR_REPORT_ENDPOINTS,
     PATIENT_ENDPOINTS,
 )
+from meta_agent.memory.schemas import HEALTH_TOOL, ordinary_patient_scope
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
-from meta_agent.memory.schemas import ordinary_patient_scope
 from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,7 @@ OPERATIONS = {
     ),
     "resolve_patient_identity": "patient.bind",
     MEMORY_TOOL: "patient.preference",
+    HEALTH_TOOL: "patient.health_memory",
     "search_doctors": "doctors.search",
     "open_chat_history": "history.open",
     "resolve_scene_instruction": "scene.preview",
@@ -139,9 +140,9 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         and getattr(settings, "patient_history_restricted", True)
     ):
         return "role_denied"
-    # 患者偏好始终执行普通会话、患者授权和接入方校验，包括本地回退模式。
+    # 患者记忆始终执行普通会话、患者授权和接入方校验，包括本地回退模式。
     capability = OPERATIONS.get(operation, operation)
-    if capability == "patient.preference":
+    if capability in {"patient.preference", "patient.health_memory"}:
         if not ordinary_patient_scope(scope):
             return "role_denied"
     elif getattr(settings, "disable_capability_policy", False):
@@ -162,9 +163,19 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         scope.patient_identity and scope.identity_context_token
     ):
         return "patient_required"
-    if capability in {"patient.read", "patient.preference"} and not scope.has_patient:
+    if (
+        capability in {"patient.read", "patient.preference", "patient.health_memory"}
+        and not scope.has_patient
+    ):
         return "patient_required"
-    if capability == "patient.preference" and not settings.patient_memory_enabled:
+    if capability == "patient.health_memory" and not (
+        scope.identity_context_token and scope.health_memory_consent
+    ):
+        return "patient_required"
+    if (
+        capability in {"patient.preference", "patient.health_memory"}
+        and not settings.patient_memory_enabled
+    ):
         return "disabled"
     if capability == "doctors.search" and not settings.doctors_enabled:
         return "disabled"

@@ -85,7 +85,13 @@ ROLE_AGENTS = RoleAgentRegistry(
         | HOSPITAL
         | FRONT_DESK
         | PARTICIPANT
-        | {"patient.bind", "patient.read", "patient.preference", "doctors.search"},
+        | {
+            "patient.bind",
+            "patient.read",
+            "patient.preference",
+            "patient.health_memory",
+            "doctors.search",
+        },
         "patient_preferences",
         "legacy",
         "当前患者康复助手暂不可用。",

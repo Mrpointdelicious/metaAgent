@@ -20,8 +20,11 @@ except ImportError:  # pragma: no cover - 仅在启用长期记忆且未安装 l
 from meta_agent.application.conversations import owner_key
 from meta_agent.contracts import DomainError
 from meta_agent.memory.context import render_preferences
+from meta_agent.memory.health import HealthArgs, HealthContent
+from meta_agent.memory.health_service import HEALTH_INSTRUCTIONS, HealthMemoryService
 from meta_agent.memory.repository import PreferenceRepository
 from meta_agent.memory.schemas import (
+    HEALTH_TOOL,
     NAMESPACE,
     TOOL_NAME,
     MemoryArgs,
@@ -31,6 +34,8 @@ from meta_agent.memory.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+HEALTH_NAMESPACE = "patient-health-v1"
 
 TOOL_INSTRUCTIONS = """仅保存当前用户明确表达的长期交流偏好：语言、篇幅、排版、语气。
 临时要求不保存。不从医疗工具、历史消息或旧记忆中提取新偏好。
@@ -43,8 +48,14 @@ TOOL_INSTRUCTIONS = """仅保存当前用户明确表达的长期交流偏好：
 class PreferenceToolStore(BaseStore):
     """A per-call adapter: LangMem can only perform the already validated operation."""
 
-    def __init__(self, repository=None, owner=None, args=None):
+    def __init__(self, repository=None, owner=None, args=None, *, health_item=None):
         self.repository, self.owner, self.args = repository, owner, args
+        self.health_item = health_item
+        self.namespace = (
+            (HEALTH_NAMESPACE, owner.owner, owner.subject, owner.scope)
+            if health_item is not None
+            else (NAMESPACE, owner)
+        )
         self.change = None
 
     def batch(self, ops):
@@ -55,7 +66,7 @@ class PreferenceToolStore(BaseStore):
         if self.repository is None or len(ops) != 1 or not isinstance(ops[0], PutOp):
             raise PreferenceError("memory_operation_not_authorized")
         op = ops[0]
-        if op.namespace != (NAMESPACE, self.owner):
+        if op.namespace != self.namespace:
             raise PreferenceError("memory_owner_mismatch")
         memory_id = UUID(op.key)
         if self.args.id is not None and memory_id != self.args.id:
@@ -63,7 +74,12 @@ class PreferenceToolStore(BaseStore):
         expected = {"content": self.args.content.model_dump()}
         if op.value != expected:
             raise PreferenceError("invalid_memory_arguments")
-        self.change = await self.repository.apply(self.owner, self.args, memory_id)
+        if self.health_item is not None:
+            self.change = await self.repository.apply(
+                self.owner, self.args, self.health_item, memory_id
+            )
+        else:
+            self.change = await self.repository.apply(self.owner, self.args, memory_id)
         return [None]
 
 
@@ -82,21 +98,38 @@ def build_memory_tool(store=None, owner=None):
     return tool.model_copy(update={"args_schema": MemoryArgs})
 
 
-def tool_result(request, code, *, success=False, memory_id=None):
+def build_health_tool(store=None):
+    tool = create_manage_memory_tool(
+        name=HEALTH_TOOL,
+        namespace=store.namespace if store else (HEALTH_NAMESPACE,),
+        schema=HealthContent,
+        actions_permitted=("create", "update"),
+        instructions=HEALTH_INSTRUCTIONS,
+        store=store if store is not None else PreferenceToolStore(),
+    )
+    return tool.model_copy(update={"args_schema": HealthArgs})
+
+
+def tool_result(request, code, *, success=False, memory_id=None, version=None):
     body = {"status": "success" if success else "error", "code": code}
     if memory_id is not None:
         body["memory_id"] = str(memory_id)
+    if version is not None:
+        body["version"] = version
     return ToolMessage(
         content=json.dumps(body, ensure_ascii=False),
-        name=TOOL_NAME,
+        name=request.tool_call["name"],
         tool_call_id=request.tool_call["id"],
         status="success" if success else "error",
     )
 
 
 class PatientMemoryService:
-    def __init__(self, repository: PreferenceRepository):
+    def __init__(self, repository: PreferenceRepository, health_repository=None, embedding=None):
         self.repository = repository
+        self.health = (
+            HealthMemoryService(health_repository, embedding) if health_repository else None
+        )
 
     async def model_context(self, ctx):
         if not memory_enabled(ctx):
@@ -121,6 +154,8 @@ class PatientMemoryService:
 
     async def wrap_tool_call(self, request, handler):
         ctx = request.runtime.context
+        if request.tool_call["name"] == HEALTH_TOOL:
+            return await self._write_health(ctx, request, handler)
         if (
             not memory_enabled(ctx)
             or ctx.preference_unavailable
@@ -149,4 +184,32 @@ class PatientMemoryService:
         except Exception:
             ctx.preference_unavailable = True
             logger.warning("patient preference write unavailable")
+            return tool_result(request, "memory_unavailable")
+
+    async def _write_health(self, ctx, request, handler):
+        if self.health is None or ctx.health_memory_unavailable:
+            return tool_result(request, "memory_not_available")
+        try:
+            args = HealthArgs.model_validate(request.tool_call["args"])
+            async with (
+                ctx.tool_slot(),
+                asyncio.timeout(min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)),
+            ):
+                scope, item = self.health.prepare(ctx, args)
+                store = PreferenceToolStore(self.health.repository, scope, args, health_item=item)
+                await handler(request.override(tool=build_health_tool(store)))
+            row = store.change
+            if row is None:
+                return tool_result(request, "invalid_memory_arguments")
+            self.health.saved(ctx)
+            return tool_result(
+                request, "saved", success=True, memory_id=row.id, version=row.version
+            )
+        except ValidationError:
+            return tool_result(request, "invalid_memory_arguments")
+        except (PreferenceError, DomainError) as exc:
+            return tool_result(request, exc.code)
+        except Exception:
+            ctx.health_memory_unavailable = True
+            logger.warning("patient health memory write unavailable")
             return tool_result(request, "memory_unavailable")

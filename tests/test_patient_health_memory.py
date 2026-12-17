@@ -1,0 +1,389 @@
+"""
+创建日期：2026-12-17
+文件功能：以真实 LangMem 工具和 Agent 中间件验证患者健康记忆、语义召回及隔离。
+"""
+
+import asyncio
+import json
+import os
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from meta_agent.agent.tools import tool_allowed
+from meta_agent.flows.default import Flow
+from meta_agent.memory.context import project_preference_history, without_health_calls
+from meta_agent.memory.health import topics_for
+from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, memory_enabled
+from meta_agent.memory.service import build_health_tool
+from meta_agent.orchestration.capabilities import bind_access_scope, denial
+from meta_agent.tools.demo import demo_response
+from tests.helpers.identity import patient_scope
+from tests.helpers.integration import context
+from tests.helpers.runtime import Backend, request, runtime
+from tests.helpers.settings import AppTestSettings
+from tests.test_archive_model import trace_for
+from tests.test_patient_memory import SCOPE, activate, preference
+from tests.test_single_agent import tool_call
+
+S = replace(SCOPE, health_memory_consent=True)
+VECTORS = dict(
+    patient_memory_enabled=True,
+    patient_embedding_url="http://localhost:9876/v1/embeddings",
+    patient_embedding_model="test-zh",
+    patient_embedding_revision="v1",
+    patient_embedding_dim=2,
+)
+HABIT = "我平时只能在晚饭后锻炼"
+PARAPHRASE = "我想恢复体能，怎么安排时间才容易坚持？"
+
+
+def save(statement, kind="routine", previous=None):
+    args = {"content": {"kind": kind, "statement": statement}}
+    if previous:
+        args.update(id=previous["memory_id"], action="update")
+        args["content"]["expected_version"] = previous["version"]
+    return tool_call(HEALTH_TOOL, args)
+
+
+def receipt(model):
+    return next(
+        json.loads(m.content)
+        for m in model.seen[-1]
+        if isinstance(m, ToolMessage) and m.name == HEALTH_TOOL
+    )
+
+
+async def talk(c, query, rid, *actions, scope=S):
+    model = activate(c, [*actions, AIMessage("已答复。")])
+    run = await c.application.execute(request(query, rid, scope=scope, conversation=f"c-{rid}"))
+    assert run.record.status == "succeeded"
+    assert run.context.health_session is None
+    return model
+
+
+def test_signed_binding_requires_explicit_trusted_account_grant():
+    body = demo_response("resolve_patient_identity", S.patient_payload({}))
+    for value in (None, "", 1, "true", False, True):
+        body["data"]["health_memory_consent"] = value
+        assert S.bind(body).health_memory_consent is (value is True)
+    unsigned = replace(S, identity_context_token="", allow_unsigned_patient_identity=True)
+    assert unsigned.has_patient and not unsigned.bind(body).health_memory_consent
+    assert not {"owner", "scope", "patient_id", "confirmed"}.intersection(build_health_tool().args)
+    assert build_health_tool().args["action"]["enum"] == ["create", "update"]
+
+
+def test_health_write_no_confirmation_scoped_recall_update_and_m2():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            first = "我对青霉素过敏"
+            saved = await talk(c, first, "a", save(first, "allergy"))
+            assert HEALTH_TOOL in saved.seen_tools[0]
+            result = receipt(saved)
+            assert result["status"] == "success" and result["version"] == 1
+            assert first in saved.seen[-1][0].content
+            ambiguous = "我还对花生过敏"
+            more = await talk(c, ambiguous, "add", save(ambiguous, "allergy", result))
+            assert receipt(more)["status"] == "error"
+            assert "confirmation_required" not in str(saved.seen)
+            assert receipt(await talk(c, first, "b", save(first, "allergy"))) == result
+            corrected = "我没有青霉素过敏史"
+            second = await talk(
+                c, "更正一下，" + corrected, "c", save(corrected, "allergy", result)
+            )
+            updated = receipt(second)
+            assert updated["memory_id"] == result["memory_id"] and updated["version"] == 2
+            assert first not in second.seen[-1][0].content
+            stale = await talk(c, first, "d", save(first, "allergy", result))
+            assert receipt(stale)["code"] == "memory_version_conflict"
+
+            for i, other in enumerate(
+                (
+                    SCOPE,
+                    replace(patient_scope("tenant", "actor", "333"), health_memory_consent=True),
+                    replace(S, space_id="other"),
+                    replace(patient_scope("tenant", "other", "3799"), health_memory_consent=True),
+                    replace(S, client_id="secondary"),
+                    replace(S, tenant_id="other"),
+                    replace(
+                        patient_scope(
+                            "tenant",
+                            "actor",
+                            "3799",
+                            data_scope="current_tenant",
+                            current_business_id=7,
+                        ),
+                        health_memory_consent=True,
+                    ),
+                    replace(S, role="clinician"),
+                )
+            ):
+                model = await talk(c, "我之前说过什么过敏情况？", f"p{i}", scope=other)
+                assert corrected not in str(model.seen)
+                if other is SCOPE or other.role != "patient":
+                    assert HEALTH_TOOL not in model.seen_tools[0]
+
+            ctx = context(c, "我之前说过什么过敏情况？", scope=bind_access_scope(S, c.settings))
+            trace = trace_for(ctx)
+            model = activate(c, [AIMessage("按已知情况答复。")])
+            with trace.bind():
+                await Flow(c.application).execute(ctx)
+            assert corrected in model.seen[0][0].content
+            assert "本人自述" in model.seen[0][0].content
+            raw = json.dumps(trace.records, ensure_ascii=False)
+            assert corrected not in raw and "<patient_health_memory>" not in raw
+            assert "[restricted_memory]" in raw
+
+    asyncio.run(check())
+
+
+def test_rejected_tool_arguments_do_not_write_even_if_model_calls_tool():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            for i, (query, call) in enumerate(
+                [
+                    ("我没有糖尿病", save("我有糖尿病", "condition")),
+                    ("我妈妈有糖尿病", save("我妈妈有糖尿病", "condition")),
+                    ("我有糖尿病，别保存", save("我有糖尿病", "condition")),
+                    (
+                        "我有糖尿病",
+                        tool_call(
+                            HEALTH_TOOL,
+                            {
+                                "content": {"kind": "condition", "statement": "我有糖尿病"},
+                                "confirmed": True,
+                            },
+                        ),
+                    ),
+                    ("我有糖尿病", tool_call(HEALTH_TOOL, {"action": "delete"})),
+                ]
+            ):
+                assert receipt(await talk(c, query, str(i), call))["status"] == "error"
+            reader = await talk(c, "我有糖尿病史吗？", "read")
+            assert "<patient_health_memory>" not in reader.seen[0][0].content
+
+    asyncio.run(check())
+
+
+def test_live_semantic_recall_once_per_turn_and_failure_fallback():
+    async def check():
+        calls = []
+
+        def encode(req):
+            data = json.loads(req.content)
+            calls.extend(data["input"])
+            return httpx.Response(
+                200,
+                json={
+                    "data": [{"index": i, "embedding": [1, 0]} for i in range(len(data["input"]))]
+                },
+            )
+
+        async with (
+            runtime(**VECTORS) as (c, _),
+            httpx.AsyncClient(transport=httpx.MockTransport(encode)) as mock,
+        ):
+            health = c.patient_memory.health
+            emb = health.embedding
+            await emb.close()
+            emb._client = mock
+            written = await talk(c, "请记住，" + HABIT + "。", "write", save(HABIT))
+            assert receipt(written)["status"] == "success"
+            assert HABIT in calls
+            calls.clear()
+            assert not topics_for(PARAPHRASE)
+            model = await talk(c, PARAPHRASE, "semantic", tool_call(TOOL_NAME, preference()))
+            assert calls == [PARAPHRASE]
+            assert len(model.seen) == 2
+            for step in model.seen:
+                assert HABIT in step[0].content
+            calls.clear()
+            other = await talk(c, PARAPHRASE, "space", scope=replace(S, space_id="new"))
+            assert HABIT not in str(other.seen)
+            calls.clear()
+            for i, query in enumerate(
+                ("你好", "帮我打开聊天记录", "下载健康报告", "运动 token=123")
+            ):
+                model = await talk(c, query, f"skip{i}")
+                assert HABIT not in str(model.seen)
+            assert not calls
+            emb.query = AsyncMock(side_effect=TimeoutError)
+            fallback = await talk(c, "平常怎么锻炼？", "fallback")
+            assert HABIT in fallback.seen[0][0].content
+            missing = await talk(c, PARAPHRASE, "timeout")
+            assert HABIT not in missing.seen[0][0].content
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        replace(S, agent_kind="consultation_room"),
+        replace(S, agent_kind="ai_summary"),
+        replace(S, agent_kind="ai_consultation"),
+        replace(S, agent_kind="ai_medical_order"),
+        replace(S, agent_kind="ai_prescription"),
+        replace(S, agent_kind="ai_realtime_analysis"),
+        replace(S, consultation_id="room"),
+        replace(S, client_flow="ai_summary"),
+        replace(S, role="clinician"),
+        replace(S, role="operator"),
+        replace(S, role="student"),
+        replace(S, allowed_tools=frozenset({TOOL_NAME})),
+        SCOPE,
+        replace(S, identity_context_token="", allow_unsigned_patient_identity=True),
+    ],
+)
+def test_patient_only_even_with_policy_fallback(scope):
+    settings = AppTestSettings(patient_memory_enabled=True, disable_capability_policy=True)
+    ctx = SimpleNamespace(scope=scope, settings=settings, health_memory_unavailable=False)
+    assert not memory_enabled(ctx, HEALTH_TOOL)
+    assert not tool_allowed(ctx, HEALTH_TOOL)
+    assert denial(scope, settings, HEALTH_TOOL)
+
+
+def test_memory_history_removes_provider_blocks_but_keeps_dialogue_and_evidence():
+    marker = "private_tool_argument"
+    block = {"type": "tool_use", "id": "health", "name": HEALTH_TOOL, "input": {"x": marker}}
+    message = AIMessage(
+        content=[block, {"type": "text", "text": "可见回答"}],
+        invalid_tool_calls=[{"name": HEALTH_TOOL, "args": marker, "id": "invalid"}],
+        additional_kwargs={
+            "tool_calls": [{"id": "health", "function": {"name": HEALTH_TOOL, "arguments": marker}}]
+        },
+    )
+    past = [
+        HumanMessage("原始输入"),
+        message,
+        ToolMessage(marker, tool_call_id="health"),
+        ToolMessage(marker, tool_call_id="unmatched", name=HEALTH_TOOL),
+        ToolMessage("业务证据", tool_call_id="other", name="ordinary"),
+    ]
+    for clean in (
+        without_health_calls(past),
+        project_preference_history(past + [HumanMessage("新问题")]),
+    ):
+        assert marker not in str(clean)
+        assert all(text in str(clean) for text in ("原始输入", "可见回答", "业务证据"))
+    assert marker in str(message)
+
+
+def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
+    dsn = os.environ.get("META_AGENT_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("需要独立的 META_AGENT_TEST_POSTGRES_DSN")
+    assert urlsplit(dsn).path in ("/metaagent_test", "/meta_agent_test")
+
+    async def check():
+        from psycopg import AsyncConnection
+
+        from meta_agent.infrastructure.container import create_container
+        from meta_agent.infrastructure.migrate import migrate
+        from meta_agent.memory.embedding import EmbeddingService
+
+        settings = AppTestSettings(
+            app_env="test", persistence_backend="postgres", postgres_dsn=dsn, **VECTORS
+        )
+        scope = replace(S, tenant_id=str(uuid4()))
+        async with await AsyncConnection.connect(dsn, autocommit=True) as conn:
+            ext = await conn.execute("SELECT to_regtype('public.vector')")
+            if not (await ext.fetchone())[0]:
+                pytest.skip("隔离库未安装 pgvector")
+            await migrate(settings)
+            await migrate(settings)
+
+            async def encode(self, texts):
+                return [[1, 0] for _ in texts]
+
+            monkeypatch.setattr(EmbeddingService, "_encode", encode)
+            c = await create_container(settings)
+            try:
+                c.application.backend = Backend()
+                result = await talk(c, HABIT, "pg-write", save(HABIT), scope=scope)
+                saved = receipt(result)
+                assert saved["status"] == "success"
+                memory_id = saved["memory_id"]
+                sql = "SELECT count(*) FROM memory.agent_memory_embedding WHERE memory_id=%s"
+                cursor = await conn.execute(sql, (memory_id,))
+                assert (await cursor.fetchone())[0] == 1
+            finally:
+                await c.close()
+
+            c = await create_container(settings)
+            try:
+                c.application.backend = Backend()
+                model = await talk(c, PARAPHRASE, "pg-read", scope=scope)
+                assert HABIT in model.seen[0][0].content
+                await conn.execute(
+                    "UPDATE memory.patient_health_memory SET state='inactive' WHERE memory_id=%s",
+                    (memory_id,),
+                )
+                model = await talk(c, PARAPHRASE, "pg-hidden", scope=scope)
+                assert HABIT not in model.seen[0][0].content
+            finally:
+                await c.close()
+                await conn.execute(
+                    "DELETE FROM memory.patient_health_memory WHERE memory_id=%s", (memory_id,)
+                )
+
+    asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
+
+
+def test_health_history_projection_preserves_m1_and_capped_context():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            items = [f"我每周散步{n}次" for n in range(1, 5)]
+            for i, text in enumerate(items):
+                activate(c, [save(text), AIMessage("已记录。")])
+                run = await c.application.execute(request(text, str(i), scope=S, conversation="c"))
+                assert run.record.status == "succeeded"
+                history = await c.repository.conversation(run.context.scope.thread_id("c"))
+                assert (
+                    history.turns[-1]["user"] == text
+                    and history.turns[-1]["assistant"] == "已记录。"
+                )
+                assert HEALTH_TOOL not in str(history.agent_messages)
+            model = await talk(c, "运动习惯怎么样？", "limit")
+            prompt = model.seen[0][0].content
+            assert items[0] not in prompt
+            assert all(text in prompt for text in items[1:])
+            assert "<patient_health_memory>" in prompt
+
+    asyncio.run(check())
+
+
+def test_unavailable_vector_index_runs_topics_without_an_embedding_request(monkeypatch):
+    from meta_agent.memory.health_store import InMemoryHealthRepository
+
+    async def unavailable(self):
+        raise RuntimeError("test vector unavailable")
+
+    monkeypatch.setattr(InMemoryHealthRepository, "vector_ready", unavailable)
+
+    async def check():
+        async with runtime(**VECTORS) as (c, _):
+            assert c.patient_memory.health.embedding is None
+            assert receipt(await talk(c, HABIT, "write", save(HABIT)))["status"] == "success"
+            model = await talk(c, "我平时怎么锻炼？", "read")
+            assert HABIT in model.seen[0][0].content
+
+    asyncio.run(check())
+
+
+def test_health_authorization_is_independent_of_preference_whitelist():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            scope = replace(S, allowed_tools=frozenset({HEALTH_TOOL, "get_patient_profile"}))
+            model = await talk(c, HABIT, "health-only", save(HABIT), scope=scope)
+            assert HEALTH_TOOL in model.seen_tools[0] and TOOL_NAME not in model.seen_tools[0]
+            assert receipt(model)["status"] == "success"
+            assert "<patient_response_preferences>" not in model.seen[0][0].content
+
+    asyncio.run(check())
