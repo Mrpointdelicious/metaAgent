@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -17,6 +18,8 @@ from meta_agent.application.conversations import (
     consultation_inputs,
     public_inputs,
 )
+from meta_agent.archive.http import accepted_evidence, backend_calls
+from meta_agent.archive.trace import admission, capture, span
 from meta_agent.config import Settings
 from meta_agent.context.budget import LLMBudget
 from meta_agent.contracts import (
@@ -53,6 +56,9 @@ class ApplicationRequest:
     raw_inputs: dict[str, Any] = field(default_factory=dict)
     client: Any = None
     protocol: str = "native"
+    response_mode: str = "none"
+    response_format: str = "native"
+    observer: Any = None
 
 
 @dataclass(slots=True)
@@ -99,12 +105,14 @@ class ApplicationService:
         tool_limiter: asyncio.Semaphore,
         composer: ResponseComposer | None = None,
         agent_runtime: Any = None,
+        archive=None,
     ) -> None:
         self.settings, self.planner, self.compiler = settings, planner, compiler
         self.scheduler, self.repository, self.backend = scheduler, repository, backend
         self.tool_limiter = tool_limiter
         self.composer = composer or ResponseComposer()
         self.agent_runtime = agent_runtime
+        self.archive = archive
         self.request_limiter = asyncio.Semaphore(settings.max_concurrent_requests)
         self.locks = ThreadLockRegistry()
         self.active: dict[str, ApplicationRun] = {}
@@ -116,6 +124,8 @@ class ApplicationService:
 
     async def start(self, request: ApplicationRequest) -> ApplicationRun:
         started = time.monotonic()
+        origin = request.observer.started if request.observer else time.monotonic_ns()
+        waits = request.observer.waits if request.observer else {}
         if self.runtime_guard:
             await self.runtime_guard()
         if request.client:
@@ -170,7 +180,9 @@ class ApplicationService:
                 },
             }
         )
+        before_lock = time.monotonic_ns()
         async with self.locks.hold("request:" + fingerprint([scope, request.request_id])):
+            waits["request_lock_wait"] = (before_lock, time.monotonic_ns())
             existing = await self.repository.request_run(scope, request.request_id)
             if existing:
                 if not self._readable_run(existing):
@@ -181,7 +193,9 @@ class ApplicationService:
                 return ApplicationRun(
                     existing, EventEmitter(existing, self.repository), reused=True
                 )
+            before_select = time.monotonic_ns()
             binding, selected_scope = await self.conversations.select(request)
+            waits["session_select"] = (before_select, time.monotonic_ns())
             request = replace(
                 request, scope=selected_scope, conversation_id=binding.conversation_id
             )
@@ -199,10 +213,30 @@ class ApplicationService:
                     "branch": selected_scope.agent_kind,
                 },
             )
+            if self.archive:
+                try:
+                    record.archive_meta = self.archive.metadata(request, record, binding)
+                except Exception as exc:
+                    logger.error(
+                        "archive binding failed run_id=%s error_type=%s",
+                        record.run_id,
+                        type(exc).__name__,
+                    )
             await self.repository.save_run(record)
             await self.repository.map_request(record)
             emitter = EventEmitter(record, self.repository)
             await emitter.emit("accepted", {"text": "收到，我来处理。"})
+            if self.archive and record.archive_meta:
+                try:
+                    emitter.trace = self.archive.accept(request, record, origin, waits)
+                    if emitter.trace:
+                        emitter.trace.capture("event.emitted", event=record.events[0])
+                except Exception as exc:
+                    logger.error(
+                        "archive observer unavailable run_id=%s error_type=%s",
+                        record.run_id,
+                        type(exc).__name__,
+                    )
             ctx = RunContext(
                 query=request.query,
                 scope=request.scope,
@@ -308,23 +342,38 @@ class ApplicationService:
                     raise
 
     async def _run(self, ctx: RunContext) -> None:
+        trace = ctx.emitter.trace
+        with trace.bind() if trace else nullcontext():
+            try:
+                await self._run_inner(ctx)
+            finally:
+                if trace:
+                    trace.close_run()
+
+    async def _run_inner(self, ctx: RunContext) -> None:
         thread = ctx.scope.thread_id(ctx.record.conversation_id)
         saving = False
         try:
             async with asyncio.timeout(ctx.remaining):
-                async with self.request_limiter, self.locks.hold("conversation:" + thread):
+                async with (
+                    admission(self.request_limiter, "request_queue"),
+                    admission(self.locks.hold("conversation:" + thread), "conversation_lock_wait"),
+                ):
                     if ctx.scope.resource_grant and not ctx.scope.resource_grant.valid_for(
                         ctx.scope
                     ):
                         raise DomainError(
                             "resource_denied", "本轮业务授权已失效。", outcome="unsupported"
                         )
-                    ctx.memory, expected = await self.conversations.load_context(
-                        ctx.scope, ctx.record.conversation_id
-                    )
-                    await self._dispatch(ctx)
+                    with span("context", "load_context"):
+                        ctx.memory, expected = await self.conversations.load_context(
+                            ctx.scope, ctx.record.conversation_id
+                        )
+                    with span("workflow", ctx.scope.agent_kind):
+                        await self._dispatch(ctx)
                     saving = True
-                    await self._save_memory(ctx, expected)
+                    with span("history", "save_turn"):
+                        await self._save_memory(ctx, expected)
                     saving = False
         except asyncio.CancelledError:
             ctx.interrupted = True
@@ -393,6 +442,7 @@ class ApplicationService:
     async def _history_save_failed(self, ctx: RunContext) -> None:
         # 业务目标可能已成功，不能用目标聚合结果覆盖持久化故障，也不能重跑业务。
         ctx.record.status = "failed"
+        capture("history.commit", history_state="unknown", turn_id=ctx.record.run_id)
         logger.error(
             "chat history save not confirmed",
             extra={"run_id": ctx.record.run_id, "event_type": "chat_history_save_failed"},
@@ -409,6 +459,15 @@ class ApplicationService:
     async def _dispatch(self, ctx: RunContext) -> None:
         """按客户端档案或 inputs 路由到对应分支；功能令牌不按角色 flows 白名单拦截。"""
         branch = ctx.scope.agent_kind
+        capture(
+            "decision",
+            origin="rule",
+            decision_kind="workflow",
+            rule_id="bound_scope",
+            candidates=[branch] if ctx.scope.client_flow else list(ctx.profile.flows),
+            selected=[branch],
+            orchestration_mode=ctx.settings.orchestration_mode,
+        )
         flow = self.flows.get(branch)
         if flow is None:  # 装配缺失时的最后保护，正常不会发生。
             raise DomainError(
@@ -419,6 +478,17 @@ class ApplicationService:
         await flow.execute(ctx)
 
     async def _enrich_patient_brief(self, ctx: RunContext) -> None:
+        if ctx.scope.has_patient and ctx.settings.multisource_patient_context_enabled:
+            with backend_calls(), span("prefetch", "patient_brief"):
+                capture(
+                    "decision",
+                    origin="prefetch",
+                    decision_kind="patient_brief",
+                    selected=["get_multisource_patient_context"],
+                )
+                await self._load_patient_brief(ctx)
+
+    async def _load_patient_brief(self, ctx: RunContext) -> None:
         """链首身份识别：患者场景装填基本档案到上下文，失败仅降级不阻断。
 
         只有可信注入的 patient_id 存在时才发起；后端接口不可用或预算耗尽
@@ -457,6 +527,7 @@ class ApplicationService:
                     body,
                     body["contract_version"],
                 )
+                accepted_evidence(evidence)
                 brief = replace(
                     brief,
                     evidence_id=evidence.evidence_id,
@@ -484,6 +555,13 @@ class ApplicationService:
             )
         )
         ctx.record.decision = decision
+        capture(
+            "decision",
+            origin="rule" if ctx.profile.fallback == "institution_query" else "planner",
+            decision_kind="intent",
+            selected=[decision.decision],
+            goals=decision.goals,
+        )
         ctx.goals = {goal.goal_id: goal for goal in decision.goals}
         if decision.decision != "execute":
             ctx.record.status = {
@@ -535,6 +613,7 @@ class ApplicationService:
             excluded=ctx.client.excluded_tools if ctx.client else (),
         )
         ctx.record.plan = ctx.compilation.plan
+        capture("plan.compiled", plan=ctx.record.plan, dispositions=ctx.compilation.dispositions)
         for gid, (outcome, message) in ctx.compilation.dispositions.items():
             ctx.record.goal_statuses[gid] = outcome
             if outcome == "clarification":
@@ -770,7 +849,11 @@ class ApplicationService:
             if not run.finishing and run.context:
                 # 启动前取消时协程没有进入 try/finally。
                 self._settle(run.context, "cancelled", "request_cancelled", "本次请求已取消。")
-                await self._finish(run.context)
+                try:
+                    await self._finish(run.context)
+                finally:
+                    if run.emitter.trace:
+                        run.emitter.trace.close_run()
             if error := run.emitter.terminal_error:
                 raise DomainError(error.payload["code"], error.payload["text"])
             return run.record

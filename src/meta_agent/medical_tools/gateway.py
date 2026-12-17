@@ -10,8 +10,10 @@
 
 from pydantic import ValidationError
 
+from meta_agent.archive.http import backend_calls, business_args, call_ids
+from meta_agent.archive.trace import capture, span
 from meta_agent.config import Settings
-from meta_agent.contracts import HospitalRequest
+from meta_agent.contracts import DomainError, HospitalRequest
 from meta_agent.medical_tools.adapters.ai_webapi import AIWebApiAdapter
 from meta_agent.medical_tools.contracts import ToolAdapter, ToolContext, ToolRequest, ToolResult
 from meta_agent.medical_tools.errors import ToolError
@@ -60,9 +62,48 @@ class MedicalToolGateway:
     async def execute(
         self, name: str, arguments: dict, context: ToolContext | None = None
     ) -> ToolResult:
+        spec = require_enabled(name, self.settings)
+        provider = "ai_webapi" if self.settings.dry_run else spec.provider
+        with span("gateway", name), backend_calls() as ids:
+            try:
+                return await self._execute(name, arguments, context, provider)
+            except DomainError as exc:
+                # Never copy an upstream reason or error body into a pre-validation event.
+                code = (
+                    exc.code
+                    if exc.code
+                    in {
+                        "scope_required",
+                        "space_scope_mismatch",
+                        "client_denied",
+                        "resource_denied",
+                        "invalid_request",
+                        "invalid_contract",
+                        "invalid_json",
+                        "invalid_envelope",
+                        "patient_scope_mismatch",
+                        "patient_scope_changed",
+                        "resource_mismatch",
+                        "transport_error",
+                        "response_too_large",
+                        "tool_not_allowed",
+                    }
+                    else "upstream_error"
+                )
+                capture(
+                    "gateway.rejected",
+                    endpoint=name,
+                    provider=provider,
+                    backend_call_ids=ids,
+                    rejection_code=code,
+                    _state="metadata_only",
+                    _reason="rejected",
+                )
+                raise
+
+    async def _execute(self, name, arguments, context, provider):
         from meta_agent.orchestration.capabilities import require
 
-        spec = require_enabled(name, self.settings)
         if context is None:
             raise ToolError("scope_required", "业务调用缺少可信运行上下文。", outcome="unsupported")
         operation = "scene.resolve" if name == "navigate_scene" else name
@@ -82,6 +123,7 @@ class MedicalToolGateway:
             excluded=context.excluded_tools,
             arguments=arguments,
         )
+        original = arguments
         if context.scope.role == "operator" and name == "query_hospital_operations":
             try:
                 query = HospitalRequest.model_validate(arguments)
@@ -91,8 +133,15 @@ class MedicalToolGateway:
                 raise ToolError("resource_denied", "机构名称须先在授权目录中核验。")
             arguments = query.model_dump(exclude_unset=True, exclude_none=True)
             arguments["hospital_id"] = context.scope.resource_grant.hospital_id
-        # 原有 dry_run 仍统一由合成后端处理，不发起业务请求。
-        provider = "ai_webapi" if self.settings.dry_run else spec.provider
+        capture(
+            "gateway.request",
+            endpoint=name,
+            provider=provider,
+            bound_args=business_args(arguments),
+            auth_result="allowed",
+            changed_paths=[k for k in arguments if arguments[k] != original.get(k)],
+            simulated=self.settings.dry_run,
+        )
         result = await self.adapters[provider].execute(ToolRequest(name, arguments), context)
         if context.scope.resource_grant:
             require(
@@ -102,6 +151,16 @@ class MedicalToolGateway:
                 excluded=context.excluded_tools,
                 arguments=arguments,
             )
+        # The domain layer still has to validate target record and contract.
+        capture(
+            "gateway.response",
+            endpoint=name,
+            provider=provider,
+            backend_call_ids=call_ids(),
+            auth_result="allowed",
+            _state="metadata_only",
+            _reason="await_validation",
+        )
         return result
 
     async def post(self, name: str, arguments: dict, context: ToolContext | None = None) -> dict:

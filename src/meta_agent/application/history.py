@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from meta_agent.adapters.chat_content import clinical_text, display_summary, sanitize_history_text
 from meta_agent.application.report_history import REPORT, report_turn
+from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import ConversationState, DomainError, HistoryTurn, fingerprint
 from meta_agent.domains.routing import CLINICAL_BRANCHES
 from meta_agent.events.dify import settled_events
@@ -149,11 +150,27 @@ class OnlineHistory:
         binding = await self._active(scope, cid)
         progress = await self.history.progress(binding.thread)
         expected = progress.last_turn_id
-        if expected is not None:
-            snapshot = await self.repository.context_snapshot(binding.thread)
-            if snapshot and snapshot[1] == expected:
-                return snapshot[0], expected
-        return ConversationState(), expected
+        snapshot = await self.repository.context_snapshot(binding.thread) if expected else None
+        actual = snapshot[1] if snapshot else None
+        state = snapshot[0] if snapshot and actual == expected else ConversationState()
+        capture(
+            "context.loaded",
+            expected=expected,
+            actual=actual,
+            source="m1",
+            cold_start=(
+                "no_history"
+                if not expected
+                else "no_context"
+                if not snapshot
+                else "version_mismatch"
+                if actual != expected
+                else None
+            ),
+            turns=len(state.turns),
+            agent_messages=len(state.agent_messages),
+        )
+        return state, expected
 
     async def save_turn(self, ctx, expected):
         record, scope = ctx.record, ctx.scope
@@ -193,15 +210,32 @@ class OnlineHistory:
             created_at=created_at,
             display=display,
         )
-        saved = await self.history.append(
-            binding,
-            binding.thread,
-            turn,
-            expected_last_turn_id=expected,
-            inputs=record.raw_inputs,
-            name=turn.user,
+        capture(
+            "answer.version",
+            stage="history",
+            projection_kind="observed",
+            text=answer,
+            structured=display,
+            history_text=turn.assistant,
+            turn_id=turn.turn_id,
+        )
+        with span("persistence", "history_append"):
+            saved = await self.history.append(
+                binding,
+                binding.thread,
+                turn,
+                expected_last_turn_id=expected,
+                inputs=record.raw_inputs,
+                name=turn.user,
+            )
+        capture(
+            "history.commit",
+            thread_id=binding.thread,
+            turn_id=saved.turn_id,
+            history_state="committed",
         )
         if (await self.history.progress(binding.thread)).last_turn_id != saved.turn_id:
+            capture("context.save", context_state="superseded", turn_id=saved.turn_id)
             return
         if refs:
             # 私有授权独立过期。不得进入模型输入、展示摘要或长期历史。
@@ -223,6 +257,12 @@ class OnlineHistory:
                 "created_at": saved.created_at,
             }
         )
-        await self.repository.save_conversation(
-            binding.thread, ctx.memory, last_turn_id=saved.turn_id
-        )
+        try:
+            with span("persistence", "context_save"):
+                await self.repository.save_conversation(
+                    binding.thread, ctx.memory, last_turn_id=saved.turn_id
+                )
+        except Exception:
+            capture("context.save", context_state="failed", turn_id=saved.turn_id)
+            raise
+        capture("context.save", context_state="committed", turn_id=saved.turn_id)

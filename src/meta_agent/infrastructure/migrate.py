@@ -27,6 +27,10 @@ async def migrate(settings: Settings) -> None:
         await store.setup()
     async with AsyncConnectionPool(dsn, min_size=1, max_size=1, open=False) as pool:
         await PostgresChatHistoryRepository(pool).setup()
+        if settings.chat_archive_enabled:
+            from meta_agent.archive.store import PostgresArchiveStore
+
+            await PostgresArchiveStore(pool).migrate()
         if settings.patient_memory_enabled:
             await PostgresPreferenceRepository(pool).setup()
 

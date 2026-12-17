@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -25,6 +26,7 @@ from meta_agent.application.report_history import (
     read_history_image,
 )
 from meta_agent.application.service import ApplicationRequest, ApplicationRun
+from meta_agent.archive.transport import frame_origin
 from meta_agent.contracts import DomainError, RunRecord
 from meta_agent.domains.routing import (
     CLINICAL_BRANCHES,
@@ -32,7 +34,7 @@ from meta_agent.domains.routing import (
     route_from_inputs,
 )
 from meta_agent.events.dify import DifyEventAdapter as SettledDifyAdapter
-from meta_agent.events.dify import history_text
+from meta_agent.events.dify import history_text, settled_events
 from meta_agent.events.stream import NativeEventAdapter
 from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import trusted_scope_from_inputs
@@ -76,7 +78,9 @@ async def scope_for(payload: RunAccessRequest, request: Request):
             settings,
             client.excluded_tools,
         )
+        observer = getattr(request.state, "archive_observer", None)
         if scope.patient_identity is not None:
+            start = time.monotonic_ns()
             # 与 5080 老版本一致：v2 凭证走强校验；requesterphone/login_name
             # 经免签通道绑定。解析失败不阻断，患者类工具由 has_patient 门控。
             if scope.identity_context_token:
@@ -89,8 +93,13 @@ async def scope_for(payload: RunAccessRequest, request: Request):
                     scope = await webapi.resolve_patient_identity(scope)
                 except DomainError as exc:
                     scope = replace(scope, identity_note=exc.message or "未找到对应患者。")
+            if observer:
+                observer.waits["identity"] = (start, time.monotonic_ns())
         if "resource_context_token" in inputs:
+            start = time.monotonic_ns()
             scope = await verify_resource(scope, inputs["resource_context_token"], settings)
+            if observer:
+                observer.waits["resource_check"] = (start, time.monotonic_ns())
         return scope
     except DomainError as exc:
         status = (
@@ -137,6 +146,9 @@ async def start_chat(payload: NativeChatRequest, request: Request):
     if len(payload.query) > container.settings.max_query_length:
         raise HTTPException(422, "query 超过本轮长度限制")
     scope = await scope_for(payload, request)
+    observer = getattr(getattr(request, "state", None), "archive_observer", None)
+    if observer:
+        observer.waits["auth"] = (observer.started, time.monotonic_ns())
     conversation = payload.conversation_id
     try:
         run = await container.application.start(
@@ -148,6 +160,9 @@ async def start_chat(payload: NativeChatRequest, request: Request):
                 raw_inputs=dict(payload.inputs),
                 client=getattr(getattr(request, "state", None), "client", None),
                 protocol="dify" if isinstance(payload, DifyChatRequest) else "native",
+                observer=observer,
+                response_mode=payload.response_mode if observer else "none",
+                response_format="legacy" if isinstance(payload, DifyChatRequest) else "native",
             )
         )
     except DomainError as exc:
@@ -240,6 +255,8 @@ async def dify_chat(payload: DifyChatRequest, request: Request):
     commands = [e.payload["command_code"] for e in run.record.events if e.type == "action_ready"]
     if commands and not run.record.interruption:
         body["answer"] = "".join(commands) + body["answer"]
+    if run.emitter.trace:
+        frame_origin(request, *settled_events(run.record)[0].values())
     return JSONResponse(body)
 
 
@@ -277,11 +294,14 @@ async def stream_dify(run: ApplicationRun, request: Request):
             if incremental:
                 frame = adapter.encode(event)
                 if frame:
+                    frame_origin(request, event)
                     yield frame
                 await run.emitter.mark_dispatched(event)
         if not incremental:
             settled = SettledDifyAdapter()
             for frame in settled.frames(run.record):
+                if run.emitter.trace and frame["event"] == "message":
+                    frame_origin(request, *settled_events(run.record)[0].values())
                 yield settled.encode(frame)
     finally:
         if not exhausted:
@@ -308,6 +328,7 @@ async def stream(run: ApplicationRun, request: Request):
             if event is None:
                 exhausted = True
                 break
+            frame_origin(request, event)
             yield adapter.encode(event)
             await run.emitter.mark_dispatched(event)
     finally:

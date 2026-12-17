@@ -152,6 +152,9 @@ class Settings(BaseSettings):
     # owner_key（租户 + user + role + 应用令牌）匹配，不跨用户/角色/应用。
     history_scope_relaxed: bool = False
     patient_history_restricted: bool = True
+    chat_archive_enabled: bool = False
+    chat_archive_queue_mb: int = Field(default=128, ge=1, le=4096)
+    chat_archive_code_revision: str = Field(default="", max_length=64)
     ai_webapi_timeout_seconds: float = Field(default=45.0, gt=0, le=300)
     dry_run: bool = True
     orchestration_mode: Literal["agent", "legacy"] = "agent"

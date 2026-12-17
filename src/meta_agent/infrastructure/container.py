@@ -180,7 +180,26 @@ async def create_container(settings: Settings) -> ServiceContainer:
                     }
                 )
             )
+        archive = None
+        if settings.chat_archive_enabled:
+            from meta_agent.archive.store import (
+                MemoryArchiveStore,
+                PostgresArchiveStore,
+                archive_pool,
+            )
+            from meta_agent.archive.writer import ArchiveWriter
+
+            if persistence == "postgres":
+                pool = await stack.enter_async_context(archive_pool(dsn))
+                archive_store = PostgresArchiveStore(pool)
+                if settings.auto_setup_persistence:
+                    await archive_store.migrate()
+            else:
+                archive_store = MemoryArchiveStore()
+            archive = ArchiveWriter(archive_store, settings, repository, history)
+            stack.push_async_callback(archive.close)
         application = ApplicationService(
+            archive=archive,
             settings=settings,
             planner=ConservativePlanner() if agent_runtime else create_task_planner(settings),
             compiler=PlanCompiler(settings),
@@ -224,6 +243,8 @@ async def create_container(settings: Settings) -> ServiceContainer:
 
             application.runtime_guard = guard
         await application.recover_interrupted_runs()
+        if archive:
+            archive.start()
         await repository.cleanup()
         container.cleanup_task = asyncio.create_task(
             cleanup_loop(container), name="metaagent:ttl-cleanup"

@@ -15,6 +15,8 @@ import re
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.http import accepted_evidence, collect_backend_calls
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError, TaskResult, TaskSpec, fingerprint
 from meta_agent.domains.facts import FactBuilder
 from meta_agent.domains.scene import numeric_envelope
@@ -99,6 +101,7 @@ class DoctorAdapter:
             },
         )
 
+    @collect_backend_calls
     async def execute(self, task: TaskSpec, args: dict[str, Any], ctx: RunContext) -> TaskResult:
         require_for_run(ctx, "doctors.search")
         del args
@@ -108,6 +111,14 @@ class DoctorAdapter:
             await ctx.repository.evidence(ctx.scope.scope_hash, cached["evidence_id"])
             if cached
             else None
+        )
+        cache_hit = evidence is not None
+        capture(
+            "cache.lookup",
+            cache_layer="doctors.evidence",
+            hit=cache_hit,
+            evidence_id=evidence.evidence_id if evidence else None,
+            stale_reason="missing_evidence" if cached and evidence is None else None,
         )
         if evidence is None:
             # 房间外挂号只认 spaceId（/api/users 严格按空间过滤），不传 inviterPhone：
@@ -132,6 +143,7 @@ class DoctorAdapter:
         count = data.get("count")
         if type(count) is not int or count < 0 or not isinstance(data.get("doctorNames"), str):
             raise DomainError("invalid_doctor_result", "医生名单返回格式无效。")
+        accepted_evidence(evidence, cache_hit=cache_hit, scoped=True)
         builder = FactBuilder(evidence)
         builder.add("/data/count", "doctor_count", "当前在线医生数", required=True)
         if count > 0:
@@ -161,7 +173,7 @@ class DoctorAdapter:
         outputs: dict[str, Any] = {
             "has_results": count > 0,
             "no_results": count == 0,
-            "cache_hit": evidence is not None and cached is not None,
+            "cache_hit": cache_hit,
         }
         if command:
             outputs.update(command=command, action_id=action_id)

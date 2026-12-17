@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.http import accepted_evidence
 from meta_agent.contracts import DomainError, StrictModel, TaskResult, TaskSpec
 from meta_agent.domains.facts import FactBuilder
 from meta_agent.roles import Role
@@ -139,6 +140,7 @@ class KnowledgeAdapter:
             {"snippets": snippets},
             "approved-corpus-v1",
         )
+        accepted_evidence(evidence, scoped=True)
         builder = FactBuilder(evidence)
         for index, snippet in enumerate(snippets):
             view = builder.add(

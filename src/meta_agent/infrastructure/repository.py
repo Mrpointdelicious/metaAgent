@@ -11,6 +11,8 @@ from langgraph.store.base import BaseStore
 from pydantic import Field
 
 from meta_agent.adapters.chat_content import strip_signed_report_urls
+from meta_agent.archive.http import call_ids
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.contracts import (
     ConversationState,
@@ -174,6 +176,15 @@ class Repository:
             evidence.evidence_id,
             evidence.model_dump(mode="json"),
             self.settings.evidence_ttl_seconds,
+        )
+        capture(
+            "evidence.stored",
+            evidence_id=evidence.evidence_id,
+            source_version=evidence.source_version,
+            tool=tool,
+            backend_call_ids=call_ids(),
+            _state="metadata_only",
+            _reason="evidence_reference",
         )
         return evidence
 
@@ -349,6 +360,36 @@ class Repository:
                 }
                 value["metrics"] = metrics
             await self.store.aput(self.namespace("runs", scope), key, {**current, "value": value})
+
+    async def archive_run(self, scope, run_id):
+        """Read only a live snapshot. Do not refresh or delete an expired PG entry."""
+        item = await self.get_raw("runs", scope, run_id)
+        if item and item["expires_at"] > utcnow().timestamp():
+            return RunRecord.model_validate(item["value"])
+        return None
+
+    async def archive_runs(self, *, existing=None):
+        """按页检查归档标记，已有清单的运行无需再次反序列化全部模型和工具结果。"""
+        offset = 0
+        while True:
+            rows = await self.store.asearch(
+                (self.ROOT, "runs"),
+                filter={"expires_at": {"$gt": utcnow().timestamp()}},
+                limit=50,
+                offset=offset,
+            )
+            candidates = [item for item in rows if item.value["value"].get("archive_meta")]
+            present = (
+                await existing([item.key for item in candidates])
+                if existing and candidates
+                else set()
+            )
+            for item in candidates:
+                if item.key not in present:
+                    yield RunRecord.model_validate(item.value["value"])
+            if len(rows) < 50:
+                return
+            offset += len(rows)
 
     async def unfinished_runs(self) -> list[tuple[str, str]]:
         """先收集未完成运行的键，再恢复。避免更新改变分页顺序。"""

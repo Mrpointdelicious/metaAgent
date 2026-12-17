@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text
 from meta_agent.agent.tools import invoke_tool
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.domains.business_routing import classify_business_query
 from meta_agent.flows.fixed_task import FixedTaskFlow
@@ -177,7 +179,9 @@ async def run_knowledge(ctx: RunContext, model: Any) -> str:
         prompt = build_product_prompt(query, kb_context, use_knowledge)
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_consultation_knowledge",
         prompt,
         config={
             "tags": ["ai_consultation", "knowledge"],
@@ -230,6 +234,13 @@ class Flow(FixedTaskFlow):
                 intent = classify_intent(ctx.query, conversation_history=conversation_history)
 
         name = str(intent.get("intent") or "qa")
+        capture(
+            "decision",
+            decision_kind="consultation_intent",
+            origin="model" if intent_source == "llm" else "rule",
+            rule_id=intent_source,
+            selected=[name],
+        )
         ctx.record.metrics["consultation_intent"] = name
         ctx.record.metrics["consultation_intent_source"] = intent_source
         ctx.record.metrics["consultation_intent_confidence"] = str(

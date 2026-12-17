@@ -32,6 +32,8 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import (
@@ -169,7 +171,9 @@ async def _initial_assessment(ctx: RunContext, model: Any) -> str:
         )
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_realtime_analysis_initial",
         build_initial_prompt(medical_body, template_body, visit_body),
         config={
             "tags": ["ai_realtime_analysis", "initial_assessment"],
@@ -196,7 +200,9 @@ async def _dialogue_analysis(ctx: RunContext, query: str, model: Any) -> str:
 
     patient_context = ctx.memory.get_variable("patient_context") or ""
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_realtime_analysis_dialogue",
         build_dialogue_prompt(query, patient_context),
         config={
             "tags": ["ai_realtime_analysis", "dialogue_analysis"],
@@ -214,7 +220,15 @@ async def _dialogue_analysis(ctx: RunContext, query: str, model: Any) -> str:
 
 async def run_analysis(ctx: RunContext, query: str, model: Any) -> str:
     """双模式入口：返回 analysis_record 事件的 JSON 字符串（对齐 Dify answer）。"""
-    if is_initial_assessment(query):
+    initial = is_initial_assessment(query)
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="realtime_analysis_mode",
+        selected=["initial" if initial else "dialogue"],
+        rule_id="is_initial_assessment",
+    )
+    if initial:
         text = await _initial_assessment(ctx, model)
     else:
         text = await _dialogue_analysis(ctx, extract_dialogue_text(query), model)

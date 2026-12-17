@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage, messages_to_dict
 
+from meta_agent.archive.trace import active, capture
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.roles.prompts import SYSTEM_PROMPT
 
@@ -110,17 +111,35 @@ def turn_groups(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
 
 
 def bounded_history(messages: list[BaseMessage], budget: int) -> list[BaseMessage]:
-    groups = turn_groups(messages)[-6:]
+    all_groups = turn_groups(messages)
+    groups = all_groups[-6:]
     while (
         len(groups) > 1
         and estimate_tokens(messages_to_dict([m for g in groups for m in g])) > budget
     ):
         groups.pop(0)
-    return [m for group in groups for m in group]
+    result = [m for group in groups for m in group]
+    if active() and len(messages) > len(result):
+        capture(
+            "transform",
+            stage="bounded_history",
+            before_count=len(messages),
+            after_count=len(result),
+            token_budget=budget,
+            dropped_groups=[
+                {
+                    "index": i,
+                    "count": len(g),
+                    "reason": "max_turns" if i < len(all_groups) - 6 else "token_budget",
+                }
+                for i, g in enumerate(all_groups[: len(all_groups) - len(groups)])
+            ],
+        )
+    return result
 
 
 async def fresh_history(messages: list[BaseMessage], ctx) -> list[BaseMessage]:
-    for message in messages:
+    for index, message in enumerate(messages):
         if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
             continue
         try:
@@ -134,6 +153,13 @@ async def fresh_history(messages: list[BaseMessage], ctx) -> list[BaseMessage]:
         ):
             # Publication or qualification can change before the next conversational turn.
             # A live Store TTL is not proof that the source remains published.
+            capture(
+                "transform",
+                stage="history_replacement",
+                index=index,
+                evidence_id=payload.get("evidence_id"),
+                reason="publication_recheck",
+            )
             message.content = json.dumps(
                 {
                     "tool_name": "search_knowledge",
@@ -145,6 +171,13 @@ async def fresh_history(messages: list[BaseMessage], ctx) -> list[BaseMessage]:
             continue
         eid = payload.get("evidence_id") if isinstance(payload, dict) else None
         if eid and await ctx.repository.evidence(ctx.scope.scope_hash, eid) is None:
+            capture(
+                "transform",
+                stage="history_replacement",
+                index=index,
+                evidence_id=eid,
+                reason="expired",
+            )
             message.content = json.dumps(
                 {
                     "tool_name": payload.get("tool_name"),

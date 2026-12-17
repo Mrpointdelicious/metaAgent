@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from meta_agent.api.routes import router
+from meta_agent.archive.transport import TransportMiddleware
 from meta_agent.config import Settings, get_settings
 from meta_agent.infrastructure.container import create_container
 from meta_agent.observability.logging import configure_logging
@@ -52,6 +53,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    if resolved_settings.chat_archive_enabled:
+        application.add_middleware(TransportMiddleware)
     application.include_router(router)
     return application
 

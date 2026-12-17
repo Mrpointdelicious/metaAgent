@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.model import answer_version
+from meta_agent.archive.trace import capture, span
 from meta_agent.observability.trace import CURRENT_RUN_ID
 from meta_agent.orchestration.capabilities import require_for_run
 from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES
@@ -53,9 +55,18 @@ class FixedTaskFlow:
         run_id_token = CURRENT_RUN_ID.set(ctx.record.run_id)
         try:
             operation = FIXED_CLINICAL_CAPABILITIES[self.branch]
+            capture(
+                "decision",
+                origin="rule",
+                decision_kind="fixed_clinical_handler",
+                selected=[self.branch],
+                rule_id=operation,
+            )
             require_for_run(ctx, operation)
-            text = await self._pipeline(ctx, model)
+            with span("orchestration", self.branch):
+                text = await self._pipeline(ctx, model)
             require_for_run(ctx, operation)
+            answer_version("clinical_projection", text, goal_id=goal)
             ctx.record.goal_statuses[goal] = "succeeded"
             ctx.record.metrics[self.metrics_key] = True
             logger.info(

@@ -20,6 +20,10 @@
 - 运行结果以已保存的 `completed` 事件为准。在幂等窗口内（默认 30 分钟），若记录已保存但进程在确认完成前退出，重试返回中断，保留记录，不重跑业务工具。
 - 默认 `META_AGENT__PATIENT_HISTORY_RESTRICTED=true`。患者可以继续当前会话，不能自行列出历史、查询旧消息或打开历史页面。授权回看使用原有接口，并校验接入方、租户、用户、角色、空间和业务授权。
 
+## M2 运行归档（可选）
+
+M2 将普通聊天和六个问诊分支的排查记录异步写入 PostgreSQL 的 `archive` schema。默认关闭。在线恢复仅依据 M1 的完成事件，归档不参与模型上下文、患者记忆或历史查询。详见[启用、复盘与每 14 天手动迁出](docs/m2-postgres.md)和[三张表的 DDL](src/meta_agent/archive/schema.sql)。
+
 ## 单 Agent 与三层患者工具（2026-10）
 
 默认 `ORCHESTRATION_MODE=agent` 使用 LangChain `create_agent` 创建的 LangGraph。

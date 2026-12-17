@@ -18,6 +18,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text
+from meta_agent.archive.model import invoke_traced_model
 
 from .intents import emit
 
@@ -92,7 +93,9 @@ async def classify_intent_llm(
     )
     try:
         await ctx.llm_budget.take()
-        response = await model.ainvoke(
+        response = await invoke_traced_model(
+            model,
+            "ai_consultation_intent",
             prompt,
             config={
                 "tags": ["ai_consultation", "intent"],

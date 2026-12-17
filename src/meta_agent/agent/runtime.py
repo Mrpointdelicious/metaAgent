@@ -23,6 +23,14 @@ from meta_agent.agent.tools import (
     tool_allowed,
 )
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import (
+    answer_version,
+    graph_trace,
+    invoke_agent_model,
+    tool_receipt,
+    tool_trace,
+)
+from meta_agent.archive.trace import active, capture, span
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
@@ -37,11 +45,23 @@ from meta_agent.memory.service import build_memory_tool, tool_result
 logger = logging.getLogger(__name__)
 
 
+async def _invoke_rule_tool(ctx, name, args, *, origin):
+    with tool_trace(name, args, origin=origin):
+        return await invoke_tool(ctx, name, args)
+
+
 class RoleContextMiddleware(AgentMiddleware):
     def __init__(self, memory_service=None):
         self.memory_service = memory_service
 
     async def awrap_tool_call(self, request, handler):
+        call = request.tool_call
+        with tool_trace(call["name"], call.get("args"), origin="model", call_id=call.get("id")):
+            result = await self._execute_tool(request, handler)
+            tool_receipt(result)
+            return result
+
+    async def _execute_tool(self, request, handler):
         ctx = request.runtime.context
         if request.tool_call["name"] == MEMORY_TOOL_NAME:
             if self.memory_service is None or not tool_allowed(ctx, MEMORY_TOOL_NAME):
@@ -59,7 +79,11 @@ class RoleContextMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         ctx = request.runtime.context
-        await ctx.llm_budget.take()
+        try:
+            await ctx.llm_budget.take()
+        except DomainError as exc:
+            capture("decision", origin="rule", decision_kind="budget_denied", rule_id=exc.code)
+            raise
         tools = available_tools(ctx, request.tools)
         profile = ctx.profile
         route = classify_business_query(ctx.query)
@@ -72,7 +96,11 @@ class RoleContextMiddleware(AgentMiddleware):
         if route.scene:
             # A preview can never satisfy an explicit request to execute an action.
             tools = [tool for tool in tools if tool.name != "resolve_scene_instruction"]
-        base_prompt, messages = await model_context(ctx, request.messages, self.memory_service)
+        private_blocks = []
+        with span("context", "agent_context"):
+            base_prompt, messages = await model_context(
+                ctx, request.messages, self.memory_service, private_blocks=private_blocks
+            )
         prompt = base_prompt + f"\n当前时间：{utcnow().isoformat()}。"
         knowledge_tool = next((t.name for t in tools if t.name == "search_knowledge"), None)
         if is_navigation_question(ctx.query) and knowledge_tool:
@@ -152,13 +180,71 @@ class RoleContextMiddleware(AgentMiddleware):
                 ],
             }
         )
+        context_seq = None
+        if active():
+            selected = [t.name for t in tools]
+            candidates = [t.name for t in request.tools]
+            capture(
+                "decision",
+                origin="rule",
+                decision_kind="available_tools",
+                rule_id="role_access_and_budget",
+                candidates=candidates,
+                selected=selected,
+                excluded=[n for n in candidates if n not in selected],
+                route_hint=route_hint,
+                budget_calls=ctx.llm_budget.calls,
+                max_model_calls=ctx.llm_budget.maximum,
+                tool_calls=ctx.tool_calls,
+                max_tool_calls=ctx.settings.max_tool_calls,
+                client_exclusions=list(getattr(getattr(ctx, "client", None), "excluded_tools", ())),
+            )
+            context_seq = capture(
+                "context.built",
+                before_count=len(request.messages),
+                after_count=len(messages),
+                turn_start_index=next(
+                    (
+                        i
+                        for i in range(len(messages) - 1, -1, -1)
+                        if isinstance(messages[i], HumanMessage)
+                    ),
+                    None,
+                ),
+                token_budget=ctx.settings.model_context_tokens,
+                estimated_tokens=token_estimate,
+                prompt_version=ctx.record.metrics.get("profile_version"),
+                source_blocks=[
+                    {"kind": "system", "included": True},
+                    {"kind": "dynamic_memory", "included": bool(private_blocks)},
+                    {
+                        "kind": "patient_profile",
+                        "included": bool(ctx.record.metrics.get("patient_profile_context")),
+                    },
+                    {"kind": "position", "included": bool(ctx.scope.position)},
+                    {"kind": "routing", "included": bool(route_hint)},
+                ],
+            )
         if token_estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens:
+            capture(
+                "decision",
+                origin="rule",
+                decision_kind="budget_denied",
+                rule_id="agent_context_overflow",
+                estimated_tokens=token_estimate,
+            )
             raise DomainError(
                 "agent_context_overflow", "本轮上下文过大，请缩小查询范围。", outcome="unavailable"
             )
         ctx.record.metrics.setdefault("agent_context_estimated_tokens", []).append(token_estimate)
-        response = await handler(
-            request.override(system_prompt=prompt, messages=messages, tools=tools)
+        response = await invoke_agent_model(
+            request.override(system_prompt=prompt, messages=messages, tools=tools),
+            handler,
+            prompt,
+            messages,
+            tools,
+            private_blocks,
+            context_seq,
         )
         for message in response.result:
             if isinstance(message, AIMessage):
@@ -283,21 +369,27 @@ class SingleAgentRuntime:
             previous_prompt = ctx.system_prompt
             ctx.system_prompt = system_prompt
             try:
-                messages = await fresh_history(messages_from_dict(ctx.memory.agent_messages), ctx)
+                with span("context", "fresh_history"):
+                    messages = await fresh_history(
+                        messages_from_dict(ctx.memory.agent_messages), ctx
+                    )
                 if enrich_profile and ctx.scope.has_patient:
-                    profile = await invoke_tool(ctx, "get_patient_profile", {})
+                    profile = await _invoke_rule_tool(
+                        ctx, "get_patient_profile", {}, origin="prefetch"
+                    )
                     ctx.record.metrics["patient_profile_context"] = profile
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"
                 await ctx.emitter.emit("progress", {"stage": "agent", "text": stage_text})
-                result = await graph.ainvoke(
-                    {"messages": messages},
-                    config={
-                        "configurable": {"thread_id": ctx.record.run_id},
-                        "recursion_limit": ctx.settings.agent_max_model_calls * 3 + 5,
-                    },
-                    context=ctx,
-                )
+                with span("orchestration", goal_id), graph_trace(len(messages) - 1) as graph_run:
+                    result = await graph.ainvoke(
+                        {"messages": messages},
+                        config={
+                            "configurable": {"thread_id": ctx.record.run_id},
+                            "recursion_limit": ctx.settings.agent_max_model_calls * 3 + 5,
+                        },
+                        context=ctx,
+                    )
             finally:
                 ctx.system_prompt = previous_prompt
             history = result["messages"]
@@ -316,10 +408,21 @@ class SingleAgentRuntime:
                 )
             if not isinstance(answer, str) or not answer.strip():
                 raise DomainError("agent_no_answer", "本轮未形成回答，请重新提问。")
+            answer_version(
+                "extracted",
+                answer,
+                goal_id=goal_id,
+                input_refs=[graph_run.final_ref] if graph_run and graph_run.final_ref else [],
+            )
             answer = model_text(answer)
+            answer_version("model_text", answer, goal_id=goal_id)
+            before_report = answer
             answer = await self._ensure_assessment_report(ctx, answer)
+            if before_report != answer:
+                answer_version("assessment_report", answer, goal_id=goal_id)
             if scene_fallback:
                 answer = await self._deliver_scene_action(ctx, answer)
+                answer_version("scene_fallback", answer, goal_id=goal_id)
             processor = ctx.answer_post_processor
             if processor is not None:
                 processed = processor(answer, ctx)
@@ -328,6 +431,7 @@ class SingleAgentRuntime:
                 if not isinstance(processed, str) or not processed.strip():
                     raise DomainError("agent_no_answer", "回答后处理结果为空，请检查后处理逻辑。")
                 answer = processed
+                answer_version("answer_post_processor", answer, goal_id=goal_id)
             if emit_answer:
                 await ctx.emitter.emit(
                     "answer_part",
@@ -395,7 +499,7 @@ class SingleAgentRuntime:
         if not tool_allowed(ctx, "navigate_scene"):
             return answer
         try:
-            await invoke_tool(ctx, "navigate_scene", {"target": ctx.query})
+            await _invoke_rule_tool(ctx, "navigate_scene", {"target": ctx.query}, origin="fallback")
         except DomainError as exc:
             logger.info(
                 "scene fallback skipped",
@@ -453,7 +557,19 @@ class SingleAgentRuntime:
             if result.status not in {"succeeded", "partial"} and not result.retryable:
                 return answer
         try:
-            await invoke_tool(ctx, "get_assessment_result_analysis", {"selector": "latest_usable"})
+            capture(
+                "decision",
+                origin="fallback",
+                decision_kind="assessment_report",
+                rule_id="assessment_report_intent_without_artifact",
+                selected=["get_assessment_result_analysis", "generate_assessment_single_report"],
+            )
+            await _invoke_rule_tool(
+                ctx,
+                "get_assessment_result_analysis",
+                {"selector": "latest_usable"},
+                origin="fallback",
+            )
             analysis = next(
                 (
                     r
@@ -467,10 +583,11 @@ class SingleAgentRuntime:
             )
             if not isinstance(ref, str) or not ref:
                 return answer
-            await invoke_tool(
+            await _invoke_rule_tool(
                 ctx,
                 "generate_assessment_single_report",
                 {"selector": "assessment_ref", "assessment_ref": ref},
+                origin="fallback",
             )
             generated = any(
                 r.outputs.get("tool_name") == "generate_assessment_single_report"

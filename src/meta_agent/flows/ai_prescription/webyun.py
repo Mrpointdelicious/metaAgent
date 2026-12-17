@@ -21,7 +21,9 @@ from typing import Any
 import httpx
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
+from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.observability.trace import CURRENT_RUN_ID
 from meta_agent.orchestration.capabilities import require_for_run
 
@@ -83,6 +85,7 @@ async def list_prescriptions(
             url,
             headers={"Authorization": f"Bearer {token}"},
             params={"keyword": keyword},
+            **({"trace_step": "list"} if isinstance(client, ConsultationClient) else {}),
             timeout=15.0,
         )
         response.raise_for_status()
@@ -107,6 +110,7 @@ async def prescription_detail(
             url,
             headers={"Authorization": f"Bearer {token}"},
             params={"Id": str(prescription_id)},
+            **({"trace_step": "detail"} if isinstance(client, ConsultationClient) else {}),
             timeout=15.0,
         )
         response.raise_for_status()
@@ -248,10 +252,29 @@ async def add_prescriptions(
     for payload in payloads:
         try:
             require_for_run(ctx, "clinical.prescription.create")
-            response = await client.post(url, headers=headers, json=payload, timeout=15.0)
+            response = await client.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=15.0,
+                **({"trace_step": "create"} if isinstance(client, ConsultationClient) else {}),
+            )
             response.raise_for_status()
             results.append({"Type": payload["Type"], "body": response.json()})
+            capture(
+                "transform",
+                stage="prescription.create",
+                type_code=payload.get("Type"),
+                result="received",
+            )
         except (httpx.HTTPError, DomainError, ValueError) as exc:
+            capture(
+                "transform",
+                stage="prescription.create",
+                type_code=payload.get("Type"),
+                result="failed",
+                error=type(exc).__name__,
+            )
             _warn("create_failed", type_code=payload.get("Type"), error=type(exc).__name__)
             results.append({"Type": payload["Type"], "error": type(exc).__name__})
     return results

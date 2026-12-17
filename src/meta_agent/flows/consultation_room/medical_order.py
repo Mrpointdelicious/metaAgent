@@ -16,6 +16,8 @@ import logging
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 
 from .client import ConsultationClient
@@ -135,7 +137,9 @@ async def run_medical_order(ctx: RunContext, query: str, model: Any) -> str:
     prompt = _build_prompt(disease, chat_body, query)
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "consultation.order",
         prompt,
         config={
             "tags": ["consultation_room", "medical_order"],
@@ -144,4 +148,6 @@ async def run_medical_order(ctx: RunContext, query: str, model: Any) -> str:
     )
     advice_text = _extract_content(response)
 
-    return parse_medical_order(advice_text)["result"]
+    result = parse_medical_order(advice_text)["result"]
+    capture("transform", stage="order_draft", output=result)
+    return result

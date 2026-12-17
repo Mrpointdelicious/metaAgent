@@ -8,6 +8,7 @@ import json
 import logging
 from typing import Any, Protocol
 
+from meta_agent.archive.trace import RunTrace, span
 from meta_agent.contracts import EventType, OutboundEvent, RunRecord, utcnow
 from meta_agent.infrastructure.repository import Repository
 
@@ -28,6 +29,7 @@ class NativeEventAdapter:
 
 class EventEmitter:
     def __init__(self, record: RunRecord, repository: Repository) -> None:
+        self.trace: RunTrace | None = None
         self.record, self.repository = record, repository
         self.queue: asyncio.Queue[OutboundEvent | None] = asyncio.Queue(maxsize=128)
         self.lock = asyncio.Lock()
@@ -71,21 +73,27 @@ class EventEmitter:
             candidate.metrics.setdefault("event_ready_ms", {})["completed"] = (
                 event.created_at - candidate.created_at
             ).total_seconds() * 1000
-            saved, created = await self.repository.commit_completion(
-                candidate, recovery=interruption is not None
-            )
+            with span("persistence", "terminal_commit"):
+                saved, created = await self.repository.commit_completion(
+                    candidate, recovery=interruption is not None
+                )
             self.record.status = saved.status
             self.record.events = saved.events
             self.record.metrics = saved.metrics
             self.record.action_delivery = saved.action_delivery
             self.record.goal_statuses = saved.goal_statuses
             self.record.results = saved.results
+        if self.trace:
+            self.trace.capture("event.emitted", event=saved.completed)
+            self.trace.terminal(saved)
         if created and interruption is None and not self.closed:
             await self.queue.put(event)
         return saved.completed
 
     async def unconfirmed(self, message: str) -> None:
         # 仅通知本次传输，不把未经确认的运行写成成功或生成第二份完成事件。
+        if self.trace:
+            self.trace.gap("terminal_unconfirmed")
         self.record.status = "running"
         self.terminal_error = self._event(
             "task_failed",
@@ -119,6 +127,23 @@ class EventEmitter:
                 kind, (event.created_at - self.record.created_at).total_seconds() * 1000
             )
             await self.repository.save_run(self.record)
+        if self.trace:
+            self.trace.capture("event.emitted", event=event)
+            if kind in {"answer_part", "clarification"}:
+                self.trace.capture(
+                    "answer.version",
+                    stage="internal",
+                    projection_kind="observed",
+                    event_ids=[event.event_id],
+                    text=payload.get("text"),
+                    revision=payload.get("revision"),
+                    replaces=payload.get("replaces"),
+                    goal_id=goal_id,
+                )
+            if kind == "action_ready":
+                self.trace.delivery(
+                    payload["action_id"], "registered", "delivery_unknown", event.event_id
+                )
         if not self.closed:
             await self.queue.put(event)
         return event
@@ -131,6 +156,8 @@ class EventEmitter:
             if self.closed or self.record.action_delivery.get(action_id) != "delivery_unknown":
                 return
             self.record.action_delivery[action_id] = "dispatched"
+            if self.trace:
+                self.trace.delivery(action_id, "dispatched", "dispatched")
             self.record.metrics.setdefault("action_transport_ms", {})[action_id] = (
                 utcnow() - event.created_at
             ).total_seconds() * 1000
@@ -161,5 +188,7 @@ class EventEmitter:
         async with self.lock:
             for action in self.record.action_delivery:
                 self.record.action_delivery[action] = "delivery_unknown"
+                if self.trace:
+                    self.trace.delivery(action, "disconnect", "delivery_unknown")
             if self.record.action_delivery:
                 await self._save_delivery()

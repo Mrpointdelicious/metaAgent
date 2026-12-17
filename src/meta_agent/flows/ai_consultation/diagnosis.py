@@ -20,6 +20,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text  # noqa: F401
+from meta_agent.archive.http import collect_backend_calls
+from meta_agent.archive.model import invoke_traced_model
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import (
     MEDICAL_INFO_URL,
@@ -177,6 +179,7 @@ def booking_suffix(data: dict[str, Any], triage_text: str) -> str:
     )
 
 
+@collect_backend_calls
 async def run_triage(ctx: RunContext, model: Any) -> str:
     """AI 分诊完整链路，返回下发给前端的文本（[Answer:] 前缀 + 可能的挂号指令）。"""
     if model is None:
@@ -257,7 +260,9 @@ async def run_triage(ctx: RunContext, model: Any) -> str:
         medical_knowledge=medical_context,
     )
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_consultation_triage",
         prompt,
         config={
             "tags": ["ai_consultation", "triage"],

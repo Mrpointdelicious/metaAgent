@@ -6,18 +6,29 @@
 import json
 
 from meta_agent.agent.context import bounded_history, preference_aware_prompt
+from meta_agent.archive.trace import capture, protect
 from meta_agent.memory.context import project_preference_history
 from meta_agent.memory.schemas import memory_enabled
 
 
-async def model_context(ctx, messages, memory_service):
+async def model_context(ctx, messages, memory_service, *, private_blocks=None):
     profile = ctx.profile
     history = bounded_history(messages, ctx.settings.agent_history_tokens)
     prompt = profile.prompt
     if profile.role == "patient":
         prompt = ctx.system_prompt or ctx.settings.agent_system_prompt or prompt
         if memory_service is not None and memory_enabled(ctx):
-            prompt = preference_aware_prompt(prompt) + await memory_service.model_context(ctx)
+            memory = await memory_service.model_context(ctx)
+            if memory and private_blocks is not None:
+                private_blocks.append(memory)
+                protect(memory)
+            capture(
+                "context.memory",
+                included=bool(memory),
+                _state="metadata_only",
+                _reason="patient_preferences",
+            )
+            prompt = preference_aware_prompt(prompt) + memory
         # 不将旧偏好工具调用及回执带入问诊或记忆已禁用的模型输入。
         history = project_preference_history(history)
         patient = ctx.record.metrics.get("patient_profile_context")

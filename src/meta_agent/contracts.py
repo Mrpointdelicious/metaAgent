@@ -497,6 +497,8 @@ class RunRecord(StrictModel):
     # 可信网关传入的原始 inputs（患者身份之外的透传字段，如 doctorId/tenantId/deviceId 等），
     # 供后续业务判断或取数消费；不参与作用域或幂等计算。
     raw_inputs: dict[str, Any] = Field(default_factory=dict)
+    # 仅保留 M2 对账所需的绑定，不把 Trace 正文写入在线状态或患者响应。
+    archive_meta: dict[str, Any] | None = None
 
     @property
     def completed(self) -> OutboundEvent | None:

@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from meta_agent.archive.http import accepted_evidence, collect_backend_calls
+from meta_agent.archive.trace import capture, protect
 from meta_agent.contracts import fingerprint
 from meta_agent.medical_tools.adapters.platform.doctors import (
     build_envelope,
@@ -120,6 +122,7 @@ async def fetch_envelope(
 ) -> dict[str, Any]:
     """取在线医生封套（result / doctorNames / doctorPhones / command / count）。"""
     names, ids, phones = await fetch_doctors(client, ctx.settings, space_id)
+    protect(phones)
     return build_envelope(names, ids, phones)
 
 
@@ -152,6 +155,7 @@ async def deliver_recommendation(
         envelope,
         "numeric-envelope-v1",
     )
+    accepted_evidence(evidence, scoped=True)
     await ctx.emitter.emit(
         "action_ready",
         {
@@ -177,6 +181,7 @@ async def deliver_recommendation(
     return rest.lstrip()
 
 
+@collect_backend_calls
 async def run_booking(ctx: RunContext, query: str, *, named: bool) -> str:
     """挂号分支完整链路，返回下发给前端的文本（[DoctorRecommend:] + [Answer:]）。"""
     space = (
@@ -207,5 +212,13 @@ async def run_booking(ctx: RunContext, query: str, *, named: bool) -> str:
     else:
         status = str(data.get("result") or "")
         answer = plain_booking_answer(data)
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="consultation_booking",
+        rule_id="named" if named else "plain",
+        candidate_count=len(names),
+        selected=[status],
+    )
     ctx.record.metrics["consultation_booking_status"] = status
     return await deliver_recommendation(ctx, answer, envelope)

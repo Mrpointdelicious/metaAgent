@@ -6,6 +6,8 @@
 import httpx
 from jsonschema import Draft202012Validator, ValidationError
 
+from meta_agent.archive.http import accepted_evidence, call_ids, collect_backend_calls
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError, TaskResult
 from meta_agent.domains.facts import FactBuilder
 from meta_agent.integrations.knowledge import (
@@ -18,6 +20,7 @@ from meta_agent.integrations.knowledge import (
 
 
 class RemoteKnowledgeAdapter:
+    @collect_backend_calls
     async def execute(self, task, args, ctx):
         sources = sources_for_scope(ctx.settings.knowledge_sources, ctx.scope)
         if not sources:
@@ -115,6 +118,14 @@ class RemoteKnowledgeAdapter:
             "gaps": result["gaps"],
         }
         if result["status"] == "no_evidence":
+            capture(
+                "transform",
+                stage="knowledge.search",
+                backend_call_ids=call_ids(),
+                result="no_evidence",
+                _state="metadata_only",
+                _reason="no_evidence",
+            )
             return TaskResult(
                 task_id=task.task_id,
                 status="unavailable",
@@ -129,6 +140,7 @@ class RemoteKnowledgeAdapter:
             result,
             "knowledge-search-v1",
         )
+        accepted_evidence(evidence, scoped=True)
         # One generic evidence projection also supports the legacy answer composer.
         builder = FactBuilder(evidence)
         builder.add(
