@@ -14,6 +14,7 @@ from meta_agent.archive.trace import admission, capture, span
 from meta_agent.config import Settings
 from meta_agent.context.budget import LLMBudget
 from meta_agent.contracts import ConversationState, DomainError, Goal, RunRecord
+from meta_agent.domains.patient_basic import PatientBasic
 from meta_agent.domains.patient_identity import PatientBrief
 from meta_agent.events.stream import EventEmitter
 from meta_agent.infrastructure.limiter import PriorityLimiter
@@ -46,6 +47,10 @@ class RunContext:
     tool_calls: int = 0
     scene_invalidated: bool = False
     patient_brief: PatientBrief | None = None
+    # 会话级患者基本信息快照（运行期字段，不进入 metrics/checkpoint 的原始值）。
+    patient_basic: PatientBasic | None = field(default=None, repr=False)
+    patient_basic_scope: str = field(default="", repr=False)
+    profile_prefetch: asyncio.Timeout | None = field(default=None, repr=False)
     compilation: Any = None
     goals: dict[str, Goal] = field(default_factory=dict)
     answer_fingerprints: dict[str, str] = field(default_factory=dict)

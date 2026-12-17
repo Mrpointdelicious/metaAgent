@@ -36,6 +36,11 @@ from meta_agent.agent.schemas import (
     TourReportTrendArgs,
     TourTrendArgs,
 )
+from meta_agent.application.patient_context import (
+    PATIENT_BASIC_KEY,
+    patient_basic_allowed,
+    remember_patient_basic,
+)
 from meta_agent.archive.http import accepted_evidence, backend_calls, collect_backend_calls
 from meta_agent.archive.model import capture_compaction, schema_rejection, tool_trace, validated
 from meta_agent.archive.report import ReportTrace
@@ -54,6 +59,7 @@ from meta_agent.domains.facts import aware_date
 from meta_agent.domains.hospital import HospitalAdapter
 from meta_agent.domains.irego import IReGoWorkflow
 from meta_agent.domains.knowledge import KnowledgeAdapter
+from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.rehab import analysis_record_ref
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
@@ -294,9 +300,17 @@ async def _read(ctx, name, args):
         raise DomainError("patient_required", "当前没有可信患者身份。", outcome="unavailable")
     payload = args
     key = "agent:profile"
+    # 显式刷新、过期快照和失效证据都需要回源。首次预取仍复用有效的工具缓存。
+    refresh = (
+        name == "get_patient_profile"
+        and patient_basic_allowed(ctx)
+        and (
+            ctx.patient_basic is not None or ctx.memory.get_variable(PATIENT_BASIC_KEY) is not None
+        )
+    )
     cached = (
         await ctx.repository.get("cache", ctx.scope.scope_hash, key)
-        if name == "get_patient_profile"
+        if name == "get_patient_profile" and not refresh
         else None
     )
     evidence = (
@@ -459,6 +473,9 @@ async def _invoke_tool(ctx, name, args):
     tid = f"agent_tool_{len(ctx.record.results) + 1}"
     started = time.monotonic()
     result = TaskResult(task_id=tid, outputs={"tool_name": name, "arguments": args})
+    profile_prefetch = ctx.profile_prefetch if name == "get_patient_profile" else None
+    if profile_prefetch:
+        result.outputs["profile_prefetch"] = True
     report = None
     source_seq = None
     # Allocate before awaiting so concurrent tools get distinct audit identifiers.
@@ -559,7 +576,10 @@ async def _invoke_tool(ctx, name, args):
             ctx.artifact_refs.add((artifact["artifact_ref"], artifact["url"]))
         ctx.record.results[tid] = result
     except asyncio.CancelledError:
-        result.status, result.code = "cancelled", "request_cancelled"
+        if profile_prefetch and profile_prefetch.expired():
+            result.status, result.code, result.retryable = "failed", "tool_timeout", True
+        else:
+            result.status, result.code = "cancelled", "request_cancelled"
         raise
     except (DomainError, TimeoutError) as exc:
         result.status = exc.outcome if isinstance(exc, DomainError) else "failed"
@@ -619,10 +639,27 @@ async def _invoke_tool(ctx, name, args):
             },
         )
         await ctx.repository.save_run(ctx.record)
+    if profile_prefetch:
+        # 内部调用先从完整的已核验响应投影，避免受模型工具输出裁剪影响。
+        return body
+    raw_body = body
+    if (
+        name == "get_patient_profile"
+        and result.status in {"succeeded", "partial"}
+        and patient_basic_allowed(ctx)
+    ):
+        # 显式调用与系统提示使用相同的字段白名单，完整响应仅留在原证据链。
+        basic = remember_patient_basic(ctx, from_profile_tool(body))
+        body = {
+            "tool_name": name,
+            "status": body["status"],
+            "evidence_id": basic.evidence_id,
+            "data": {"profile": basic.facts},
+        }
     with span("transform", "compact_result"):
         compact = compact_result(body, ctx.settings.agent_tool_output_tokens)
         if active():
             capture_compaction(
-                tid, body, compact, ctx.settings.agent_tool_output_tokens, source_seq
+                tid, raw_body, compact, ctx.settings.agent_tool_output_tokens, source_seq
             )
     return compact

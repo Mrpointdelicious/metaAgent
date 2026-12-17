@@ -76,13 +76,14 @@ def _without_tools(messages, names):
     return projected
 
 
-def project_preference_history(messages):
-    """Only remove past calls. The current model loop still needs its tool results."""
+def project_preference_history(messages, *, hide_past_profile=False):
+    """只过滤旧轮的调用与回执。当前循环仍需接收工具结果，原始历史保持不变。"""
     current = max(
         (i for i, message in enumerate(messages) if isinstance(message, HumanMessage)),
         default=0,
     )
-    return _without_tools(messages[:current], MEMORY_TOOLS) + messages[current:]
+    hidden = MEMORY_TOOLS | {"get_patient_profile"} if hide_past_profile else MEMORY_TOOLS
+    return _without_tools(messages[:current], hidden) + messages[current:]
 
 
 def without_health_calls(messages):

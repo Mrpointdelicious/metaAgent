@@ -23,6 +23,7 @@ from meta_agent.agent.tools import (
     tool_allowed,
 )
 from meta_agent.application.context import RunContext
+from meta_agent.application.patient_context import ensure_patient_basic, patient_basic_prompt
 from meta_agent.archive.model import (
     answer_version,
     graph_trace,
@@ -35,6 +36,7 @@ from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
 from meta_agent.domains.chat_history import is_chat_history_query
+from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.scene_instruction import (
     is_knowledge_question,
     is_navigation_question,
@@ -50,6 +52,11 @@ logger = logging.getLogger(__name__)
 async def _invoke_rule_tool(ctx, name, args, *, origin):
     with tool_trace(name, args, origin=origin):
         return await invoke_tool(ctx, name, args)
+
+
+async def _fetch_patient_profile(ctx):
+    body = await _invoke_rule_tool(ctx, "get_patient_profile", {}, origin="prefetch")
+    return from_profile_tool(body)
 
 
 class RoleContextMiddleware(AgentMiddleware):
@@ -190,6 +197,14 @@ class RoleContextMiddleware(AgentMiddleware):
                     prompt = prompt.replace(block, "")
                     ctx.health_session.visible.clear()
                     token_estimate = estimate_tokens({**model_input, "prompt": prompt})
+        basic = patient_basic_prompt(ctx)
+        if (
+            basic
+            and token_estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens
+        ):
+            prompt = prompt.replace("\n" + basic, "")
+            basic = ""
+            token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         context_seq = None
         if active():
             selected = [t.name for t in tools]
@@ -229,7 +244,7 @@ class RoleContextMiddleware(AgentMiddleware):
                     {"kind": "dynamic_memory", "included": bool(private_blocks)},
                     {
                         "kind": "patient_profile",
-                        "included": bool(ctx.record.metrics.get("patient_profile_context")),
+                        "included": bool(basic),
                     },
                     {"kind": "position", "included": bool(ctx.scope.position)},
                     {"kind": "routing", "included": bool(route_hint)},
@@ -385,11 +400,14 @@ class SingleAgentRuntime:
                     messages = await fresh_history(
                         messages_from_dict(ctx.memory.agent_messages), ctx
                     )
-                if enrich_profile and ctx.scope.has_patient:
-                    profile = await _invoke_rule_tool(
-                        ctx, "get_patient_profile", {}, origin="prefetch"
-                    )
-                    ctx.record.metrics["patient_profile_context"] = profile
+                ctx.patient_basic_scope = ""
+                if (
+                    enrich_profile
+                    and ctx.scope.has_patient
+                    and tool_allowed(ctx, "get_patient_profile")
+                ):
+                    ctx.patient_basic_scope = ctx.scope.scope_hash
+                    await ensure_patient_basic(ctx, lambda: _fetch_patient_profile(ctx))
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"
                 await ctx.emitter.emit("progress", {"stage": "agent", "text": stage_text})
@@ -404,6 +422,7 @@ class SingleAgentRuntime:
                     )
             finally:
                 ctx.system_prompt = previous_prompt
+                ctx.patient_basic_scope = ""
             history = result["messages"]
             final = next(
                 (m for m in reversed(history) if isinstance(m, AIMessage) and not m.tool_calls),
@@ -464,7 +483,9 @@ class SingleAgentRuntime:
             )
             latest = {}
             for task in ctx.record.results.values():
-                latest[task.outputs.get("tool_name", task.task_id)] = task.status
+                # 档案预取是辅助上下文。快照命中与否不应改变业务终态。
+                if not task.outputs.get("profile_prefetch"):
+                    latest[task.outputs.get("tool_name", task.task_id)] = task.status
             good = any(s in {"succeeded", "partial"} for s in latest.values())
             bad = any(s not in {"succeeded", "partial"} for s in latest.values())
             ctx.record.status = "partial" if good and bad else "unavailable" if bad else "succeeded"
