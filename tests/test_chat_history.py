@@ -71,7 +71,7 @@ def test_adapter_execute_success():
         return SimpleNamespace(evidence_id="evt-1")
 
     ctx = SimpleNamespace(
-        scope=SimpleNamespace(end_user_id="118", space_id=SPACE, scope_hash="h"),
+        scope=SimpleNamespace(end_user_id="118", space_id=SPACE, scope_hash="h", role="clinician"),
         record=SimpleNamespace(request_id="req-1", run_id="run-1"),
         repository=SimpleNamespace(save_evidence=save_evidence),
     )
@@ -88,3 +88,16 @@ def test_adapter_execute_success():
     assert result.outputs["command"] == "[web]" + URL
     assert saved["tool"] == "open_chat_history"
     assert saved["payload"]["legacy_web"] == "[web]" + URL
+
+
+def test_patient_history_restriction_applies_to_tools_and_direct_calls():
+    from meta_agent.orchestration.capabilities import denial
+    from tests.helpers.settings import AppTestSettings
+
+    settings = AppTestSettings(disable_capability_policy=True)
+    scope = SimpleNamespace(role="patient")
+    assert settings.patient_history_restricted
+    assert denial(scope, settings, "open_chat_history") == "role_denied"
+    ctx = SimpleNamespace(scope=scope, settings=settings)
+    result = asyncio.run(ChatHistoryAdapter().execute(SimpleNamespace(task_id="t"), {}, ctx))
+    assert result.code == "history_restricted" and not result.outputs

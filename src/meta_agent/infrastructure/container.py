@@ -21,6 +21,10 @@ from meta_agent.execution.dispatcher import DomainDispatcher
 from meta_agent.execution.scheduler import TaskScheduler
 from meta_agent.flows import register_flows
 from meta_agent.graph.runtime import build_runtime_graph
+from meta_agent.infrastructure.chat_history import (
+    InMemoryChatHistoryRepository,
+    PostgresChatHistoryRepository,
+)
 from meta_agent.infrastructure.limiter import PriorityLimiter
 from meta_agent.infrastructure.repository import Repository
 from meta_agent.llm.models import create_planner_model
@@ -49,6 +53,10 @@ class ServiceContainer:
     lease_connection: Any = None
     patient_memory: PatientMemoryService | None = None
 
+    @property
+    def chat_history(self):
+        return self.repository.chat_history
+
     async def close(self) -> None:
         await self.application.close()
         if self.cleanup_task:
@@ -59,7 +67,7 @@ class ServiceContainer:
     async def ready(self) -> bool:
         if self.lease_connection:
             await self.lease_connection.execute("SELECT 1")
-        return await self.repository.ready()
+        return await self.repository.ready() and await self.chat_history.ready()
 
 
 def create_task_planner(settings: Settings) -> IntentPlanner:
@@ -107,15 +115,25 @@ async def create_container(settings: Settings) -> ServiceContainer:
             if settings.auto_setup_persistence:
                 await checkpointer.setup()
                 await store.setup()
+            from psycopg_pool import AsyncConnectionPool
+
+            history_pool = await stack.enter_async_context(
+                AsyncConnectionPool(dsn, min_size=1, max_size=8, open=False)
+            )
+            await history_pool.wait(timeout=settings.postgres_connect_timeout_seconds)
+            history = PostgresChatHistoryRepository(history_pool)
+            if settings.auto_setup_persistence:
+                await history.setup()
             persistence = "postgres"
         else:
             checkpointer, store = InMemorySaver(), InMemoryStore()
+            history = InMemoryChatHistoryRepository()
             persistence = "memory"
+        if not await history.ready():
+            raise RuntimeError("M1 聊天历史表未就绪，请先运行 migrate")
         patient_memory = None
         if settings.patient_memory_enabled:
             if settings.persistence_backend == "postgres":
-                from psycopg_pool import AsyncConnectionPool
-
                 from meta_agent.memory.postgres import PostgresPreferenceRepository
 
                 pool = await stack.enter_async_context(
@@ -131,7 +149,7 @@ async def create_container(settings: Settings) -> ServiceContainer:
             patient_memory = PatientMemoryService(preference_repository)
         client = AIWebApiClient(settings)
         stack.push_async_callback(client.close)
-        repository = Repository(store, settings, checkpointer)
+        repository = Repository(store, settings, checkpointer, chat_history=history)
         await repository.ready()
         await checkpointer.aget_tuple({"configurable": {"thread_id": "metaagent-startup-probe"}})
         agent_runtime = None
@@ -205,6 +223,7 @@ async def create_container(settings: Settings) -> ServiceContainer:
                     ) from exc
 
             application.runtime_guard = guard
+        await application.recover_interrupted_runs()
         await repository.cleanup()
         container.cleanup_task = asyncio.create_task(
             cleanup_loop(container), name="metaagent:ttl-cleanup"

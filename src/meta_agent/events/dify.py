@@ -6,46 +6,61 @@
 import json
 from typing import Any
 
-from meta_agent.adapters.text import model_text
+from meta_agent.adapters.chat_content import clinical_text, sanitize_history_text
 from meta_agent.contracts import RunRecord
 from meta_agent.domains.routing import CLINICAL_BRANCHES
 
 
-def history_text(event):
+def history_text(event, branch=""):
     text = event.payload.get("text", "")
-    if event.type == "answer_part" and (event.goal_id or "").partition(":")[0] in CLINICAL_BRANCHES:
-        try:
-            clinical = json.loads(text)
-        except (ValueError, TypeError):
-            return text
-        if isinstance(clinical, dict) and "event" in clinical:
-            return model_text(str(clinical.get("display_text") or "本轮问诊事件已交付。"))
-    return text
+    branch = branch or (event.goal_id or "").partition(":")[0]
+    if branch in CLINICAL_BRANCHES:
+        return sanitize_history_text(clinical_text(text, branch), is_consultation=True)
+    return sanitize_history_text(text)
+
+
+def settled_events(record):
+    """阻塞响应与 M1 保存使用同一套修订选择规则。"""
+    visible = {}
+    event_keys = {}
+    failures = {}
+    artifacts = {}
+    for event in record.events:
+        if event.type in {"answer_part", "clarification"}:
+            replaced_key = event_keys.get(event.payload.get("replaces"))
+            key = event.goal_id or replaced_key or event.event_id
+            if replaced_key is not None and replaced_key != key:
+                visible.pop(replaced_key, None)
+                # Later revisions may still refer to an event from the previous goal.
+                event_keys = {
+                    event_id: key if value == replaced_key else value
+                    for event_id, value in event_keys.items()
+                }
+            visible[key] = event
+            event_keys[event.event_id] = key
+        elif event.type == "task_failed":
+            failures[event.goal_id or event.event_id] = event.payload["text"]
+        elif event.type == "artifact_ready":
+            artifacts[event.payload["artifact_ref"]] = event.model_dump(mode="json")["payload"]
+    return visible, failures, artifacts
 
 
 class DifyEventAdapter:
     def message(self, record: RunRecord, *, reused: bool = False) -> dict[str, Any]:
-        visible = {}
-        event_keys = {}
-        failures = {}
-        artifacts = {}
-        for event in record.events:
-            if event.type in {"answer_part", "clarification"}:
-                replaced_key = event_keys.get(event.payload.get("replaces"))
-                key = event.goal_id or replaced_key or event.event_id
-                if replaced_key is not None and replaced_key != key:
-                    visible.pop(replaced_key, None)
-                    # Later revisions may still refer to an event from the previous goal.
-                    event_keys = {
-                        event_id: key if value == replaced_key else value
-                        for event_id, value in event_keys.items()
-                    }
-                visible[key] = history_text(event) if reused else event.payload["text"]
-                event_keys[event.event_id] = key
-            elif event.type == "task_failed":
-                failures[event.goal_id or event.event_id] = event.payload["text"]
-            elif event.type == "artifact_ready":
-                artifacts[event.payload["artifact_ref"]] = event.model_dump(mode="json")["payload"]
+        events, failures, artifacts = settled_events(record)
+        visible = {
+            key: history_text(event, record.metrics.get("branch"))
+            if reused
+            else event.payload["text"]
+            for key, event in events.items()
+        }
+        if reused:
+            artifacts = {}
+            if not record.completed:
+                visible, failures = {}, {}
+        if interruption := record.interruption:
+            visible = {"interrupted": interruption.payload["text"]}
+            failures, artifacts = {}, {}
         text = list(visible.values())
         text.extend(
             value
@@ -68,7 +83,7 @@ class DifyEventAdapter:
             "mode": "chat",
             "answer": answer,
             "metadata": {
-                "status": record.status,
+                "status": record.confirmed_status,
                 "request_id": record.request_id,
                 "reused": reused,
                 "tool_calls": record.metrics.get("tool_calls", 0),

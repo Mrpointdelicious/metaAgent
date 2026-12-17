@@ -54,15 +54,14 @@ from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
+from meta_agent.memory.schemas import memory_enabled
 from meta_agent.orchestration.capabilities import denial, require_for_run
 
 logger = logging.getLogger(__name__)
 
 CURRENT_RUN: ContextVar = ContextVar("single_agent_run")
 
-BASIC_COMMAND_TOOLS = frozenset(
-    {"search_knowledge", "resolve_scene_instruction", "navigate_scene", MEMORY_TOOL_NAME}
-)
+BASIC_COMMAND_TOOLS = frozenset({"search_knowledge", "resolve_scene_instruction", "navigate_scene"})
 
 TOOL_SPECS = {
     "resolve_scene_instruction": (EmptyArgs, "预览本轮场景指令的匹配结果，不交付动作。"),
@@ -184,13 +183,14 @@ TOOL_SPECS = {
 
 
 def tool_allowed(ctx, name):
+    if name == MEMORY_TOOL_NAME and (not memory_enabled(ctx) or ctx.preference_unavailable):
+        return False
     client = getattr(ctx, "client", None)
     return (
         (name in TOOL_SPECS or name == MEMORY_TOOL_NAME)
         and (not client or client.allowed_tools is None or name in client.allowed_tools)
         and denial(ctx.scope, ctx.settings, name, excluded=client.excluded_tools if client else ())
         is None
-        and not (name == MEMORY_TOOL_NAME and ctx.preference_unavailable)
     )
 
 

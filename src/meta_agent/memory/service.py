@@ -100,6 +100,7 @@ class PatientMemoryService:
 
     async def model_context(self, ctx):
         if not memory_enabled(ctx):
+            ctx.preference_owner = None
             return ""
         if ctx.preference_unavailable:
             return render_preferences(None)
@@ -120,11 +121,9 @@ class PatientMemoryService:
 
     async def wrap_tool_call(self, request, handler):
         ctx = request.runtime.context
-        client = getattr(ctx, "client", None)
         if (
             not memory_enabled(ctx)
             or ctx.preference_unavailable
-            or (client and TOOL_NAME in client.excluded_tools)
             or ctx.preference_owner != owner_key(ctx.scope)
         ):
             return tool_result(request, "memory_not_available")

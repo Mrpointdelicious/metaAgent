@@ -19,7 +19,6 @@ from meta_agent.api.schemas import (
     RunAccessRequest,
 )
 from meta_agent.api.security import require_service_identity
-from meta_agent.application.conversations import owner_key
 from meta_agent.application.report_history import (
     ReportReadUnavailable,
     historical_images,
@@ -107,18 +106,23 @@ async def scope_for(payload: RunAccessRequest, request: Request):
 def snapshot(record: RunRecord, reused: bool = True) -> dict[str, Any]:
     # Snapshots expose previous progress as data, never as replayable action events.
     events = []
+    interruption = record.interruption
     for event in record.events:
-        if event.type == "action_ready":
+        if interruption and event not in (interruption, record.completed):
+            continue
+        if reused and event.type in {"action_ready", "artifact_ready"}:
             continue
         row = event.model_dump(mode="json")
-        if event.type == "answer_part":
-            row["payload"]["text"] = history_text(event)
+        if reused and event.type in {"answer_part", "clarification"}:
+            if not record.completed:
+                continue
+            row["payload"]["text"] = history_text(event, record.metrics.get("branch"))
         events.append(row)
     return {
         "run_id": record.run_id,
         "request_id": record.request_id,
         "conversation_id": record.conversation_id,
-        "status": record.status,
+        "status": record.confirmed_status,
         "reused": reused,
         "goal_statuses": record.goal_statuses,
         "task_statuses": {tid: r.status for tid, r in record.results.items()},
@@ -155,7 +159,14 @@ async def start_chat(payload: NativeChatRequest, request: Request):
             else 403
             if exc.code in {"role_access_denied", "resource_denied"}
             else 503
-            if exc.code == "agent_unavailable"
+            if exc.code
+            in {
+                "agent_unavailable",
+                "chat_history_unavailable",
+                "chat_history_inconsistent",
+                "run_save_unconfirmed",
+                "instance_lease_lost",
+            }
             else 422,
             {"code": exc.code, "message": exc.message},
         ) from exc
@@ -169,7 +180,8 @@ async def chat(payload: ChatRequest, request: Request):
     run, scope = await start_chat(payload, request)
     if run.reused:
         return JSONResponse(
-            snapshot(run.record), status_code=202 if run.record.status == "running" else 200
+            snapshot(run.record),
+            status_code=202 if run.record.confirmed_status == "running" else 200,
         )
     if payload.response_mode == "streaming":
         return StreamingResponse(
@@ -183,11 +195,14 @@ async def chat(payload: ChatRequest, request: Request):
         )
     try:
         await asyncio.shield(run.task)
+        if error := run.emitter.terminal_error:
+            raise HTTPException(
+                503, {"code": error.payload["code"], "message": error.payload["text"]}
+            )
     except asyncio.CancelledError:
         await request.app.state.container.application.cancel(scope.scope_hash, run.record.run_id)
         raise
     body = snapshot(run.record, False)
-    body["events"] = [e.model_dump(mode="json") for e in run.record.events]
     # Blocking delivery has no transport acknowledgement; keep delivery_unknown.
     return JSONResponse(body)
 
@@ -200,7 +215,7 @@ async def dify_chat(payload: DifyChatRequest, request: Request):
     if run.reused:
         return JSONResponse(
             adapter.message(run.record, reused=True),
-            status_code=202 if run.record.status == "running" else 200,
+            status_code=202 if run.record.confirmed_status == "running" else 200,
         )
     if payload.response_mode == "streaming":
         return StreamingResponse(
@@ -214,12 +229,16 @@ async def dify_chat(payload: DifyChatRequest, request: Request):
         )
     try:
         await asyncio.shield(run.task)
+        if error := run.emitter.terminal_error:
+            raise HTTPException(
+                503, {"code": error.payload["code"], "message": error.payload["text"]}
+            )
     except asyncio.CancelledError:
         await request.app.state.container.application.cancel(scope.scope_hash, run.record.run_id)
         raise
     body = adapter.message(run.record)
     commands = [e.payload["command_code"] for e in run.record.events if e.type == "action_ready"]
-    if commands:
+    if commands and not run.record.interruption:
         body["answer"] = "".join(commands) + body["answer"]
     return JSONResponse(body)
 
@@ -241,6 +260,18 @@ async def stream_dify(run: ApplicationRun, request: Request):
             if event is None:
                 exhausted = True
                 break
+            if event is run.emitter.terminal_error:
+                yield SettledDifyAdapter().encode(
+                    {
+                        "event": "error",
+                        "status": 503,
+                        "task_id": run.record.run_id,
+                        "code": event.payload["code"],
+                        "message": event.payload["text"],
+                    }
+                )
+                exhausted = True
+                return
             # Planned answers can replace earlier revisions. Publish their settled
             # projection once; consultation/agent answers are final event payloads.
             if incremental:
@@ -256,6 +287,7 @@ async def stream_dify(run: ApplicationRun, request: Request):
         if not exhausted:
 
             async def terminate():
+                run.emitter.stop_delivery()
                 await request.app.state.container.application.cancel(
                     run.record.scope_key, run.record.run_id
                 )
@@ -282,6 +314,7 @@ async def stream(run: ApplicationRun, request: Request):
         if not exhausted:
             # A generator disconnect cancels the same application run, including child tools.
             async def terminate():
+                run.emitter.stop_delivery()
                 await request.app.state.container.application.cancel(
                     run.record.scope_key, run.record.run_id
                 )
@@ -290,109 +323,114 @@ async def stream(run: ApplicationRun, request: Request):
             await asyncio.shield(terminate())
 
 
-@router.post("/v1/runs/{run_id}/status", dependencies=[Depends(require_service_identity)])
-async def run_status(run_id: str, payload: RunAccessRequest, request: Request):
+async def _run_snapshot(run_id, payload, request, operation):
     scope = await scope_for(payload, request)
-    record = await request.app.state.container.application.accessible_run(scope.scope_hash, run_id)
+    try:
+        record = await operation(scope.scope_hash, run_id)
+    except DomainError as exc:
+        raise HTTPException(503, {"code": exc.code, "message": exc.message}) from exc
     if record is None:
         raise HTTPException(404, "运行不存在或不属于当前作用域")
+    if scope.role == "patient" and request.app.state.container.settings.patient_history_restricted:
+        return {
+            "run_id": record.run_id,
+            "request_id": record.request_id,
+            "conversation_id": record.conversation_id,
+            "status": record.confirmed_status,
+            "reused": True,
+            "events": [],
+            "action_delivery": {},
+        }
     return snapshot(record)
+
+
+@router.post("/v1/runs/{run_id}/status", dependencies=[Depends(require_service_identity)])
+async def run_status(run_id: str, payload: RunAccessRequest, request: Request):
+    return await _run_snapshot(
+        run_id, payload, request, request.app.state.container.application.accessible_run
+    )
 
 
 @router.post("/v1/runs/{run_id}/cancel", dependencies=[Depends(require_service_identity)])
 async def cancel(run_id: str, payload: RunAccessRequest, request: Request):
-    scope = await scope_for(payload, request)
-    record = await request.app.state.container.application.cancel(scope.scope_hash, run_id)
-    if record is None:
-        raise HTTPException(404, "运行不存在或不属于当前作用域")
-    return snapshot(record)
+    return await _run_snapshot(
+        run_id, payload, request, request.app.state.container.application.cancel
+    )
 
 
 async def conversation_history(
-    payload, request, conversation_id="", limit=20, cursor="", *, infer_role=False
+    payload, request, conversation_id=None, limit=20, cursor="", *, infer_role=False
 ):
     scope = await scope_for(payload, request)
-    relaxed_history = request.app.state.container.settings.history_scope_relaxed
-    if infer_role:
-        try:
-            scope = await request.app.state.container.application.conversations.history_scope(
-                scope, conversation_id
-            )
-        except DomainError as exc:
-            raise HTTPException(422, {"code": exc.code, "message": exc.message}) from exc
-    repository = request.app.state.container.repository
-    selector = request.app.state.container.application.conversations
+    container = request.app.state.container
+    selector = container.application.conversations
     limit = max(1, min(limit, 100))
-    if not conversation_id:
-        await selector.migrate_history(scope)
-        metas = await repository.list_conversations(owner_key(scope), limit=1000)
-        visible = []
-        for meta in metas:
-            binding = await selector.get(scope, meta["conversation_id"])
-            if binding and (relaxed_history or binding.authorization_scope == scope.scope_hash):
-                visible.append({**meta, "agent_kind": binding.agent_kind})
-        visible.sort(key=lambda m: m["updated_at"], reverse=True)
-        if cursor:
-            index = next((i for i, m in enumerate(visible) if m["conversation_id"] == cursor), None)
-            visible = visible[index + 1 :] if index is not None else []
-        return {
-            "limit": limit,
-            "has_more": len(visible) > limit,
-            "data": [
-                {
-                    "id": m["conversation_id"],
-                    "name": m["name"],
-                    "inputs": m["inputs"],
-                    "status": "normal",
-                    "agent_kind": m["agent_kind"],
-                    "created_at": int(m["created_at"]),
-                    "updated_at": int(m["updated_at"]),
-                }
-                for m in visible[:limit]
-            ],
-        }
     ref = request.query_params.get("artifact_ref")
-    # Relaxed text history may use the indexed thread. Images use the original scope and thread.
-    relaxed_messages = relaxed_history and ref is None
-    binding = await selector.lookup(scope, conversation_id)
-    if not binding or (not relaxed_messages and binding.authorization_scope != scope.scope_hash):
-        raise HTTPException(404, "会话不存在或不属于当前作用域")
-    scope = replace(
-        scope, agent_kind=binding.agent_kind, consultation_context=binding.consultation_context
-    )
-    thread_id = scope.thread_id(conversation_id)
-    if relaxed_messages:
-        # 写入时的 scope 含患者身份/空间参数；前端历史请求只带 user，
-        # 直接按当前 scope 重算 thread_id 会指向空记录，改用索引里的原 thread_id。
-        meta = await repository.conversation_meta(owner_key(scope), conversation_id)
-        if meta and meta.get("thread_id"):
-            thread_id = meta["thread_id"]
-    memory = await repository.conversation(thread_id)
-    rows = [
-        {
-            "id": f"{conversation_id}:{i}",
+    try:
+        if infer_role:
+            scope = await selector.history_scope(scope, conversation_id)
+        if scope.role == "patient" and container.settings.patient_history_restricted:
+            raise HTTPException(403, "当前角色未获得历史回看权限")
+        if conversation_id is None:
+            return JSONResponse(
+                await selector.list_page(scope, limit, cursor),
+                headers={"Cache-Control": "private, no-store"},
+            )
+        if not conversation_id.strip():
+            raise HTTPException(422, "消息查询需要 conversation_id")
+        binding, turns, more = await selector.message_page(
+            scope, conversation_id, limit, cursor, image=ref is not None
+        )
+    except DomainError as exc:
+        if exc.code == "history_identity_required":
+            raise HTTPException(422, {"code": exc.code, "message": exc.message}) from exc
+        if exc.code in {"conversation_not_found", "conversation_binding_changed"}:
+            raise HTTPException(404, "会话不存在或不属于当前作用域") from exc
+        raise HTTPException(503, "会话历史暂不可用") from exc
+
+    client = container.ai_webapi_client
+    page = []
+    message_id = request.query_params.get("message_id")
+    for turn in turns:
+        row = {
+            "id": f"{conversation_id}:{turn.seq}",
             "conversation_id": conversation_id,
-            "query": turn["user"],
-            "answer": turn["assistant"],
-            "report_bindings": turn.get("report_bindings", {}),
+            "query": turn.user,
+            "answer": turn.assistant,
             "inputs": {},
-            "created_at": turn.get("created_at", int(binding.created_at) + i),
+            "created_at": turn.created_at,
             "feedback": None,
             "retriever_resources": [],
             "message_files": [],
         }
-        for i, turn in enumerate(memory.turns)
-    ]
-    rows.reverse()
-    if cursor:
-        index = next((i for i, row in enumerate(rows) if row["id"] == cursor), None)
-        rows = rows[index + 1 :] if index is not None else []
-    page = rows[:limit]
-    client = request.app.state.container.ai_webapi_client
+        display = turn.display or {}
+        refs = display.get("report_artifacts", [])
+        if refs:
+            row["report_artifacts"] = refs
+            # Never use the authorizations from another turn, page, or owner.
+            if row["id"] == message_id and ref in refs:
+                grants = (
+                    await container.repository.get("chat_reports", binding.thread, turn.turn_id)
+                    or {}
+                )
+                if ref in grants:
+                    link = grants[ref]["base"]
+                    if link not in row["answer"]:
+                        row["answer"] += "\n" + link
+                    row["report_bindings"] = {ref: grants[ref]["grant"]}
+        page.append(row)
     if ref is not None:
+        scope = replace(
+            scope, agent_kind=binding.agent_kind, consultation_context=binding.consultation_context
+        )
         try:
             image = await read_history_image(
-                page, ref, request.query_params.get("message_id"), scope, client, conversation_id
+                [row for row in page if row.get("report_bindings")],
+                ref,
+                message_id,
+                scope,
+                client,
+                conversation_id,
             )
         except ReportReadUnavailable as exc:
             raise HTTPException(503, "报告图片服务暂不可用") from exc
@@ -405,7 +443,7 @@ async def conversation_history(
         )
     historical_images(page, client.report_url)
     return JSONResponse(
-        {"limit": limit, "has_more": len(rows) > limit, "data": page},
+        {"limit": limit, "has_more": more, "data": page},
         headers={"Cache-Control": "private, no-store"},
     )
 

@@ -138,7 +138,7 @@ class RoleContextMiddleware(AgentMiddleware):
         client = getattr(ctx, "client", None)
         if client is not None and getattr(client, "prompt_suffix", ""):
             prompt += "\n" + client.prompt_suffix
-        if ctx.preference_unavailable:
+        if self.memory_service is None or ctx.preference_unavailable:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
         token_estimate = estimate_tokens(
             {
@@ -195,13 +195,14 @@ class SingleAgentRuntime:
         )
 
     def _build_agent(self, tools, system_prompt: str, name: str, *, include_memory=True):
-        if self.memory_service is not None and include_memory:
+        memory_service = self.memory_service if include_memory else None
+        if memory_service is not None:
             tools = [*tools, build_memory_tool()]
         return create_agent(
             model=self.model,
             tools=tools,
             system_prompt=system_prompt,
-            middleware=[RoleContextMiddleware(self.memory_service)],
+            middleware=[RoleContextMiddleware(memory_service)],
             # Context is runtime-only; it contains authenticated identities and dependencies.
             context_schema=RunContext,
             checkpointer=self._checkpointer,
@@ -215,7 +216,7 @@ class SingleAgentRuntime:
             build_tools(tool_names),
             system_prompt,
             name,
-            include_memory=MEMORY_TOOL_NAME in tool_names,
+            include_memory=False,
         )
 
     async def execute(self, ctx, *, emit_answer: bool = True) -> str | None:
@@ -275,9 +276,7 @@ class SingleAgentRuntime:
             extra={
                 "run_id": ctx.record.run_id,
                 "event_type": "agent_run_start",
-                "fields": {
-                    "client": getattr(getattr(ctx, "scope", None), "client_id", "primary")
-                },
+                "fields": {"client": getattr(getattr(ctx, "scope", None), "client_id", "primary")},
             },
         )
         try:

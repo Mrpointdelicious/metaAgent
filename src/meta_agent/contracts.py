@@ -436,8 +436,7 @@ class RecordAnchor(StrictModel):
 
 
 class ConversationState(StrictModel):
-    # 每条 turn 存 {"user","assistant","created_at"}；created_at 为 unix 秒（int），
-    # 供 /v1/messages 按真实时间排序 + 游标分页。旧数据无 created_at 由读取端按列表顺序合成。
+    # 仅作短期工作窗口。按 turn_id 绑定原报告授权，历史分页由 chat 表提供。
     turns: list[dict[str, Any]] = Field(default_factory=list)
     agent_messages: list[dict[str, Any]] = Field(default_factory=list)
     current_record: RecordAnchor | None = None
@@ -466,6 +465,20 @@ class ConversationState(StrictModel):
         self.variables.pop(key, None)
 
 
+class HistoryTurn(StrictModel):
+    turn_id: str
+    seq: int = Field(default=0, ge=0)
+    user: str
+    assistant: str
+    display: dict[str, Any] | None = None
+    created_at: int
+
+
+class ConversationProgress(StrictModel):
+    next_seq: int = Field(default=0, ge=0)
+    last_turn_id: str | None = None
+
+
 class RunRecord(StrictModel):
     run_id: str
     request_id: str
@@ -484,6 +497,30 @@ class RunRecord(StrictModel):
     # 可信网关传入的原始 inputs（患者身份之外的透传字段，如 doctorId/tenantId/deviceId 等），
     # 供后续业务判断或取数消费；不参与作用域或幂等计算。
     raw_inputs: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def completed(self) -> OutboundEvent | None:
+        """工作流可以提前设置 status，只有完成事件才能确认运行终态。"""
+        return next((e for e in reversed(self.events) if e.type == "completed"), None)
+
+    @property
+    def confirmed_status(self) -> RunStatus:
+        event = self.completed
+        return event.payload["outcome"] if event else "running"
+
+    @property
+    def interruption(self) -> OutboundEvent | None:
+        if self.confirmed_status not in {"cancelled", "failed"}:
+            return None
+        return next(
+            (
+                e
+                for e in reversed(self.events)
+                if e.type == "task_failed"
+                and e.payload.get("code") in {"process_interrupted", "chat_history_save_failed"}
+            ),
+            None,
+        )
 
 
 class DomainError(RuntimeError):

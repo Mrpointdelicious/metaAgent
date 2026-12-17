@@ -15,6 +15,7 @@ from meta_agent.medical_tools.registry import (
     PATIENT_ENDPOINTS,
 )
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
+from meta_agent.memory.schemas import ordinary_patient_scope
 from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
@@ -132,10 +133,19 @@ def _client_permits(operation, capability, allowed, excluded):
 
 
 def denial(scope, settings, operation, *, excluded=(), arguments=None):
-    # 回退开关：跳过整套 dev 角色能力校验，回到合并前 main 的不拦截行为。
-    if getattr(settings, "disable_capability_policy", False):
-        return None
+    if (
+        operation in {"open_chat_history", "history.open"}
+        and scope.role == "patient"
+        and getattr(settings, "patient_history_restricted", True)
+    ):
+        return "role_denied"
+    # 患者偏好始终执行普通会话、患者授权和接入方校验，包括本地回退模式。
     capability = OPERATIONS.get(operation, operation)
+    if capability == "patient.preference":
+        if not ordinary_patient_scope(scope):
+            return "role_denied"
+    elif getattr(settings, "disable_capability_policy", False):
+        return None
     profile = ROLE_AGENTS.for_role(scope.role)
     if scope.role in getattr(settings, "disabled_agent_roles", ()):
         return "agent_unavailable"

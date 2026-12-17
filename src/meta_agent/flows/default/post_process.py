@@ -72,6 +72,10 @@ def _web_page_url(ctx: RunContext) -> str:
     有 [Cweb] 就必须有 [web]；地址与「打开历史对话记录」完全一致（复用同一个
     chat_history.build），保证两个入口拼出的 user/space 链接不漂移。
     """
+    if getattr(ctx.scope, "role", None) == "patient" and getattr(
+        getattr(ctx, "settings", None), "patient_history_restricted", True
+    ):
+        return ""
     out = build_chat_history_url(
         str(getattr(ctx.scope, "end_user_id", "") or ""),
         str(getattr(ctx.scope, "space_id", "") or ""),

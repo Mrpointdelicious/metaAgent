@@ -196,7 +196,9 @@ def test_missing_pos_unknown_id_and_missing_flow_never_fall_back_to_normal():
 @pytest.mark.parametrize("mode", ["blocking", "streaming"])
 def test_dify_ids_histories_and_client_domains_are_consistent(path, mode):
     settings = AppTestSettings(
-        service_bearer_token="primary", service_bearer_token_secondary="secondary"
+        patient_history_restricted=False,
+        service_bearer_token="primary",
+        service_bearer_token_secondary="secondary",
     )
     with TestClient(create_app(settings)) as client:
         container = client.app.state.container

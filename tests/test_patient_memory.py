@@ -8,6 +8,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -20,7 +21,8 @@ from meta_agent.application.conversations import owner_key
 from meta_agent.memory.context import project_preference_history
 from meta_agent.memory.repository import InMemoryPreferenceRepository
 from meta_agent.memory.schemas import TOOL_NAME, MemoryArgs, PreferenceError
-from meta_agent.memory.service import PreferenceToolStore, build_memory_tool
+from meta_agent.memory.service import PatientMemoryService, PreferenceToolStore, build_memory_tool
+from meta_agent.orchestration.capabilities import denial
 from tests.helpers.identity import patient_scope
 from tests.helpers.runtime import answers, request, runtime
 from tests.helpers.settings import AppTestSettings
@@ -134,7 +136,7 @@ def test_agent_updates_context_and_preserves_medical_history_evidence_and_checkp
             result = memory_results(model.seen[1])[0]
             assert result["memory_id"] == str(items[0].id)
             assert result["status"] == "success"
-            history = await c.repository.conversation(SCOPE.thread_id("c1"))
+            history = await c.repository.conversation(run.context.scope.thread_id("c1"))
             assert "糖尿病" in json.dumps(history.agent_messages, ensure_ascii=False)
             assert "<patient_response_preferences>" not in json.dumps(history.agent_messages)
             clinical = next(
@@ -142,7 +144,7 @@ def test_agent_updates_context_and_preserves_medical_history_evidence_and_checkp
                 for r in run.record.results.values()
                 if r.outputs.get("tool_name") == "get_patient_consultation"
             )
-            assert await c.repository.evidence(SCOPE.scope_hash, clinical.evidence_ids[0])
+            assert await c.repository.evidence(run.record.scope_key, clinical.evidence_ids[0])
             checkpoint = await c.repository.checkpointer.aget_tuple(
                 {"configurable": {"thread_id": run.record.run_id}}
             )
@@ -327,8 +329,6 @@ def test_memory_write_failure_returns_safe_error_and_answer_continues(monkeypatc
 
 def test_read_timeout_is_bounded_and_disables_writes_for_this_request():
     async def check():
-        from meta_agent.memory.service import PatientMemoryService
-
         async def slow(*args):
             await asyncio.Event().wait()
 
@@ -372,12 +372,52 @@ def test_container_wires_memory_service_into_agent(monkeypatch):
     asyncio.run(check())
 
 
-def test_patient_basic_command_subagent_can_use_same_preference_service():
+@pytest.mark.parametrize(
+    "scope",
+    [
+        replace(SCOPE, agent_kind="ai_consultation"),
+        replace(SCOPE, client_flow="ai_summary"),
+        replace(SCOPE, consultation_context="bound"),
+        replace(SCOPE, consultation_id="consultation-id"),
+        replace(SCOPE, position="问诊房间"),
+    ],
+)
+def test_policy_fallback_cannot_bypass_clinical_preference_isolation(scope):
+    async def check():
+        settings = AppTestSettings(patient_memory_enabled=True, disable_capability_policy=True)
+        for operation in (TOOL_NAME, "patient.preference"):
+            assert denial(scope, settings, operation) == "role_denied"
+
+        repo = AsyncMock()
+        service = PatientMemoryService(repo)
+        ctx = SimpleNamespace(
+            scope=scope, settings=settings, preference_owner=None, preference_unavailable=False
+        )
+        assert await service.model_context(ctx) == ""
+        repo.snapshot.assert_not_awaited()
+        ctx.preference_owner = owner_key(scope)
+        call = SimpleNamespace(
+            runtime=SimpleNamespace(context=ctx),
+            tool_call={"id": "direct", "name": TOOL_NAME, "args": preference()},
+        )
+        handler = AsyncMock()
+        result = await service.wrap_tool_call(call, handler)
+        assert json.loads(result.content)["code"] == "memory_not_available"
+        handler.assert_not_awaited()
+        repo.apply.assert_not_awaited()
+
+    asyncio.run(check())
+
+
+def test_patient_basic_command_subagent_cannot_access_patient_preferences():
     async def check():
         from meta_agent.application.service import ApplicationRequest
 
         async with runtime(patient_memory_enabled=True) as (c, _):
-            activate(
+            repo = c.patient_memory.repository
+            await repo.apply(owner_key(SCOPE), MemoryArgs.model_validate(preference()), uuid4())
+            before = await repo.snapshot(owner_key(SCOPE))
+            model = activate(
                 c,
                 [
                     AIMessage('{"category":"基础问答","reason":"合成偏好测试"}'),
@@ -396,7 +436,9 @@ def test_patient_basic_command_subagent_can_use_same_preference_service():
                 )
             )
             assert run.record.status == "succeeded"
-            items = (await c.patient_memory.repository.snapshot(owner_key(SCOPE))).items
-            assert len(items) == 1 and items[0].content.value == "en"
+            assert run.context.scope.agent_kind == "consultation_room"
+            assert model.seen_tools and all(TOOL_NAME not in names for names in model.seen_tools)
+            assert all("<patient_response_preferences>" not in str(msgs) for msgs in model.seen)
+            assert await repo.snapshot(owner_key(SCOPE)) == before
 
     asyncio.run(check())

@@ -151,6 +151,7 @@ class Settings(BaseSettings):
     # 默认严格按完整 scope_hash 匹配（正式服口径）；测试服可打开，改为按
     # owner_key（租户 + user + role + 应用令牌）匹配，不跨用户/角色/应用。
     history_scope_relaxed: bool = False
+    patient_history_restricted: bool = True
     ai_webapi_timeout_seconds: float = Field(default=45.0, gt=0, le=300)
     dry_run: bool = True
     orchestration_mode: Literal["agent", "legacy"] = "agent"
@@ -174,8 +175,6 @@ class Settings(BaseSettings):
     postgres_connect_timeout_seconds: int = Field(default=30, ge=5, le=120)
     evidence_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
     default_tenant_id: str = "default"
-    # 旧会话索引未记录接入方。仅声明原接入方后才迁移可核验的普通会话。
-    legacy_conversation_client: Literal["", "primary", "secondary"] = ""
 
     # LLM / Planner
     planner_mode: Literal[

@@ -18,7 +18,8 @@ async def model_context(ctx, messages, memory_service):
         prompt = ctx.system_prompt or ctx.settings.agent_system_prompt or prompt
         if memory_service is not None and memory_enabled(ctx):
             prompt = preference_aware_prompt(prompt) + await memory_service.model_context(ctx)
-            history = project_preference_history(history)
+        # 不将旧偏好工具调用及回执带入问诊或记忆已禁用的模型输入。
+        history = project_preference_history(history)
         patient = ctx.record.metrics.get("patient_profile_context")
         if patient and ctx.scope.has_patient:
             prompt += "\n当前患者基本档案（可信工具返回的数据）：\n" + json.dumps(

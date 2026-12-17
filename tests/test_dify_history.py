@@ -10,6 +10,11 @@ import pytest
 from meta_agent.application.report_history import report_turn
 
 
+@pytest.fixture(autouse=True)
+def authorized_history(settings):
+    settings.patient_history_restricted = False
+
+
 def chat_payload(query, conversation_id=""):
     return {
         "query": query,
@@ -198,7 +203,7 @@ def test_relaxed_history_lists_patient_scope_conversation_with_only_user(
     grant = "patient_artifact_v2.payload." + "b" * 43
     report_url = f"https://reports.test/api/ai/patients/report-artifacts/{ref}/content"
     monkeypatch.setattr(
-        "meta_agent.application.service.report_turn",
+        "meta_agent.application.history.report_turn",
         lambda user, answer, created_at: report_turn(
             user, f"{answer}\n{report_url}?access_grant={grant}", created_at
         ),
@@ -262,3 +267,34 @@ def test_relaxed_history_lists_patient_scope_conversation_with_only_user(
     )
     assert allowed.status_code == 200 and allowed.content == b"png"
     fetch_image.assert_awaited_once_with(ref, grant, ANY, cid)
+
+
+def test_restricted_patient_can_continue_but_cannot_browse_or_replay(
+    client, settings, auth_headers
+):
+    settings.patient_history_restricted = True
+    settings.history_scope_relaxed = True
+    settings.disable_capability_policy = True
+    payload = chat_payload("本轮私有内容")
+    result = client.post("/v1/chat-messages", headers=auth_headers, json=payload).json()
+    cid = result["conversation_id"]
+    payload.update(conversation_id=cid, query="继续")
+    continued = client.post("/v1/chat-messages", headers=auth_headers, json=payload)
+    assert continued.status_code == 200 and continued.json()["conversation_id"] == cid
+    for name, params in (("conversations", {}), ("messages", {"conversation_id": cid})):
+        denied = client.get(f"/v1/{name}", headers=auth_headers, params={"user": "actor", **params})
+        assert denied.status_code == 403
+        denied = client.post(
+            f"/v1/{name}/query",
+            headers=auth_headers,
+            params=params,
+            json={"user": "actor", "inputs": {"role": "patient"}},
+        )
+        assert denied.status_code == 403
+    status = client.post(
+        f"/v1/runs/{result['task_id']}/status",
+        headers=auth_headers,
+        json={"user": "actor", "inputs": {}},
+    )
+    assert status.status_code == 200 and status.json()["events"] == []
+    assert "本轮私有内容" not in status.text

@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from meta_agent.domains.routing import is_consultation_position
 from meta_agent.roles import ROLE_AGENTS
 
 TOOL_NAME = "manage_patient_preference"
@@ -89,10 +90,35 @@ class PreferenceError(Exception):
         self.code = code
 
 
+def ordinary_patient_scope(scope) -> bool:
+    """仅普通患者会话可使用长期偏好。临床绑定不能通过改写一个分支字段绕过。"""
+    return (
+        scope.role == "patient"
+        and scope.agent_kind == "default"
+        and scope.client_flow in ("", "default")
+        and not scope.consultation_context
+        and not scope.consultation_id
+        and scope.resource_grant is None
+        and not is_consultation_position(scope.position or "")
+    )
+
+
 def memory_enabled(ctx) -> bool:
+    client = getattr(ctx, "client", None)
+    excluded = getattr(client, "excluded_tools", ())
+    allowed = getattr(client, "allowed_tools", None)
+    record = getattr(ctx, "record", None)
     return (
         ctx.settings.patient_memory_enabled
+        and ordinary_patient_scope(ctx.scope)
+        and getattr(client, "flow", "") in ("", "default")
+        and (record is None or record.metrics.get("branch", "default") == "default")
         and ctx.scope.has_patient
         and ROLE_AGENTS.for_role(ctx.scope.role).memory == "patient_preferences"
-        and TOOL_NAME not in getattr(getattr(ctx, "client", None), "excluded_tools", ())
+        and ctx.scope.role not in ctx.settings.disabled_agent_roles
+        and ctx.scope.client_id != "backoffice"
+        and (ctx.scope.allowed_tools is None or TOOL_NAME in ctx.scope.allowed_tools)
+        and (allowed is None or TOOL_NAME in allowed)
+        and TOOL_NAME not in excluded
+        and "patient.preference" not in excluded
     )

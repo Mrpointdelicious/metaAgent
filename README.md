@@ -3,6 +3,23 @@
 当前 Agent/main 整合版本的入口、会话隔离和部署条件见
 [整合接入说明](docs/agent-main-integration.md)。下文历史部署记录不表示本次已切换线上服务。
 
+## M1 会话记录（PostgreSQL）
+
+普通聊天、问诊室、AI 问诊、医嘱、处方、纪要和实时分析共用[三张会话表](src/meta_agent/infrastructure/chat_history.sql)。各分支独立续聊。问诊不读取或更新患者长期偏好，也不向子智能体提供 LangMem 工具。
+
+| 表 | 内容 |
+| --- | --- |
+| `chat.agent_conversation` | 会话归属、授权范围、分支、问诊上下文指纹和末轮进度 |
+| `chat.agent_conversation_turn` | 每轮清洗后的问答和只读展示摘要，按线程和运行 ID 去重 |
+| `chat.agent_conversation_alias` | 业务接入方的外层会话与内部会话映射 |
+
+部署时设置 `META_AGENT__PERSISTENCE_BACKEND=postgres` 和 `META_AGENT__POSTGRES_DSN`，使用安装了 `postgres` 依赖的环境运行 `python -m meta_agent.infrastructure.migrate`。沿用单实例租约。默认的 `memory` 模式只适合本地开发，进程重启后数据丢失。
+
+- 从空会话目录开始，不迁入或回读旧 PostgreSQL 和 MySQL 会话。服务不会删除旧库。旧服务端会话 ID 返回 404，调用方应传空 ID 建立新会话。
+- 持久会话记录不随工作上下文过期。每轮提问和回答各保留最多 2000 字符。短期上下文默认保留最近 100 轮、有效期 7 天。只有快照的末轮 ID 与会话目录一致才用于续聊。报告授权独立过期，医疗证据沿用原保留策略。
+- 运行结果以已保存的 `completed` 事件为准。在幂等窗口内（默认 30 分钟），若记录已保存但进程在确认完成前退出，重试返回中断，保留记录，不重跑业务工具。
+- 默认 `META_AGENT__PATIENT_HISTORY_RESTRICTED=true`。患者可以继续当前会话，不能自行列出历史、查询旧消息或打开历史页面。授权回看使用原有接口，并校验接入方、租户、用户、角色、空间和业务授权。
+
 ## 单 Agent 与三层患者工具（2026-10）
 
 默认 `ORCHESTRATION_MODE=agent` 使用 LangChain `create_agent` 创建的 LangGraph。

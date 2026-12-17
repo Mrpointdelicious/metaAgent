@@ -62,7 +62,9 @@ def test_space_aliases_preserve_scope_and_public_history(client, auth_headers, a
     scope = trusted_scope_from_inputs(payload["inputs"], payload["user"], "default")
     assert scope.space_id == "space" and scope.role == "clinician"
     history = client.get(
-        "/v1/conversations", headers=auth_headers, params={"user": payload["user"]}
+        "/v1/conversations",
+        headers=auth_headers,
+        params={"user": payload["user"], "space_id": "space"},
     )
     assert history.status_code == 200
     row = history.json()["data"][0]
@@ -140,7 +142,7 @@ def test_business_navigation_without_version_delivers_one_action(endpoint, mode)
             assert model.tool_sets and all("navigate_scene" in ts for ts in model.tool_sets)
             assert all("resolve_scene_instruction" not in ts for ts in model.tool_sets)
             scope = trusted_scope_from_inputs(payload["inputs"], payload["user"], "default")
-            meta = await container.repository.conversation_meta(
+            meta = await container.chat_history.get(
                 owner_key(replace(scope, client_id="secondary")), body["conversation_id"]
             )
             assert meta["inputs"]["space_id"] == "space"

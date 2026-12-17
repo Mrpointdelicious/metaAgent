@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictStr, field_validator
 
-from meta_agent.contracts import DomainError, StrictModel
+from meta_agent.contracts import DomainError, StrictModel, fingerprint
 from meta_agent.orchestration.resources import ResourceGrant
 from meta_agent.roles import USER_ROLES
 
@@ -111,6 +111,7 @@ class TrustedScope:
                 self.patient_ref,
                 self.scope_fingerprint,
                 self.client_id,
+                *([["space", self.space_id]] if self.space_id else []),
                 *([self.resource_grant.scope_key()] if self.resource_grant else []),
                 *([self.policy_scope] if self.policy_scope else []),
             ],
@@ -120,17 +121,9 @@ class TrustedScope:
         return sha256(material.encode()).hexdigest()
 
     def thread_id(self, conversation_id: str) -> str:
-        return sha256(
-            json.dumps(
-                [
-                    "conversation-v2",
-                    self.scope_hash,
-                    self.agent_kind,
-                    self.consultation_context,
-                    conversation_id,
-                ]
-            ).encode()
-        ).hexdigest()
+        return thread_id_for_scope(
+            self.scope_hash, self.agent_kind, self.consultation_context, conversation_id
+        )
 
     def patient_payload(self, arguments: dict, conversation_id: str = "") -> dict:
         if (
@@ -319,3 +312,15 @@ def trusted_scope_from_inputs(
         position=str(inputs.get("pos") or "").strip(),
         consultation_id=consultation,
     )
+
+
+def owner_key(scope):
+    return fingerprint([scope.tenant_id, scope.end_user_id, scope.role, scope.client_id])
+
+
+def thread_id_for_scope(scope_hash, agent_kind, consultation_context, conversation_id):
+    return sha256(
+        json.dumps(
+            ["conversation-v2", scope_hash, agent_kind, consultation_context, conversation_id]
+        ).encode()
+    ).hexdigest()

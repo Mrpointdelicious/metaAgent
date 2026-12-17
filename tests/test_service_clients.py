@@ -248,6 +248,7 @@ def _tool_ctx(identity: ClientIdentity) -> SimpleNamespace:
 def test_allowed_tools_whitelist_hides_everything_else():
     identity = ClientIdentity("summary", allowed_tools=frozenset({"open_chat_history"}))
     ctx = _tool_ctx(identity)
+    ctx.settings.patient_history_restricted = False
     assert tool_allowed(ctx, "open_chat_history") is True
     assert tool_allowed(ctx, "search_knowledge") is False
     assert tool_allowed(ctx, "get_patient_profile") is False

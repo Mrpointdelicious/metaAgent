@@ -88,6 +88,13 @@ class ChatHistoryAdapter:
 
     async def execute(self, task: TaskSpec, args: dict[str, Any], ctx: RunContext) -> TaskResult:
         del args
+        if ctx.scope.role == "patient" and ctx.settings.patient_history_restricted:
+            return TaskResult(
+                task_id=task.task_id,
+                status="unsupported",
+                code="history_restricted",
+                message="当前角色未获得历史回看权限。",
+            )
         # user_id 来自输入 user（end_user_id），space_id 来自输入 spaceid（scope.space_id）。
         out = build(ctx.scope.end_user_id, ctx.scope.space_id or "")
         evidence = await ctx.repository.save_evidence(
