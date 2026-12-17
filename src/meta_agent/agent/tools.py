@@ -36,6 +36,7 @@ from meta_agent.agent.schemas import (
     TourReportTrendArgs,
     TourTrendArgs,
 )
+from meta_agent.application.patient_context import remember_patient_basic
 from meta_agent.contracts import (
     DomainError,
     HospitalRequest,
@@ -50,6 +51,7 @@ from meta_agent.domains.facts import aware_date
 from meta_agent.domains.hospital import HospitalAdapter
 from meta_agent.domains.irego import IReGoWorkflow
 from meta_agent.domains.knowledge import KnowledgeAdapter
+from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
@@ -450,6 +452,9 @@ async def invoke_tool(ctx, name, args):
             result.evidence_ids = [evidence.evidence_id]
             result.outputs.update(cache_hit=cache_hit)
             body = {**body, "evidence_id": evidence.evidence_id}
+            if name == "get_patient_profile" and result.status in {"succeeded", "partial"}:
+                # 模型显式刷新档案时同步会话快照，后续轮次不再重复取。
+                remember_patient_basic(ctx, from_profile_tool(body))
             if result.status in {"succeeded", "partial"}:
                 data = body.get("data") or {}
                 domain = next(

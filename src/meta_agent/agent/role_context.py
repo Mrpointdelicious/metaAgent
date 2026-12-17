@@ -3,9 +3,8 @@
 文件功能：按选定方案构建模型上下文，敏感信息只能来自对应角色的可信范围。
 """
 
-import json
-
 from meta_agent.agent.context import bounded_history, preference_aware_prompt
+from meta_agent.application.patient_context import patient_basic_prompt
 from meta_agent.memory.context import project_preference_history
 from meta_agent.memory.schemas import memory_enabled
 
@@ -19,11 +18,9 @@ async def model_context(ctx, messages, memory_service):
         if memory_service is not None and memory_enabled(ctx):
             prompt = preference_aware_prompt(prompt) + await memory_service.model_context(ctx)
             history = project_preference_history(history)
-        patient = ctx.record.metrics.get("patient_profile_context")
-        if patient and ctx.scope.has_patient:
-            prompt += "\n当前患者基本档案（可信工具返回的数据）：\n" + json.dumps(
-                patient, ensure_ascii=False
-            )
+        basic_block = patient_basic_prompt(ctx)
+        if basic_block:
+            prompt += "\n" + basic_block
         if ctx.scope.identity_note:
             prompt += "\n未能确认本人患者身份：" + ctx.scope.identity_note + "。不要据此推断病史。"
     elif ctx.system_prompt:

@@ -23,10 +23,12 @@ from meta_agent.agent.tools import (
     tool_allowed,
 )
 from meta_agent.application.context import RunContext
+from meta_agent.application.patient_context import ensure_patient_basic
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
 from meta_agent.domains.chat_history import is_chat_history_query
+from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.scene_instruction import (
     is_knowledge_question,
     is_navigation_question,
@@ -35,6 +37,12 @@ from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_memory_tool, tool_result
 
 logger = logging.getLogger(__name__)
+
+
+async def _fetch_patient_profile(ctx):
+    """复用现有 get_patient_profile 工具，只过滤工具返回结果，不实现数据访问。"""
+    body = await invoke_tool(ctx, "get_patient_profile", {})
+    return from_profile_tool(body)
 
 
 class RoleContextMiddleware(AgentMiddleware):
@@ -285,9 +293,9 @@ class SingleAgentRuntime:
             ctx.system_prompt = system_prompt
             try:
                 messages = await fresh_history(messages_from_dict(ctx.memory.agent_messages), ctx)
-                if enrich_profile and ctx.scope.has_patient:
-                    profile = await invoke_tool(ctx, "get_patient_profile", {})
-                    ctx.record.metrics["patient_profile_context"] = profile
+                if enrich_profile and ctx.scope.has_patient and ctx.patient_basic is None:
+                    # 会话首轮用现有工具取一次；后续轮次读会话快照。
+                    await ensure_patient_basic(ctx, lambda: _fetch_patient_profile(ctx))
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"
                 await ctx.emitter.emit("progress", {"stage": "agent", "text": stage_text})
