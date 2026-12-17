@@ -222,6 +222,54 @@ def test_live_semantic_recall_once_per_turn_and_failure_fallback():
     asyncio.run(check())
 
 
+def test_siliconflow_outage_is_invisible_to_agent_and_preserves_p1(caplog):
+    config = {
+        **VECTORS,
+        "patient_embedding_url": "https://api.siliconflow.cn/v1/embeddings",
+        "patient_embedding_api_key": "synthetic-embedding-key",
+        "patient_embedding_model": "BAAI/bge-m3",
+        "patient_embedding_dim": 1024,
+    }
+    calls = []
+
+    def encode(req):
+        calls.append(json.loads(req.content)["input"])
+        if len(calls) == 1:
+            return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1] * 1024}]})
+        return httpx.Response(400, json={"code": 30001, "message": "private provider error"})
+
+    async def check():
+        async with (
+            runtime(**config) as (c, _),
+            httpx.AsyncClient(transport=httpx.MockTransport(encode)) as mock,
+        ):
+            emb = c.patient_memory.health.embedding
+            await emb.close()
+            emb._client = mock
+            assert receipt(await talk(c, HABIT, "seed", save(HABIT)))["status"] == "success"
+            question = "我平时怎么锻炼？"
+            fallback = await talk(c, question, "offline")
+            assert emb.paused and HABIT in fallback.seen[0][0].content
+            assert {HEALTH_TOOL, TOOL_NAME}.issubset(fallback.seen_tools[0])
+            assert HABIT not in str((await talk(c, PARAPHRASE, "no-semantic")).seen)
+            second = "我通常晚上十点睡觉"
+            saved = await talk(c, second, "save", save(second))
+            assert receipt(saved)["status"] == "success"
+            reader = await talk(c, "我平时几点睡觉？", "read")
+            assert second in reader.seen[0][0].content
+            assert calls == [[HABIT], [question]]
+            prompt = str([m.seen for m in (fallback, saved, reader)])
+            for marker in ("30001", "private provider error", "synthetic-embedding-key"):
+                assert marker not in prompt and marker not in caplog.text
+            assert "embedding_unavailable" not in prompt and "记忆暂时不可用" not in prompt
+
+        async with runtime(**{**config, "patient_embedding_api_key": ""}) as (c, _):
+            assert c.patient_memory.health.embedding is None
+            assert receipt(await talk(c, HABIT, "no-key", save(HABIT)))["status"] == "success"
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize(
     "scope",
     [

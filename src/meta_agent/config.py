@@ -96,6 +96,7 @@ class Settings(BaseSettings):
         env_prefix="META_AGENT__",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        hide_input_in_errors=True,
         extra="ignore",
     )
 
@@ -171,6 +172,7 @@ class Settings(BaseSettings):
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
 
     patient_embedding_url: str = ""
+    patient_embedding_api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     patient_embedding_model: str = Field(default="", max_length=128)
     patient_embedding_revision: str = Field(default="", max_length=128)
     patient_embedding_dim: int = Field(default=1024, ge=1, le=16000)

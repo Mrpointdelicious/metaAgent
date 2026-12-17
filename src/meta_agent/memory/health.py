@@ -149,10 +149,15 @@ def _excluded(text: str) -> bool:
     )
 
 
+def embedding_allowed(text: str) -> bool:
+    """存量自述补索引前也要执行外发检查，不能假定所有数据均由当前版本写入。"""
+    return bool(text.strip()) and not _excluded(_normalized(text))
+
+
 def recall_allowed(query: str) -> bool:
     """主题是检索提示。允许健康相关改述，但不把任意闲聊送入语义检索。"""
     text = _normalized(query)
-    if _excluded(text) or not (topics_for(text) or _HEALTH_INTENT.search(text)):
+    if not embedding_allowed(query) or not (topics_for(text) or _HEALTH_INTENT.search(text)):
         return False
     route = classify_business_query(query)
     return not (route.history or route.navigation_question or route.scene or route.hospital_ops)

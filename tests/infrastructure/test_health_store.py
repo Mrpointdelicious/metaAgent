@@ -73,10 +73,14 @@ async def _vectors(repo, scope, row):
     await repo.setup_vector()
     await repo.vector_ready()
     assert await repo.missing(scope, MODEL) == [row]
+    assert not await repo.has_vectors(scope, MODEL, 2)
     for vector in ([], [True, 0], [0, 0], [1, float("nan")], [float("inf"), 1]):
         with pytest.raises(PreferenceError, match="invalid_embedding"):
             await repo.index(scope, row, MODEL, vector)
     assert await repo.index(scope, row, MODEL, [1, 0])
+    assert await repo.has_vectors(scope, MODEL, 2)
+    assert not await repo.has_vectors(scope, MODEL, 3)
+    assert not await repo.has_vectors(scope, "next", 2)
     # 同一来源版本、同一模型的重复回写不能覆盖已经提交的向量。
     assert await repo.index(scope, row, MODEL, [0, 1])
     assert await repo.missing(scope, MODEL) == []
@@ -88,6 +92,7 @@ async def _vectors(repo, scope, row):
     for key in ("owner", "subject", "scope"):
         other = replace(scope, **{key: uuid4().hex * 2})
         assert not await repo.index(other, row, MODEL, [1, 0])
+        assert not await repo.has_vectors(other, MODEL, 2)
         assert await repo.missing(other, "next") == []
         assert await repo.search(other, MODEL, [1, 0], 0) == []
 
@@ -105,6 +110,7 @@ async def _vectors(repo, scope, row):
         isinstance(r, PreferenceError) and r.code == "memory_version_conflict" for r in results
     )
     assert await repo.search(scope, MODEL, [1, 0], 0) == []
+    assert not await repo.has_vectors(scope, MODEL, 2)
     assert await repo.missing(scope, MODEL) == [fresh]
     assert await repo.index(scope, fresh, MODEL, [0, 1])
     assert not await repo.index(scope, row, MODEL, [1, 0])

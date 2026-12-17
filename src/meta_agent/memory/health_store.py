@@ -150,6 +150,13 @@ class InMemoryHealthRepository:
     async def missing(self, scope, model_key: str, limit=3) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if self._embedding(r, model_key) is None][:limit]
 
+    async def has_vectors(self, scope, model_key: str, dim: int) -> bool:
+        return any(
+            len(vector) == dim
+            for row in self._eligible(scope)
+            if (vector := self._embedding(row, model_key)) is not None
+        )
+
     async def index(self, scope, row: HealthRecord, model_key: str, embedding: list[float]) -> bool:
         _keys(scope)
         values = _vector(model_key, embedding)
@@ -184,6 +191,11 @@ _ORDER = " ORDER BY h.updated_at DESC,h.memory_id LIMIT %s"
 _MATCH = (
     "e.memory_id=h.memory_id AND e.model_key=%s "
     "AND e.source_version=h.version AND e.input_hash=h.input_hash"
+)
+_ELIGIBLE_VECTORS = (
+    "FROM memory.patient_health_memory h "
+    f"JOIN memory.agent_memory_embedding e ON {_MATCH} "
+    f"WHERE {_VALID} AND e.embedding_dim=%s"
 )
 
 
@@ -303,6 +315,14 @@ class PostgresHealthRepository:
             (*_keys(scope), model_key, limit),
         )
 
+    async def has_vectors(self, scope, model_key: str, dim: int) -> bool:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"SELECT EXISTS (SELECT 1 {_ELIGIBLE_VECTORS})",
+                (model_key, *_keys(scope), dim),
+            )
+            return (await cur.fetchone())[0]
+
     async def index(self, scope, row: HealthRecord, model_key: str, embedding: list[float]) -> bool:
         values = _vector(model_key, embedding)
         async with self.pool.connection() as conn, conn.transaction():
@@ -341,10 +361,7 @@ class PostgresHealthRepository:
         query = _vector(model_key, embedding)
         # 先物化同一授权范围和维度的候选，防止优化器提前计算不同维度向量的距离。
         return await self._read(
-            f"WITH eligible AS MATERIALIZED (SELECT {_FIELDS},e.embedding "
-            "FROM memory.patient_health_memory h "
-            f"JOIN memory.agent_memory_embedding e ON {_MATCH} "
-            f"WHERE {_VALID} AND e.embedding_dim=%s), "
+            f"WITH eligible AS MATERIALIZED (SELECT {_FIELDS},e.embedding {_ELIGIBLE_VECTORS}), "
             "ranked AS (SELECT *,1-(embedding OPERATOR(public.<=>) %s::public.vector) AS score "
             "FROM eligible) "
             f"SELECT {_FIELDS} FROM ranked h WHERE score BETWEEN %s AND 1 "

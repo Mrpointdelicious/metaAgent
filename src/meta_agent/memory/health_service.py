@@ -85,7 +85,7 @@ class HealthMemoryService:
         return ctx.health_session
 
     def _schedule(self, ctx, session):
-        if not self.embedding:
+        if not self.embedding or self.embedding.paused:
             return
         session.dirty = True
         if session.task and not session.task.done():
@@ -124,12 +124,19 @@ class HealthMemoryService:
         self._schedule(ctx, session)
 
     async def _semantic(self, ctx, session):
-        if not self.embedding or _PRIVATE.search(ctx.query):
+        if not self.embedding or self.embedding.paused or _PRIVATE.search(ctx.query):
             return []
         if not session.queried:
             session.queried = True
+            # 当前患者尚无可检索向量时只补索引，避免向外部服务发送本轮问题。
+            available = await self.repository.has_vectors(
+                session.scope, self.embedding.model_key, self.embedding.dim
+            )
+            if _scope(ctx) != session.scope:
+                raise PreferenceError("memory_owner_mismatch")
             self._schedule(ctx, session)
-            session.vector = await self.embedding.query(ctx.query)
+            if available:
+                session.vector = await self.embedding.query(ctx.query)
         if session.vector is None:
             return []
         return await self.repository.search(

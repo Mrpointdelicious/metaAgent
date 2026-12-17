@@ -34,7 +34,20 @@
 1. 沿用 M1 的 PostgreSQL 连接。只启用 P1 时保留空的 `META_AGENT__PATIENT_EMBEDDING_URL`。
 2. P2 需在数据库服务器安装匹配主版本的 pgvector，在目标库执行 `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`。默认 Compose 镜像不含扩展。新建环境可用 `META_AGENT_POSTGRES_IMAGE` 指定含 pgvector 的 PostgreSQL 15 镜像。已有环境按原发行版安装扩展，先验证数据卷和备份恢复兼容性。
 3. 按 [.env.example](.env.example) 填写获准处理患者文本的向量服务完整端点、模型名、修订、维度和最低余弦相似度。接口接受 `POST /v1/embeddings`，请求体为 `{"model":"模型名","input":["文本"]}`，响应为 `{"data":[{"index":0,"embedding":[1.0,0.0]}]}`。仅使用经授权的服务，禁止设置含患者凭证的 URL。更换模型或预处理时更新修订。
-4. 配置后执行 `python -m meta_agent.infrastructure.migrate` 再启动服务。P2 直接参与回答。每轮至多编码一次问题，写入提交后在本轮授权内异步补齐向量。未完成的条目在后续同范围的相关请求中重试。向量服务异常时仍可按主题读取，关闭向量服务不删除源数据。
+4. 配置后执行 `python -m meta_agent.infrastructure.migrate` 再启动服务。仅在该患者当前授权范围内有同模型、同维度的有效向量时编码问题，每轮至多一次。写入提交后在本轮授权内异步补齐向量，每批至多 3 条。未完成的条目会在后续同范围的相关请求中重试。
+
+### 复用 MaxKB 所用的硅基流动 API
+
+MetaAgent 直连[硅基流动向量接口](https://api-docs.siliconflow.cn/docs/api/embeddings-post)，向量存入自己的 PostgreSQL。启用前确认允许向该服务发送符合条件的当轮问题和患者自述。请在部署环境单独注入 `META_AGENT__PATIENT_EMBEDDING_API_KEY` 原始密钥，代码只向下列 HTTPS 端点发送 Bearer 请求头。无鉴权内网服务保留空密钥。
+
+```dotenv
+META_AGENT__PATIENT_EMBEDDING_URL=https://api.siliconflow.cn/v1/embeddings
+META_AGENT__PATIENT_EMBEDDING_MODEL=BAAI/bge-m3
+META_AGENT__PATIENT_EMBEDDING_REVISION=siliconflow-v1
+META_AGENT__PATIENT_EMBEDDING_DIM=1024
+```
+
+缺密钥、超时或响应异常时只停用 P2，P1 主题读取、自述写入与回复偏好继续工作。故障信息不传给 Agent 或患者。收到 HTTP 401、402、403、429 或服务错误码 `30001` 后，本进程暂停语义查询和补索引 60 秒，期满后随下一次符合条件的请求恢复尝试。清空 URL 和密钥并重启即可关闭 P2，已有记忆保留。
 
 ## M2 运行归档（可选）
 
