@@ -321,6 +321,29 @@ def test_live_semantic_recall_once_per_turn_and_failure_fallback():
     asyncio.run(check())
 
 
+def test_recalled_habit_is_not_a_general_knowledge_question(monkeypatch):
+    async def check():
+        async with runtime(**VECTORS) as (c, _):
+            encode = AsyncMock(return_value=[[1, 0]])
+            monkeypatch.setattr(c.patient_memory.health.embedding, "_encode", encode)
+            habit = "我每天晚饭后散步半小时来提升体能"
+            await talk(c, habit, "save", save(habit))
+            query = "我每天晚饭后花半小时提升体能的生活习惯是什么？"
+            assert not topics_for(query)
+            personal = await talk(c, query, "personal")
+            prompt = personal.seen[0][0].content
+            assert habit in prompt and "先检索知识资料" not in prompt
+            assert "search_knowledge" not in personal.seen_tools[0]
+            for i, question in enumerate(
+                ("如何提升体能？", "我的运动习惯是什么，怎么改善？", "我应该养成的运动习惯是什么？")
+            ):
+                mixed = await talk(c, question, f"general-{i}")
+                assert "search_knowledge" in mixed.seen_tools[0]
+                assert "先检索知识资料" in mixed.seen[0][0].content
+
+    asyncio.run(check())
+
+
 def test_siliconflow_outage_is_invisible_to_agent_and_preserves_p1(caplog):
     config = {
         **VECTORS,

@@ -6,6 +6,7 @@
 import inspect
 import logging
 import re
+from dataclasses import replace
 from typing import Any
 
 from langchain.agents import create_agent
@@ -42,6 +43,7 @@ from meta_agent.domains.scene_instruction import (
     is_navigation_question,
 )
 from meta_agent.memory.context import without_health_calls
+from meta_agent.memory.health import asks_about_own_habits
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
@@ -111,6 +113,15 @@ class RoleContextMiddleware(AgentMiddleware):
                 ctx, request.messages, self.memory_service, private_blocks=private_blocks
             )
         prompt = base_prompt + f"\n当前时间：{utcnow().isoformat()}。"
+        # “我的习惯是什么”也会命中通用知识问句。已注入本人自述时避免重复引导检索。
+        if (
+            any(block.startswith("\n<patient_health_memory>") for block in private_blocks)
+            and not (route.patient or route.scene or route.navigation_question)
+            and asks_about_own_habits(ctx.query)
+        ):
+            route = replace(route, knowledge=False)
+            tools = [tool for tool in tools if tool.name != "search_knowledge"]
+            prompt += "\n本轮仅询问本人习惯或目标。只依据相符的本人自述回答，信息不足时说明。"
         knowledge_tool = next((t.name for t in tools if t.name == "search_knowledge"), None)
         if is_navigation_question(ctx.query) and knowledge_tool:
             domain = "的 product 领域（场景库）" if knowledge_tool == "search_knowledge" else ""

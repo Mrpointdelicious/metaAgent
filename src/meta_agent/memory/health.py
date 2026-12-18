@@ -154,6 +154,18 @@ def embedding_allowed(text: str) -> bool:
     return bool(text.strip()) and not _excluded(_normalized(text))
 
 
+def asks_about_own_habits(query: str) -> bool:
+    """只识别单独询问本人习惯、目标的句子，混合请求仍按原业务意图处理。"""
+    text = _normalized(query).strip()
+    return bool(
+        re.fullmatch(
+            r"(?:我|本人)[^,;。!?\n]{0,60}(?:习惯|目标)(?:是什么|有哪些|是哪(?:个|些))[?。]?",
+            text,
+        )
+        and not re.search(r"建议|如何|怎么|为什么|应该|推荐|解释|介绍|顺便|另外|同时|并且", text)
+    )
+
+
 def recall_allowed(query: str) -> bool:
     """主题是检索提示。允许健康相关改述，但不把任意闲聊送入语义检索。"""
     text = _normalized(query)
