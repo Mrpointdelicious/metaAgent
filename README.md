@@ -130,8 +130,8 @@ Dify RAG 尚未接入。服务对外采用 Dify chat-messages 契约：`POST /v1
 `/v1/chat`、`/compat/dify/v1/chat-messages`）接收 Dify 请求、返回 `message`/`message_end` 事件；
 `/compat/dify/v1/workflows/run` 仍返回 HTTP 501。
 
-`workflows/irego.py` 和 `graph/builder.py` 的保留路径同样使用 v2；运行凭证通过
-LangGraph runtime context 注入，不进入可序列化状态。默认容器使用单 Agent 入口。执行目标和动作是数组，没有五个固定输出槽位。
+默认容器使用单 Agent 入口。运行凭证通过 LangGraph runtime context 注入，不进入可序列化状态。
+执行目标和动作使用数组。
 
 ## legacy 模式的 IReGo 工作流
 
