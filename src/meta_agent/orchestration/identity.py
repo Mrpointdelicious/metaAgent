@@ -3,6 +3,7 @@
 文件功能：规范化已认证患者身份与康复范围，隔离会话和短期凭证。
 """
 
+import base64
 import json
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -55,6 +56,24 @@ class PatientIdentity(StrictModel):
         return value
 
 
+def _patient_self_claim(token: str, user: str) -> bool:
+    """只在 V2 接口已验签并成功绑定后区分本人、学生与医生委托。"""
+    try:
+        prefix, body, signature = token.split(".")
+        if prefix != "patient_identity_v2" or not signature.strip():
+            return False
+        claims = json.loads(base64.b64decode(body + "=" * (-len(body) % 4), b"-_", validate=True))
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(claims, dict)
+        and claims.get("purpose") == "patient_rehab_v2"
+        and claims.get("actor_role") == "patient"
+        and claims.get("subject") == user
+        and claims.get("doctor_delegation") is None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class TrustedScope:
     tenant_id: str
@@ -85,8 +104,10 @@ class TrustedScope:
         default=False, repr=False, compare=False, kw_only=True
     )
 
-    # 只取可信身份回包，不接受前端 inputs 或模型参数。授权撤回不改变 M1 会话键。
-    health_memory_consent: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # 仅由成功的身份绑定产生，不接受 inputs 指定，不改变 M1 会话键。
+    verified_patient_self: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # 旧入口有时将学生等身份路由到默认角色。身份提示只能收紧权限。
+    patient_entry: bool = field(default=True, kw_only=True, repr=False, compare=False)
 
     @property
     def has_patient(self) -> bool:
@@ -162,8 +183,9 @@ class TrustedScope:
             self,
             patient_ref=data["patient_ref"],
             scope_fingerprint=query["scope_fingerprint"],
-            health_memory_consent=bool(self.identity_context_token)
-            and data.get("health_memory_consent") is True,
+            verified_patient_self=_patient_self_claim(
+                self.identity_context_token, self.end_user_id
+            ),
         )
 
 
@@ -316,6 +338,7 @@ def trusted_scope_from_inputs(
         scope,
         token,
         allow_unsigned_patient_identity=not require_identity_token,
+        patient_entry=inputs.get("identity") in (None, "", "patient", "患者"),
         position=str(inputs.get("pos") or "").strip(),
         consultation_id=consultation,
     )

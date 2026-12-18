@@ -92,7 +92,7 @@ class HealthMemoryService:
             return
 
         async def authorize():
-            # 请求入口已解析签名身份。任务不能越过本次运行，也不持久化授权令牌。
+            # 复核本次请求绑定的患者和访问策略。任务不能越过本次运行。
             return _scope(ctx)
 
         async def fill():

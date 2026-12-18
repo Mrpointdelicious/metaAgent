@@ -48,14 +48,14 @@ def test_recheck_authorization_after_index_probe(monkeypatch):
             ctx = context(c, PARAPHRASE, scope=bind_access_scope(S, c.settings))
 
             async def revoke(*args):
-                ctx.scope = replace(ctx.scope, health_memory_consent=False)
+                ctx.scope = replace(ctx.scope, patient_ref=None)
                 return True
 
             encode = AsyncMock(return_value=[[1, 0]])
             monkeypatch.setattr(health.embedding, "_encode", encode)
             monkeypatch.setattr(health.repository, "has_vectors", revoke)
             assert await health.model_context(ctx) == ""
-            assert not ctx.scope.health_memory_consent
+            assert not ctx.scope.has_patient
             assert ctx.health_session.task is None
             encode.assert_not_awaited()
 

@@ -105,6 +105,19 @@ def ordinary_patient_scope(scope) -> bool:
     )
 
 
+def health_memory_allowed(scope, settings) -> bool:
+    """读、写与补索引共用同一绑定结果，免签只允许服务端明确列出的测试范围。"""
+    if not scope.has_patient or not scope.patient_entry:
+        return False
+    if scope.identity_context_token:
+        return scope.verified_patient_self
+    return (
+        scope.allow_unsigned_patient_identity
+        and not settings.patient_identity_require_token
+        and scope.scope_hash in settings.patient_memory_unsigned_test_scopes
+    )
+
+
 def memory_enabled(ctx, tool=TOOL_NAME) -> bool:
     health = tool == HEALTH_TOOL
     capability = "patient.health_memory" if health else "patient.preference"
@@ -115,10 +128,7 @@ def memory_enabled(ctx, tool=TOOL_NAME) -> bool:
     return (
         tool in MEMORY_TOOLS
         and ctx.settings.patient_memory_enabled
-        and (
-            not health
-            or (bool(ctx.scope.identity_context_token) and ctx.scope.health_memory_consent)
-        )
+        and (not health or health_memory_allowed(ctx.scope, ctx.settings))
         and ordinary_patient_scope(ctx.scope)
         and getattr(client, "flow", "") in ("", "default")
         and (record is None or record.metrics.get("branch", "default") == "default")

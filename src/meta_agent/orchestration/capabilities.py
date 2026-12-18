@@ -14,7 +14,7 @@ from meta_agent.medical_tools.registry import (
     IRETOUR_REPORT_ENDPOINTS,
     PATIENT_ENDPOINTS,
 )
-from meta_agent.memory.schemas import HEALTH_TOOL, ordinary_patient_scope
+from meta_agent.memory.schemas import HEALTH_TOOL, health_memory_allowed, ordinary_patient_scope
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
 from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
 
@@ -168,9 +168,7 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         and not scope.has_patient
     ):
         return "patient_required"
-    if capability == "patient.health_memory" and not (
-        scope.identity_context_token and scope.health_memory_consent
-    ):
+    if capability == "patient.health_memory" and not health_memory_allowed(scope, settings):
         return "patient_required"
     if (
         capability in {"patient.preference", "patient.health_memory"}

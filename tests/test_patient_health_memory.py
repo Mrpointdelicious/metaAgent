@@ -14,9 +14,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from meta_agent.agent.tools import tool_allowed
+from meta_agent.app import create_app
 from meta_agent.flows.default import Flow
 from meta_agent.memory.context import project_preference_history, without_health_calls
 from meta_agent.memory.health import topics_for
@@ -26,13 +28,14 @@ from meta_agent.orchestration.capabilities import bind_access_scope, denial
 from meta_agent.tools.demo import demo_response
 from tests.helpers.identity import patient_scope
 from tests.helpers.integration import context
+from tests.helpers.memory_identity import bound_patient
 from tests.helpers.runtime import Backend, request, runtime
 from tests.helpers.settings import AppTestSettings
 from tests.test_archive_model import trace_for
-from tests.test_patient_memory import SCOPE, activate, preference
+from tests.test_patient_memory import SCOPE, RecordingModel, activate, preference
 from tests.test_single_agent import tool_call
 
-S = replace(SCOPE, health_memory_consent=True)
+S = bound_patient(SCOPE)
 VECTORS = dict(
     patient_memory_enabled=True,
     patient_embedding_url="http://localhost:9876/v1/embeddings",
@@ -68,15 +71,112 @@ async def talk(c, query, rid, *actions, scope=S):
     return model
 
 
-def test_signed_binding_requires_explicit_trusted_account_grant():
+def test_health_memory_uses_existing_patient_binding():
     body = demo_response("resolve_patient_identity", S.patient_payload({}))
-    for value in (None, "", 1, "true", False, True):
-        body["data"]["health_memory_consent"] = value
-        assert S.bind(body).health_memory_consent is (value is True)
-    unsigned = replace(S, identity_context_token="", allow_unsigned_patient_identity=True)
-    assert unsigned.has_patient and not unsigned.bind(body).health_memory_consent
+    assert S.verified_patient_self and S.scope_hash == SCOPE.scope_hash
+    assert not bound_patient(SCOPE, actor_role="student").verified_patient_self
+    assert not bound_patient(SCOPE, subject="other").verified_patient_self
+    assert not bound_patient(SCOPE, purpose="doctor_rehab_v2").verified_patient_self
+    assert not bound_patient(SCOPE, doctor_delegation={}).verified_patient_self
+    for token in (" ", "patient_identity_v2.!.x", "doctor_identity_v2.abcd.x", "opaque"):
+        assert not replace(S, identity_context_token=token).bind(body).verified_patient_self
     assert not {"owner", "scope", "patient_id", "confirmed"}.intersection(build_health_tool().args)
     assert build_health_tool().args["action"]["enum"] == ["create", "update"]
+
+
+def test_unsigned_exception_requires_exact_bound_scope():
+    settings = AppTestSettings(patient_memory_enabled=True, patient_identity_require_token=False)
+    scope = replace(SCOPE, identity_context_token="", allow_unsigned_patient_identity=True)
+    scope = bind_access_scope(scope, settings)
+
+    def allowed(candidate):
+        ctx = SimpleNamespace(scope=candidate, settings=settings, health_memory_unavailable=False)
+        result = memory_enabled(ctx, HEALTH_TOOL)
+        assert tool_allowed(ctx, HEALTH_TOOL) is result
+        assert (denial(candidate, settings, HEALTH_TOOL) is None) is result
+        return result
+
+    assert not allowed(scope)
+    settings.patient_memory_unsigned_test_scopes = frozenset({scope.scope_hash})
+    assert allowed(scope)
+    for change in (
+        {"patient_ref": None},
+        {"patient_ref": "other"},
+        {"scope_fingerprint": "new"},
+        {"end_user_id": "other"},
+        {"client_id": "secondary"},
+        {"tenant_id": "other"},
+        {"space_id": "other"},
+        {"policy_scope": "new"},
+        {"identity_context_token": " "},
+        {"consultation_id": "visit"},
+        {"agent_kind": "ai_summary"},
+        {"role": "clinician"},
+        {"role": "student"},
+    ):
+        assert not allowed(replace(scope, **change))
+    settings.patient_identity_require_token = True
+    assert not allowed(scope)
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_health_memory_via_patient_chat(settings, auth_headers, monkeypatch, signed):
+    settings.orchestration_mode = "agent"
+    settings.patient_memory_enabled = True
+    settings.patient_identity_require_token = signed
+    settings.patient_basic_enabled = False
+    settings.default_tenant_id = S.tenant_id
+    inputs = {"role": "patient", "patient_identity": S.patient_identity.model_dump()}
+    if signed:
+        inputs["identity_context_token"] = S.identity_context_token
+    else:
+        bound = bind_access_scope(S, settings)
+        settings.patient_memory_unsigned_test_scopes = frozenset({bound.scope_hash})
+    model = RecordingModel(
+        messages=iter(
+            [
+                save(HABIT),
+                AIMessage("已保存。"),
+                AIMessage("已找到。"),
+                AIMessage("无记录。"),
+                AIMessage("无记录。"),
+            ]
+        )
+    )
+    monkeypatch.setattr("meta_agent.infrastructure.container.create_planner_model", lambda _: model)
+    with TestClient(create_app(settings)) as client:
+
+        def chat(query, data):
+            response = client.post(
+                "/v1/chat",
+                headers=auth_headers,
+                json={
+                    "user": S.end_user_id,
+                    "query": query,
+                    "inputs": data,
+                    "conversation_id": "",
+                    "response_mode": "blocking",
+                },
+            )
+            assert response.status_code == 200
+            return response.json()["conversation_id"]
+
+        original = chat(HABIT, inputs)
+        assert receipt(model)["status"] == "success"
+        assert chat("我平时什么时候锻炼？", inputs) != original
+        assert HABIT in model.seen[-1][0].content
+        chat("我平时什么时候锻炼？", dict(inputs, identity="学生"))
+        assert HEALTH_TOOL not in model.seen_tools[-1]
+        assert HABIT not in model.seen[-1][0].content
+        other = dict(inputs, verified_patient_self=True, scope_hash=S.scope_hash)
+        other.pop("identity_context_token", None)
+        if signed:
+            other.pop("patient_identity")
+        else:
+            other["space_id"] = "other"
+        chat("我平时什么时候锻炼？", other)
+        assert HEALTH_TOOL not in model.seen_tools[-1]
+        assert HABIT not in model.seen[-1][0].content
 
 
 def test_health_write_no_confirmation_scoped_recall_update_and_m2():
@@ -106,20 +206,19 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
             for i, other in enumerate(
                 (
                     SCOPE,
-                    replace(patient_scope("tenant", "actor", "333"), health_memory_consent=True),
+                    bound_patient(patient_scope("tenant", "actor", "333")),
                     replace(S, space_id="other"),
-                    replace(patient_scope("tenant", "other", "3799"), health_memory_consent=True),
+                    bound_patient(patient_scope("tenant", "other", "3799")),
                     replace(S, client_id="secondary"),
                     replace(S, tenant_id="other"),
-                    replace(
+                    bound_patient(
                         patient_scope(
                             "tenant",
                             "actor",
                             "3799",
                             data_scope="current_tenant",
                             current_business_id=7,
-                        ),
-                        health_memory_consent=True,
+                        )
                     ),
                     replace(S, role="clinician"),
                 )

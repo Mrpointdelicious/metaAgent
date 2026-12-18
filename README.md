@@ -22,7 +22,9 @@
 
 ## P1 / P2 普通患者长期记忆
 
-仅普通患者主 Agent 可用。开启 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好仍按账号读取。健康记忆要求签名身份，现有 `resolve_patient_identity` 成功绑定并在 `data.health_memory_consent` 返回布尔值 `true`。该授权按请求核验，缺失、免签或撤回后新请求不读写健康记忆。使用工具白名单的客户端在原有 `get_patient_profile` 等业务权限基础上添加 `manage_patient_health_memory`。不采信前端自报的授权或患者范围。
+仅普通患者主 Agent 可用。开启 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好仍按账号读取。健康记忆复用聊天入口的 `resolve_patient_identity` 绑定结果，要求经该接口校验的 V2 患者本人凭据。学生、医生委托、问诊和未绑定身份不能使用。MetaAgent 直接读写 PostgreSQL 并调用向量服务，AI_WebApi 无需新增字段或记忆接口。使用工具白名单时加入 `manage_patient_health_memory`。
+
+仅测试服务器可为免签的合成患者配置 `META_AGENT__PATIENT_MEMORY_UNSIGNED_TEST_SCOPES`，格式为绑定后完整 `scope_hash` 的 JSON 数组。先核实测试账号和患者角色，再使用与实际请求相同的服务端身份绑定、客户端及权限策略计算范围。默认值 `[]`。要求现有免签通路已开启且身份解析成功。配置不接受手机号、用户 ID 或通配符。用户、患者、租户、空间、客户端及权限范围变化后需要重新核实。移除配置并重载即可关闭该测试例外。
 
 | 阶段 | PostgreSQL 表 | 行为 |
 | --- | --- | --- |

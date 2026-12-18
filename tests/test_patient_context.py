@@ -26,6 +26,7 @@ from meta_agent.roles import ROLE_AGENTS
 from meta_agent.tools.demo import demo_response
 from tests.helpers.identity import patient_scope
 from tests.helpers.integration import context
+from tests.helpers.memory_identity import bound_patient
 from tests.helpers.runtime import request, runtime
 from tests.test_archive_model import payloads, trace_for
 from tests.test_patient_memory import SCOPE, activate
@@ -264,7 +265,7 @@ def test_cached_snapshot_is_bound_to_profile_access_patient_and_scope():
 def test_agent_snapshot_reuses_live_evidence_and_keeps_memory_separate():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, backend):
-            scope = replace(SCOPE, health_memory_consent=True)
+            scope = bound_patient(SCOPE)
             model = activate(c, [AIMessage("第一轮")])
             first = await c.application.execute(request("我今年多大？", scope=scope))
             assert first.record.metrics["patient_basic_status"] == "loaded"
@@ -359,7 +360,7 @@ def test_optional_prefetch_timeout_is_not_a_failed_request():
 def test_profile_cache_and_long_term_recall_share_prompt_but_remain_distinct_in_m2():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, backend):
-            scope = replace(SCOPE, health_memory_consent=True)
+            scope = bound_patient(SCOPE)
             statement = "我平时只能在晚饭后锻炼"
             args = {"content": {"kind": "routine", "statement": statement}}
             activate(c, [tool_call(HEALTH_TOOL, args), AIMessage("已保存。")])
