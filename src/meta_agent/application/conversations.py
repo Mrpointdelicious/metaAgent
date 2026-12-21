@@ -7,11 +7,12 @@ from dataclasses import replace
 
 from pydantic import ConfigDict, Field
 
+from meta_agent.application.history import OnlineHistory
 from meta_agent.application.legacy_conversations import load_legacy_conversation
 from meta_agent.contracts import DomainError, StrictModel, fingerprint, identifier, utcnow
 from meta_agent.domains.routing import CLINICAL_BRANCHES, ConversationKind, route_from_inputs
 from meta_agent.infrastructure.locks import ThreadLockRegistry
-from meta_agent.orchestration.identity import space_id_from_inputs
+from meta_agent.orchestration.identity import space_id_from_inputs, thread_id_for_scope
 
 
 class ConversationBinding(StrictModel):
@@ -28,6 +29,15 @@ class ConversationBinding(StrictModel):
     source_app: str = ""
     caller_conversation_id: str = ""
     created_at: float = Field(default_factory=lambda: utcnow().timestamp())
+
+    @property
+    def thread(self):
+        return thread_id_for_scope(
+            self.authorization_scope,
+            self.agent_kind,
+            self.consultation_context,
+            self.conversation_id,
+        )
 
 
 def owner_key(scope):
@@ -66,10 +76,19 @@ def consultation_inputs(inputs):
     return values
 
 
-class ConversationSelector:
+class ConversationSelector(OnlineHistory):
     def __init__(self, repository):
-        self.repository = repository
+        # M1：继承 OnlineHistory 获得三表历史读写；binding 仍存 store 以兼容旧会话迁移。
+        super().__init__(repository)
         self.locks = ThreadLockRegistry()
+
+    @staticmethod
+    def binding_from_row(row):
+        data = {k: row[k] for k in ConversationBinding.model_fields if k != "owner"}
+        binding = ConversationBinding(owner=row["owner_key"], **data)
+        if binding.thread != row["thread_id"]:
+            raise DomainError("chat_history_inconsistent", "会话绑定校验失败。")
+        return binding
 
     async def get(self, scope, conversation_id):
         data = await self.repository.get(
@@ -141,7 +160,7 @@ class ConversationSelector:
             if self.repository.settings.legacy_conversation_client == scope.client_id
             else []
         )
-        for role in ("patient", "clinician", "operator"):
+        for role in ("patient", "clinician"):
             candidate = replace(scope, role=role)
             ids = (
                 [conversation_id]
@@ -285,6 +304,12 @@ class ConversationSelector:
                 caller_conversation_id=caller_id,
             )
             await self.save(binding)
+            # M1：把新会话同步注册到三表目录，turn 写入与历史回看以三表为准。
+            # alias 仅在桥接场景写入，普通会话传空键，避免同用户多会话共用别名冲突。
+            selected = replace(scope, agent_kind=kind, consultation_context=context)
+            await self.history.create(
+                binding, binding.thread, scope=selected, alias_key=alias_key if source_app else ""
+            )
             if source_app:
                 await self.repository.put(
                     "conversation_aliases_v2",

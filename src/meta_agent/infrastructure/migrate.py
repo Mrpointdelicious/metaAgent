@@ -1,6 +1,6 @@
 """
 创建日期：2026-09-12
-文件功能：在部署前初始化 LangGraph 表及独立的患者非医疗偏好表。
+文件功能：在部署前初始化 LangGraph 表、患者偏好表及 P1 患者健康记忆表。
 """
 
 import asyncio
@@ -15,6 +15,8 @@ async def migrate(settings: Settings) -> None:
     from psycopg.conninfo import make_conninfo
     from psycopg_pool import AsyncConnectionPool
 
+    from meta_agent.infrastructure.chat_history_pg import PostgresChatHistoryRepository
+    from meta_agent.memory.health_store import PostgresHealthRepository
     from meta_agent.memory.postgres import PostgresPreferenceRepository
 
     if not settings.postgres_dsn:
@@ -25,7 +27,18 @@ async def migrate(settings: Settings) -> None:
     async with AsyncPostgresStore.from_conn_string(dsn) as store:
         await store.setup()
     async with AsyncConnectionPool(dsn, min_size=1, max_size=1, open=False) as pool:
+        # M1 会话三表：目录、轮次、别名。
+        await PostgresChatHistoryRepository(pool).setup()
         await PostgresPreferenceRepository(pool).setup()
+        if settings.patient_memory_enabled:
+            health = PostgresHealthRepository(pool)
+            await health.setup()
+            if settings.patient_embedding_url:
+                await health.setup_vector()
+        if settings.chat_archive_enabled:
+            from meta_agent.archive.store import PostgresArchiveStore
+
+            await PostgresArchiveStore(pool).migrate()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,14 @@ import re
 import time
 from typing import Any
 
+from meta_agent.adapters.chat_content import (
+    filter_legacy_action_delivery,
+    history_save_failure,
+    normalize_artifact_item,
+    project_event,
+    sanitize_display_text,
+    scene_action,
+)
 from meta_agent.contracts import OutboundEvent, RunRecord, identifier
 
 
@@ -42,10 +50,12 @@ class DifyEventFactory:
             "created_at": _now(),
         }
 
-    def message(self, answer: str) -> dict[str, Any]:
+    def message(self, answer: str, metadata: dict | None = None) -> dict[str, Any]:
         body = self._envelope("message")
         body["mode"] = "chat"
         body["answer"] = answer
+        if metadata:
+            body["metadata"] = metadata
         return body
 
     def message_end(self, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -186,6 +196,42 @@ def split_answer_segments(text: str) -> list[str]:
     return segments
 
 
+def split_json_frames(text: str) -> list[str]:
+    """把一行 JSON 按顶层逗号切成多帧，各帧拼接严格等于原文。
+
+    用于 streaming 的五键 answer：前端逐帧累加 answer 即还原完整 JSON。
+    切点只取对象/数组第一层的逗号，跳过字符串内(含转义)与嵌套结构，
+    因此 text 值里出现逗号、引号或 '{' 都不会被误切。非 JSON 文本原样单帧。
+    """
+    if not text or not text.lstrip().startswith("{"):
+        return [text]
+    frames: list[str] = []
+    start, depth = 0, 0
+    in_string, escape = False, False
+    for i, ch in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == "," and depth == 1:
+            frames.append(text[start:i + 1])
+            start = i + 1
+    frames.append(text[start:])
+    if "".join(frames) != text:
+        return [text]
+    return frames
+
+
 class DifyEventAdapter:
     """把内部 OutboundEvent 转成 Dify chat-messages 的 SSE 帧；无关事件返回空串。
 
@@ -194,8 +240,16 @@ class DifyEventAdapter:
     当作一个 node，串行工具由下一个 progress 或终态事件触发 node_finished。
     """
 
-    def __init__(self, record: RunRecord) -> None:
+    def __init__(self, record: RunRecord, *, structured=False, views=None, settings=None) -> None:
         self.record = record
+        self.structured = structured
+        self.views = {} if views is None else views
+        self.settings = settings
+        self.dispatched_action_ids: list[str] = []
+        self._sent_actions: set[str] = set()
+        self._sent_reports: set[str] = set()
+        self._pending_reports: dict[str, dict] = {}
+        self._save_failure: OutboundEvent | None = None
         self.factory = DifyEventFactory(record.run_id, record.conversation_id)
         self._workflow_started = False
         self._workflow_finished = False
@@ -232,7 +286,11 @@ class DifyEventAdapter:
                 node["index"],
                 _dify_status(outcome),
                 node_type=node_type,
-                outputs=result.outputs if result is not None else None,
+                outputs=(
+                    result.model_dump(mode="json")["outputs"]
+                    if result is not None and self._save_failure is None
+                    else None
+                ),
                 error=error,
             )
         )
@@ -240,7 +298,44 @@ class DifyEventAdapter:
     def _finish_open_nodes(self) -> str:
         return "".join(self._finish_node(tid) for tid in list(self._nodes.keys()))
 
+    def _take_reports(self, links=None):
+        """增量路径只消费已经到达的事件，剩余制品在 completed 时补发。"""
+        reports = []
+        for ref in list(self._pending_reports):
+            if links is not None and ref not in links:
+                continue
+            payload = self._pending_reports.pop(ref)
+            self._sent_reports.add(ref)
+            reports.append(
+                normalize_artifact_item(payload, links.get(ref) if links else None, self.settings)
+            )
+        return reports
+
+    def _structured_message(self, event):
+        """结构化流式：只收集文本，不在此发任何 message 帧。
+
+        五键 answer（text/voice/actions/artifacts/timestamp）在 completed 时
+        由 SettledDifyAdapter 一次性打包，再切成多帧下发；前端逐帧累加 answer
+        即还原与 blocking 完全一致的完整五键 JSON。
+        """
+        text, _ = project_event(
+            self.record, event, self.views, readonly=False, settings=self.settings
+        )
+        if text:
+            self._answer_texts.append(text)
+        return ""
+
     def encode(self, event: OutboundEvent) -> str:
+        self.dispatched_action_ids = []
+        # 模型可以在发送端消费队列之前完成。失败已知时不再交付队列中尚未发送的操作。
+        if event.type == "task_failed" and event.payload.get("code") == "chat_history_save_failed":
+            self._save_failure = event
+        elif self.record.status == "failed" and self._save_failure is None:
+            self._save_failure = history_save_failure(self.record)
+        if self._save_failure is not None:
+            self._pending_reports.clear()
+            if event.type in {"action_ready", "answer_part", "clarification", "artifact_ready"}:
+                return ""
         if event.type == "accepted":
             if self._workflow_started:
                 return ""
@@ -256,32 +351,65 @@ class DifyEventAdapter:
             self._next_index += 1
             self._nodes[task_id] = {"index": index}
             return prefix + encode_sse(self.factory.node_started(task_id, title, index, node_type))
+        if event.type == "artifact_ready" and self.structured:
+            # 报表已在五键 answer 的 artifacts 里统一承载，不再单独发制品帧。
+            return ""
         if event.type in {"answer_part", "clarification"}:
-            self._answer_texts.append(event.payload.get("text", ""))
             prefix = self._finish_open_nodes()
+            if self.structured:
+                return prefix + self._structured_message(event)
+            self._answer_texts.append(event.payload.get("text", ""))
             segments = split_answer_segments(event.payload["text"])
             return prefix + "".join(
                 encode_sse(self.factory.message(segment)) for segment in segments
             )
         if event.type == "task_failed":
             prefix = self._finish_open_nodes()
+            text = event.payload.get("text", "")
             return prefix + encode_sse(
                 self.factory.error(
-                    event.payload.get("text", ""),
+                    sanitize_display_text(text) if self.structured else text,
                     code=event.payload.get("code", "agent_execution_failed"),
                 )
             )
         if event.type == "action_ready":
+            action_id = event.payload["action_id"]
+            if action_id in self._sent_actions:
+                return ""
+            self._sent_actions.add(action_id)
+            if self.structured:
+                # 场景动作已进五键 answer 的 actions，不再单独发 metadata.actions 帧。
+                # 仅在 completed 的五键帧上标记交付，避免前端重复执行。
+                return ""
             frame = self.factory.message(event.payload["command_code"])
-            frame["action_id"] = event.payload["action_id"]
+            self.dispatched_action_ids = [action_id]
+            frame["action_id"] = action_id
             frame["command_order"] = event.payload["command_order"]
             return encode_sse(frame)
         if event.type == "completed":
+            from meta_agent.events.dify import DifyEventAdapter as SettledDifyAdapter
+
             prefix = self._finish_open_nodes()
             if not self._workflow_finished:
                 self._workflow_finished = True
                 outcome = event.payload.get("outcome", "succeeded")
-                answer = "\n".join(self._answer_texts)
+                if self.structured:
+                    # 与 blocking 共用同一个打包器，保证 streaming 拼接出的 answer
+                    # 与 blocking 的 answer 完全一致（同五键、同 voice/timestamp/web）。
+                    settled = SettledDifyAdapter(
+                        structured=True, views=self.views, settings=self.settings
+                    )
+                    full_answer = settled.message(self.record)["answer"]
+                    # 按顶层键切成多帧，前端逐帧累加 answer 即还原完整五键 JSON。
+                    for segment in split_json_frames(full_answer):
+                        prefix += encode_sse(self.factory.message(segment))
+                    # 动作已随五键帧交付，标记 dispatched。
+                    self.dispatched_action_ids = sorted(self._sent_actions)
+                    answer = full_answer
+                else:
+                    answer = "\n".join(self._answer_texts)
+                    if self._save_failure:
+                        answer = sanitize_display_text(self._save_failure.payload["text"])
                 prefix += encode_sse(
                     self.factory.workflow_finished(
                         _dify_status(outcome), outputs={"answer": answer}
@@ -292,7 +420,11 @@ class DifyEventAdapter:
                     {
                         **empty_metadata(),
                         "status": self.record.status,
-                        "action_delivery": dict(self.record.action_delivery),
+                        "action_delivery": (
+                            dict(self.record.action_delivery)
+                            if self.structured
+                            else filter_legacy_action_delivery(self.record)
+                        ),
                     }
                 )
             )

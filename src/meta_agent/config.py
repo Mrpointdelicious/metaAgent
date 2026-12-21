@@ -120,7 +120,6 @@ class Settings(BaseSettings):
     # 第二个前端的独立 Bearer Token（可选）；命中后按 secondary 客户端处理，
     # 工具可见性受 secondary_excluded_tools 约束（默认去掉挂号）。
     service_bearer_token_secondary: str = ""
-    service_bearer_token_operator: SecretStr = SecretStr("")
     disabled_agent_roles: frozenset[Role] = frozenset()
     explicit_role_clients: frozenset[Literal["primary", "secondary"]] = frozenset(
         {"primary", "secondary"}
@@ -151,10 +150,20 @@ class Settings(BaseSettings):
     # 默认严格按完整 scope_hash 匹配（正式服口径）；测试服可打开，改为按
     # owner_key（租户 + user + role + 应用令牌）匹配，不跨用户/角色/应用。
     history_scope_relaxed: bool = False
+    patient_history_restricted: bool = True
+    # M2 运行归档：默认关闭，仅供内部复盘，不参与模型上下文/记忆/历史查询。
+    chat_archive_enabled: bool = False
+    chat_archive_queue_mb: int = Field(default=128, ge=1, le=4096)
+    chat_archive_code_revision: str = Field(default="", max_length=64)
     ai_webapi_timeout_seconds: float = Field(default=45.0, gt=0, le=300)
     dry_run: bool = True
     orchestration_mode: Literal["agent", "legacy"] = "agent"
     agent_model: str = ""
+    # 按角色独立的 LLM 配置：患者/医生/学生可各自指定模型标识，留空回退到 agent_model。
+    # 配合角色工具白名单，实现"不同角色=不同模型+不同工具集"的硬隔离。
+    patient_agent_model: str = ""
+    clinician_agent_model: str = ""
+    student_agent_model: str = ""
     agent_max_model_calls: int = Field(default=8, ge=2, le=20)
     agent_model_timeout_seconds: float = Field(default=30, gt=0, le=120)
     agent_tool_output_tokens: int = Field(default=3000, ge=512, le=8000)
@@ -165,6 +174,22 @@ class Settings(BaseSettings):
     # 长期记忆仅保存非医疗枚举偏好；启用前执行显式数据库迁移。
     patient_memory_enabled: bool = False
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
+    # P1/P2 患者健康记忆：结构化主题召回 + 可选向量语义召回。
+    patient_embedding_url: str = ""
+    patient_embedding_model: str = Field(default="", max_length=128)
+    patient_embedding_revision: str = Field(default="", max_length=128)
+    patient_embedding_dim: int = Field(default=1024, ge=1, le=16384)
+    patient_embedding_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
+    patient_embedding_min_similarity: float = Field(default=0.65, ge=0, le=1)
+    # 患者基本信息会话快照：仅普通患者主 Agent，首轮预取并按证据有效期复用。
+    patient_basic_enabled: bool = True
+    patient_basic_ttl_seconds: int = Field(default=14400, ge=60, le=86400)
+    patient_basic_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15)
+    patient_basic_max_chars: int = Field(default=700, ge=200, le=2000)
+    # 结构化聊天输出开关；false 时沿用旧标签格式，primary/secondary 命中时输出新格式。
+    chat_structured_response_enabled: bool = False
+    chat_history_legacy_read_enabled: bool = True
+    chat_history_mysql_dsn: SecretStr = SecretStr("")
 
     persistence_backend: Literal["memory", "postgres"] = "memory"
     postgres_dsn: str = ""
@@ -327,6 +352,19 @@ class Settings(BaseSettings):
     # 医生专用账号；留空时沿用 webyun_login_phone / webyun_login_password。
     doctor_login_phone: str = ""
     doctor_login_password: SecretStr = SecretStr("")
+    # 医生按姓名查患者（getAllPatient 前置校验）。上游是 .NET webservice，
+    # name 作为 query 参数，body 为固定业务参数；可用环境变量覆盖。
+    patient_lookup_url: str = "http://192.168.8.71:8080/webservice/api/getAllPatient"
+    patient_lookup_body: dict = Field(
+        default_factory=lambda: {
+            "serialnumber": "iReCog-000000000",
+            "type": 0,
+            "enable": 0,
+            "doctorId": 0,
+            "roleid": 1,
+        }
+    )
+    patient_lookup_timeout_seconds: float = Field(default=15, gt=0, le=120)
 
     @classmethod
     def settings_customise_sources(
@@ -385,6 +423,14 @@ class Settings(BaseSettings):
         return sources
 
     @model_validator(mode="after")
+    def validate_embedding(self):
+        if self.patient_embedding_url and not (
+            self.patient_embedding_model.strip() and self.patient_embedding_revision.strip()
+        ):
+            raise ValueError("配置患者向量服务时须指定模型及修订版本")
+        return self
+
+    @model_validator(mode="after")
     def validate_client_registry(self):
         """令牌表内部唯一，且不能与旧 primary/secondary 冲突。"""
         names = [client.name for client in self.service_clients]
@@ -397,9 +443,6 @@ class Settings(BaseSettings):
             "primary": self.service_bearer_token,
             "secondary": self.service_bearer_token_secondary,
         }
-        if "backoffice" in names:
-            raise ValueError("backoffice 是后台运营专用接入方")
-        legacy["backoffice"] = self.service_bearer_token_operator.get_secret_value()
         for name in names:
             if legacy.get(name):
                 raise ValueError(f"service_clients 不能重复使用已配置的 {name} 名称")
@@ -412,12 +455,6 @@ class Settings(BaseSettings):
 
     def runtime_issues(self) -> list[str]:
         issues = []
-        operator_token = self.service_bearer_token_operator.get_secret_value()
-        if operator_token and operator_token in (
-            self.service_bearer_token,
-            self.service_bearer_token_secondary,
-        ):
-            issues.append("运营后台必须使用与前台不同的服务凭证")
         url = self.resource_authorization_url
         if bool(url) != bool(self.resource_authorization_token):
             issues.append("业务授权校验地址和凭证必须同时配置")

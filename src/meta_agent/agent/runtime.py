@@ -23,29 +23,47 @@ from meta_agent.agent.tools import (
     tool_allowed,
 )
 from meta_agent.application.context import RunContext
+from meta_agent.roles import ROLE_AGENTS
+from meta_agent.application.patient_context import (
+    ensure_patient_basic,
+    patient_basic_prompt,
+    patient_basic_scope_key,
+)
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
 from meta_agent.domains.chat_history import is_chat_history_query
+from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.scene_instruction import (
     is_general_knowledge_question,
     is_knowledge_question,
     is_navigation_question,
 )
-from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
-from meta_agent.memory.service import build_memory_tool, tool_result
+from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME as MEMORY_TOOL_NAME
+from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
 
 logger = logging.getLogger(__name__)
 
 
+async def _fetch_patient_profile(ctx):
+    """首轮预取档案：内部调用直接取完整已核验响应，不受模型工具输出裁剪影响。"""
+    body = await invoke_tool(ctx, "get_patient_profile", {})
+    return from_profile_tool(body)
+
+
 class RoleContextMiddleware(AgentMiddleware):
-    def __init__(self, memory_service=None):
+    def __init__(self, memory_service=None, memory_tools=frozenset({MEMORY_TOOL_NAME, HEALTH_TOOL})):
         self.memory_service = memory_service
+        self.memory_tools = memory_tools
 
     async def awrap_tool_call(self, request, handler):
         ctx = request.runtime.context
-        if request.tool_call["name"] == MEMORY_TOOL_NAME:
-            if self.memory_service is None or not tool_allowed(ctx, MEMORY_TOOL_NAME):
+        if request.tool_call["name"] in {MEMORY_TOOL_NAME, HEALTH_TOOL}:
+            if (
+                self.memory_service is None
+                or request.tool_call["name"] not in self.memory_tools
+                or not tool_allowed(ctx, request.tool_call["name"])
+            ):
                 return tool_result(request, "memory_not_available")
             return await self.memory_service.wrap_tool_call(request, handler)
         if (
@@ -73,7 +91,9 @@ class RoleContextMiddleware(AgentMiddleware):
         if route.scene:
             # A preview can never satisfy an explicit request to execute an action.
             tools = [tool for tool in tools if tool.name != "resolve_scene_instruction"]
-        base_prompt, messages = await model_context(ctx, request.messages, self.memory_service)
+        base_prompt, messages = await model_context(
+            ctx, request.messages, self.memory_service, self.memory_tools
+        )
         prompt = base_prompt + f"\n当前时间：{utcnow().isoformat()}。"
         knowledge_tool = next((t.name for t in tools if t.name == "search_knowledge"), None)
         if is_navigation_question(ctx.query) and knowledge_tool:
@@ -151,6 +171,8 @@ class RoleContextMiddleware(AgentMiddleware):
             prompt += "\n" + client.prompt_suffix
         if ctx.preference_unavailable:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
+        if ctx.health_memory_unavailable:
+            tools = [tool for tool in tools if tool.name != HEALTH_TOOL]
         token_estimate = estimate_tokens(
             {
                 "prompt": prompt,
@@ -196,23 +218,50 @@ class RoleContextMiddleware(AgentMiddleware):
 
 
 class SingleAgentRuntime:
-    def __init__(self, model: Any, *, checkpointer=None, store=None, memory_service=None):
+    def __init__(
+        self,
+        model: Any,
+        *,
+        checkpointer=None,
+        store=None,
+        memory_service=None,
+        role_models: dict[str, Any] | None = None,
+    ):
         self.model = model
         self._checkpointer = checkpointer
         self._store = store
         self.memory_service = memory_service
+        # 按角色独立模型配置：role_models 非空时为每个角色预建独立 graph
+        # （各自模型 + 各自工具白名单）；否则保留单一 graph 兼容旧行为。
+        self.role_models = dict(role_models or {})
+        self.role_graphs: dict[str, Any] = {}
+        for role, role_model in self.role_models.items():
+            profile = ROLE_AGENTS.for_role(role)
+            role_tools = build_tools(profile.tools) if profile.tools is not None else build_tools()
+            self.role_graphs[role] = self._build_agent(
+                role_tools,
+                "按服务端选定的角色方案作答。",
+                f"meta_agent_{role}",
+                model=role_model,
+            )
         self.graph = self._build_agent(
             build_tools(), "按服务端选定的角色方案作答。", "meta_agent_single"
         )
 
-    def _build_agent(self, tools, system_prompt: str, name: str, *, include_memory=True):
-        if self.memory_service is not None and include_memory:
-            tools = [*tools, build_memory_tool()]
+    def _build_agent(self, tools, system_prompt: str, name: str, *, memory_tools=None, model=None):
+        if memory_tools is None:
+            memory_tools = {MEMORY_TOOL_NAME, HEALTH_TOOL}
+        service = self.memory_service if memory_tools else None
+        if service is not None:
+            if MEMORY_TOOL_NAME in memory_tools:
+                tools = [*tools, build_memory_tool()]
+            if HEALTH_TOOL in memory_tools:
+                tools = [*tools, build_health_tool()]
         return create_agent(
-            model=self.model,
+            model=model if model is not None else self.model,
             tools=tools,
             system_prompt=system_prompt,
-            middleware=[RoleContextMiddleware(self.memory_service)],
+            middleware=[RoleContextMiddleware(service, memory_tools)],
             # Context is runtime-only; it contains authenticated identities and dependencies.
             context_schema=RunContext,
             checkpointer=self._checkpointer,
@@ -226,14 +275,19 @@ class SingleAgentRuntime:
             build_tools(tool_names),
             system_prompt,
             name,
-            include_memory=MEMORY_TOOL_NAME in tool_names,
+            memory_tools={MEMORY_TOOL_NAME, HEALTH_TOOL}.intersection(tool_names),
         )
 
     async def execute(self, ctx, *, emit_answer: bool = True) -> str | None:
-        """运行主单 Agent 循环（全工具集 + 内置系统提示词），返回最终答复文本。"""
+        """运行主单 Agent 循环，返回最终答复文本。
+
+        配置了 role_models 时按角色选独立 graph（各自模型 + 工具白名单），
+        否则退回单一全工具 graph。
+        """
+        graph = self.role_graphs.get(ctx.profile.role, self.graph)
         return await self._run(
             ctx,
-            self.graph,
+            graph,
             goal_id="agent",
             emit_answer=emit_answer,
             enrich_profile=True,
@@ -296,9 +350,14 @@ class SingleAgentRuntime:
             ctx.system_prompt = system_prompt
             try:
                 messages = await fresh_history(messages_from_dict(ctx.memory.agent_messages), ctx)
-                if enrich_profile and ctx.scope.has_patient:
-                    profile = await invoke_tool(ctx, "get_patient_profile", {})
-                    ctx.record.metrics["patient_profile_context"] = profile
+                ctx.patient_basic_scope = ""
+                if (
+                    enrich_profile
+                    and ctx.scope.has_patient
+                    and tool_allowed(ctx, "get_patient_profile")
+                ):
+                    ctx.patient_basic_scope = patient_basic_scope_key(ctx.scope)
+                    await ensure_patient_basic(ctx, lambda: _fetch_patient_profile(ctx))
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"
                 await ctx.emitter.emit("progress", {"stage": "agent", "text": stage_text})
@@ -312,6 +371,7 @@ class SingleAgentRuntime:
                 )
             finally:
                 ctx.system_prompt = previous_prompt
+                ctx.patient_basic_scope = ""
             history = result["messages"]
             final = next(
                 (m for m in reversed(history) if isinstance(m, AIMessage) and not m.tool_calls),
@@ -358,7 +418,9 @@ class SingleAgentRuntime:
             )
             latest = {}
             for task in ctx.record.results.values():
-                latest[task.outputs.get("tool_name", task.task_id)] = task.status
+                # 档案预取是辅助上下文，快照命中与否不应改变业务终态。
+                if not task.outputs.get("profile_prefetch"):
+                    latest[task.outputs.get("tool_name", task.task_id)] = task.status
             good = any(s in {"succeeded", "partial"} for s in latest.values())
             bad = any(s not in {"succeeded", "partial"} for s in latest.values())
             ctx.record.status = "partial" if good and bad else "unavailable" if bad else "succeeded"

@@ -49,6 +49,10 @@ class ServiceContainer:
     lease_connection: Any = None
     patient_memory: PatientMemoryService | None = None
 
+    @property
+    def chat_history(self):
+        return self.repository.chat_history
+
     async def close(self) -> None:
         await self.application.close()
         if self.cleanup_task:
@@ -107,15 +111,32 @@ async def create_container(settings: Settings) -> ServiceContainer:
             if settings.auto_setup_persistence:
                 await checkpointer.setup()
                 await store.setup()
+            from psycopg_pool import AsyncConnectionPool
+
+            from meta_agent.infrastructure.chat_history_pg import PostgresChatHistoryRepository
+
+            history_pool = await stack.enter_async_context(
+                AsyncConnectionPool(dsn, min_size=1, max_size=8, open=False)
+            )
+            await history_pool.wait(timeout=settings.postgres_connect_timeout_seconds)
+            history = PostgresChatHistoryRepository(history_pool)
+            if settings.auto_setup_persistence:
+                await history.setup()
             persistence = "postgres"
         else:
             checkpointer, store = InMemorySaver(), InMemoryStore()
+            from meta_agent.infrastructure.chat_history_pg import InMemoryChatHistoryRepository
+
+            history = InMemoryChatHistoryRepository()
             persistence = "memory"
+        if not await history.ready():
+            raise RuntimeError("M1 聊天历史表未就绪，请先运行 migrate")
         patient_memory = None
         if settings.patient_memory_enabled:
             if settings.persistence_backend == "postgres":
                 from psycopg_pool import AsyncConnectionPool
 
+                from meta_agent.memory.health_store import PostgresHealthRepository
                 from meta_agent.memory.postgres import PostgresPreferenceRepository
 
                 pool = await stack.enter_async_context(
@@ -126,12 +147,30 @@ async def create_container(settings: Settings) -> ServiceContainer:
                 if settings.auto_setup_persistence:
                     await preference_repository.setup()
                 await preference_repository.ready()
+                health_repository = PostgresHealthRepository(pool)
+                if settings.auto_setup_persistence:
+                    await health_repository.setup()
+                await health_repository.ready()
             else:
                 preference_repository = InMemoryPreferenceRepository()
-            patient_memory = PatientMemoryService(preference_repository)
+                from meta_agent.memory.health_store import InMemoryHealthRepository
+
+                health_repository = InMemoryHealthRepository()
+            embedding = None
+            if settings.patient_embedding_url:
+                from meta_agent.memory.embedding import EmbeddingService
+
+                if settings.auto_setup_persistence:
+                    await health_repository.setup_vector()
+                await health_repository.vector_ready()
+                embedding = EmbeddingService(health_repository, settings)
+                stack.push_async_callback(embedding.close)
+            patient_memory = PatientMemoryService(
+                preference_repository, health_repository, embedding
+            )
         client = AIWebApiClient(settings)
         stack.push_async_callback(client.close)
-        repository = Repository(store, settings, checkpointer)
+        repository = Repository(store, settings, checkpointer, chat_history=history)
         await repository.ready()
         await checkpointer.aget_tuple({"configurable": {"thread_id": "metaagent-startup-probe"}})
         agent_runtime = None
@@ -146,11 +185,34 @@ async def create_container(settings: Settings) -> ServiceContainer:
                     }
                 )
             )
+            # 按角色独立 LLM 配置：每个角色可用不同模型标识（留空回退到 agent_model）。
+            # 与角色工具白名单配合，实现"不同角色=不同模型+不同工具集"的硬隔离。
+            from meta_agent.roles import USER_ROLES
+
+            role_models: dict[str, object] = {}
+            for role in USER_ROLES:
+                role_model_name = getattr(settings, f"{role}_agent_model", "") or (
+                    settings.agent_model or settings.planner_model
+                )
+                if role_model_name == (settings.agent_model or settings.planner_model) and role == USER_ROLES[0]:
+                    # 首个角色复用已创建的默认模型实例，避免重复建连。
+                    role_models[role] = agent_model
+                else:
+                    role_models[role] = create_planner_model(
+                        settings.model_copy(
+                            update={
+                                "planner_model": role_model_name,
+                                "planner_timeout_seconds": settings.agent_model_timeout_seconds,
+                                "planner_max_retries": 0,
+                            }
+                        )
+                    )
             agent_runtime = SingleAgentRuntime(
                 agent_model,
                 checkpointer=checkpointer,
                 store=store,
                 memory_service=patient_memory,
+                role_models=role_models,
             )
         elif settings.answer_mode == "llm_select":
             model = create_planner_model(
@@ -162,7 +224,27 @@ async def create_container(settings: Settings) -> ServiceContainer:
                     }
                 )
             )
+        # M2：运行归档写入器，默认关闭。开启时按持久化后端选内存/Postgres store。
+        archive = None
+        if settings.chat_archive_enabled:
+            from meta_agent.archive.store import (
+                MemoryArchiveStore,
+                PostgresArchiveStore,
+                archive_pool,
+            )
+            from meta_agent.archive.writer import ArchiveWriter
+
+            if persistence == "postgres":
+                archive_archive_pool = await stack.enter_async_context(archive_pool(dsn))
+                archive_store = PostgresArchiveStore(archive_archive_pool)
+                if settings.auto_setup_persistence:
+                    await archive_store.migrate()
+            else:
+                archive_store = MemoryArchiveStore()
+            archive = ArchiveWriter(archive_store, settings, repository, history)
+            stack.push_async_callback(archive.close)
         application = ApplicationService(
+            archive=archive,
             settings=settings,
             planner=ConservativePlanner() if agent_runtime else create_task_planner(settings),
             compiler=PlanCompiler(settings),
@@ -205,6 +287,11 @@ async def create_container(settings: Settings) -> ServiceContainer:
                     ) from exc
 
             application.runtime_guard = guard
+        # M1：取到实例租约后恢复未完成运行；只有持久化的完成事件能证明终态。
+        await application.recover_interrupted_runs()
+        # M2：归档写入器在容器完全就绪后启动消费协程。
+        if archive:
+            archive.start()
         await repository.cleanup()
         container.cleanup_task = asyncio.create_task(
             cleanup_loop(container), name="metaagent:ttl-cleanup"

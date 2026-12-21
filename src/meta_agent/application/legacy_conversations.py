@@ -9,7 +9,7 @@ from math import isfinite
 
 from langchain_core.messages import AIMessage, HumanMessage, messages_to_dict
 
-from meta_agent.contracts import ConversationState
+from meta_agent.contracts import ConversationState, DomainError, utcnow
 from meta_agent.domains.routing import route_from_inputs
 from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import LEGACY_PATIENT_KEYS, trusted_scope_from_inputs
@@ -26,6 +26,31 @@ def legacy_thread_id(scope, conversation_id):
     return sha256(
         json.dumps([old_scope, conversation_id], separators=(",", ":")).encode()
     ).hexdigest()
+
+
+async def read_snapshot(repository, kind, scope, key):
+    """Read-only TTL probe. A failed read must never become a cold start."""
+    try:
+        record = await repository.get_raw(kind, scope, key)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(
+            "chat_history_unavailable",
+            "会话存储暂不可用。",
+            retryable=True,
+            outcome="unavailable",
+        ) from exc
+    if record is None:
+        return None
+    if (
+        not isinstance(record, dict)
+        or type(record.get("expires_at")) not in (int, float)
+        or not isfinite(record["expires_at"])
+        or not isinstance(record.get("value"), dict)
+    ):
+        raise DomainError("chat_history_inconsistent", "会话存储格式异常。")
+    return record if record["expires_at"] > utcnow().timestamp() else None
 
 
 async def load_legacy_conversation(repository, scope, conversation_id):

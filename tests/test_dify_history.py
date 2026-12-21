@@ -119,9 +119,9 @@ def test_doctor_history_uses_recorded_role_when_get_has_only_user(client, auth_h
 
 def test_multi_role_history_requires_selection_instead_of_combining_roles(client, auth_headers):
     conversations = {}
-    for role in ("patient", "clinician"):
+    for role, identity in (("patient", "患者"), ("clinician", "医生")):
         payload = chat_payload(role)
-        payload["inputs"] = {"role": role}
+        payload["inputs"] = {"identity": identity}
         result = client.post("/v1/chat-messages", headers=auth_headers, json=payload)
         conversations[role] = result.json()["conversation_id"]
     listed = client.get("/v1/conversations", headers=auth_headers, params={"user": "actor"})
@@ -197,12 +197,13 @@ def test_relaxed_history_lists_patient_scope_conversation_with_only_user(
     ref = "irego_scope_v2_" + "a" * 64
     grant = "patient_artifact_v2.payload." + "b" * 43
     report_url = f"https://reports.test/api/ai/patients/report-artifacts/{ref}/content"
-    monkeypatch.setattr(
-        "meta_agent.application.service.report_turn",
-        lambda user, answer, created_at: report_turn(
-            user, f"{answer}\n{report_url}?access_grant={grant}", created_at
-        ),
-    )
+    def inject_report(user, answer, created_at):
+        return report_turn(user, f"{answer}\n{report_url}?access_grant={grant}", created_at)
+
+    # M1 后 report_turn 的真正调用点从 service 搬到了 history.save_turn；
+    # 两处都打桩，避免写入路径变化让报告 URL 注入落空。
+    monkeypatch.setattr("meta_agent.application.service.report_turn", inject_report)
+    monkeypatch.setattr("meta_agent.application.history.report_turn", inject_report)
     payload = chat_payload("带患者身份的问题")
     payload["user"] = "relaxed-user"
     payload["inputs"] = patient_inputs("0003kh", identity_type="login_name", spaceid="space-a")

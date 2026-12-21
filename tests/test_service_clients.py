@@ -587,3 +587,204 @@ def test_summary_subtask_emits_draft_without_writing_clinical_data():
     assert "草稿" in emitter.events[0][1]["text"]
     assert ctx.record.metrics["summary_generated"] is True
     assert ctx.record.goal_statuses["consultation_room:纪要总结"] == "succeeded"
+
+
+def _policy_scope(role: str, flow: str):
+    """构造一个无患者身份、无资源授权的最小 scope，用于判定能力闸门。"""
+    return SimpleNamespace(
+        role=role,
+        agent_kind=flow,
+        client_flow=flow,
+        client_id="primary",
+        disabled_agent_roles=(),
+        allowed_tools=None,
+        patient_identity=None,
+        identity_context_token="",
+        has_patient=False,
+        resource_grant=None,
+        consultation_id="",
+        current_business_id=None,
+        tenant_id="tenant",
+        end_user_id="u",
+        data_scope="all_tenants",
+        space_id=None,
+    )
+
+
+def _policy_settings(**overrides):
+    from meta_agent.config import get_settings
+
+    settings = get_settings()
+    for key, value in overrides.items():
+        setattr(settings, key, value)
+    return settings
+
+
+@pytest.mark.parametrize(
+    ("flow", "capability"),
+    [
+        ("ai_summary", "clinical.summary"),
+        ("ai_medical_order", "clinical.order"),
+        ("ai_prescription", "clinical.prescription.create"),
+        ("ai_realtime_analysis", "clinical.analysis"),
+        ("ai_consultation", "clinical.basic"),
+    ],
+)
+def test_fixed_flow_ignores_identity_and_resource_grant(flow, capability):
+    """五个功能令牌固定流程只认令牌：患者身份 + 无资源授权也必须放行。"""
+    from meta_agent.orchestration.capabilities import denial
+
+    settings = _policy_settings(disable_capability_policy=False)
+    scope = _policy_scope("patient", flow)
+    assert denial(scope, settings, capability) is None
+
+
+@pytest.mark.parametrize(
+    ("role", "capability"),
+    [
+        ("patient", "clinical.record"),
+        ("patient", "clinical.summary"),
+        ("patient", "clinical.order"),
+    ],
+)
+def test_primary_client_keeps_identity_gate(role, capability):
+    """主/副令牌（client_flow 为空）仍按身份能力表拦截临床能力。"""
+    from meta_agent.orchestration.capabilities import denial
+
+    settings = _policy_settings(disable_capability_policy=False)
+    scope = _policy_scope(role, "")
+    assert denial(scope, settings, capability) == "role_denied"
+
+
+def test_fixed_flow_bypasses_disabled_role_but_primary_does_not():
+    """功能令牌固定流程不受禁用角色策略影响；主令牌仍受影响。"""
+    from meta_agent.orchestration.capabilities import denial
+
+    settings = _policy_settings(disable_capability_policy=False, disabled_agent_roles=("patient",))
+    assert denial(_policy_scope("patient", "ai_summary"), settings, "clinical.summary") is None
+    assert denial(_policy_scope("patient", ""), settings, "patient.read") == "agent_unavailable"
+
+
+def _clinician_scope(*, authorized: bool):
+    scope = TrustedScope(
+        "tenant",
+        "doctor",
+        role="clinician",
+        consultation_id="consult-1",
+        client_id="primary",
+    )
+    if not authorized:
+        return scope
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="doctor",
+        role="clinician",
+        client_id="primary",
+        expires_at=int(time.time()) + 3600,
+        capabilities=frozenset({"clinical.basic"}),
+        consultation_id="consult-1",
+        patient_ref="patient_scope_v2_test",
+        patient_phone="13000000001",
+        requester_phone="13000000002",
+    )
+    return replace(scope, resource_grant=grant)
+
+
+def test_role_capability_matrix_matches_patient_and_clinician_contract():
+    from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
+    from meta_agent.orchestration.capabilities import denial
+    from meta_agent.roles import ROLE_AGENTS
+    from tests.helpers.identity import patient_scope
+
+    patient_profile = ROLE_AGENTS.for_role("patient")
+    clinician_profile = ROLE_AGENTS.for_role("clinician")
+    assert {
+        "knowledge.search",
+        "patient.read",
+        "patient.preference",
+        "doctors.search",
+        "scene.act",
+    } <= patient_profile.capabilities
+    assert {"knowledge.search", "patient.read", "scene.act"} <= clinician_profile.capabilities
+    assert "doctors.search" not in clinician_profile.capabilities
+    assert "patient.preference" not in clinician_profile.capabilities
+
+    settings = AppTestSettings(
+        disable_capability_policy=False,
+        patient_memory_enabled=True,
+        doctors_enabled=True,
+        scene_enabled=True,
+        scene_actions_enabled=True,
+    )
+    patient = patient_scope("tenant", "actor", "7")
+    clinician = _clinician_scope(authorized=True)
+    assert denial(patient, settings, "search_knowledge") is None
+    assert denial(patient, settings, MEMORY_TOOL) is None
+    assert denial(patient, settings, "search_doctors") is None
+    assert denial(patient, settings, "get_irego_patient_history") is None
+    assert denial(clinician, settings, "search_knowledge") is None
+    assert denial(clinician, settings, "navigate_scene") is None
+    assert denial(clinician, settings, "get_irego_patient_history") is None
+    assert denial(clinician, settings, "search_doctors") == "role_denied"
+    assert denial(clinician, settings, MEMORY_TOOL) == "role_denied"
+    assert (
+        denial(_clinician_scope(authorized=False), settings, "get_irego_patient_history")
+        == "patient_required"
+    )
+
+
+def test_frontend_student_identity_still_resolves_to_patient_scope():
+    from meta_agent.orchestration.identity import trusted_scope_from_inputs
+
+    assert trusted_scope_from_inputs({"identity": "学生"}, "actor", "tenant").role == "patient"
+    assert trusted_scope_from_inputs({"identity": "医生"}, "doctor", "tenant").role == "clinician"
+
+
+def test_clinician_report_payload_uses_grant_patient_and_rejects_other_patient():
+    from meta_agent.contracts import DomainError
+    from meta_agent.medical_tools.adapters.ai_webapi import AIWebApiAdapter
+    from meta_agent.medical_tools.contracts import ToolContext, ToolRequest
+
+    body = {
+        "tool_name": "get_irego_patient_history",
+        "contract_version": "2.0.0",
+        "status": "success",
+        "query_scope": {"effective": "all_tenants", "scope_fingerprint": "fp"},
+        "data": {"patient_ref": "patient_scope_v2_test", "items": []},
+    }
+
+    class Backend:
+        def __init__(self, response):
+            self.response = response
+            self.calls = []
+
+        async def post(self, name, payload):
+            self.calls.append((name, payload))
+            return dict(self.response)
+
+    backend = Backend(body)
+    adapter = AIWebApiAdapter(backend)
+    context = ToolContext(scope=_clinician_scope(authorized=True), conversation_id="conv-1")
+    result = asyncio.run(
+        adapter.execute(
+            ToolRequest("get_irego_patient_history", {"page_number": 1}), context
+        )
+    )
+    payload = backend.calls[0][1]
+    assert payload["system_context"]["patient_identity"] == {
+        "type": "login_name",
+        "value": "13000000001",
+    }
+    assert "identity_context_token" not in payload["system_context"]
+    assert result.payload == body
+
+    wrong = dict(body, data={"patient_ref": "patient_scope_v2_other"})
+    wrong_adapter = AIWebApiAdapter(Backend(wrong))
+    with pytest.raises(DomainError) as error:
+        asyncio.run(
+            wrong_adapter.execute(
+                ToolRequest("get_irego_patient_history", {"page_number": 1}),
+                replace(context, scope=_clinician_scope(authorized=True)),
+            )
+        )
+    assert error.value.code == "patient_scope_changed"

@@ -9,16 +9,20 @@ from typing import Any
 
 from pydantic import Field
 
+from meta_agent.adapters.chat_content import open_history_url, sanitize_display_text
 from meta_agent.application.context import RunContext
 from meta_agent.context.budget import ContextSelector, estimate_tokens
 from meta_agent.contracts import (
+    AnswerView,
     DomainError,
     FactView,
+    ReportLinks,
     StrictModel,
     TaskResult,
     TaskSpec,
     fingerprint,
 )
+from meta_agent.domains.chat_history import build as build_chat_history_url
 
 
 class FactSelection(StrictModel):
@@ -215,10 +219,42 @@ class ResponseComposer:
     async def emit_answer(
         self, gid: str, text: str, facts: list[str], refs: list[str], ctx: RunContext
     ) -> None:
-        digest = fingerprint([text, facts, refs])
+        # 只从本目标的成功任务取得页面引用；修订内容相同但新增了动作时也须定稿。
+        history_task = next(
+            (
+                t.task_id
+                for t in (ctx.record.plan.tasks if ctx.record.plan else ())
+                if gid in t.goal_ids and open_history_url(ctx.record, t.task_id)
+            ),
+            None,
+        )
+        digest = fingerprint([text, facts, refs, history_task])
         if ctx.answer_fingerprints.get(gid) == digest:
             return
         previous = ctx.answer_events.get(gid)
+        # 报表制品的配套 web 页：规划稿要求每张 Cweb 图与配套页同属一条制品。
+        # web 地址与「打开历史对话记录」同源（chat_history.build），保证两处不漂移。
+        report_links = {}
+        goal_task_ids = {
+            t.task_id
+            for t in (ctx.record.plan.tasks if ctx.record.plan else ())
+            if gid in t.goal_ids
+        }
+        goal_artifacts = [
+            e
+            for e in ctx.record.events
+            if e.type == "artifact_ready" and (e.goal_id == gid or e.task_id in goal_task_ids)
+        ]
+        if goal_artifacts:
+            web_url = build_chat_history_url(
+                str(getattr(ctx.scope, "end_user_id", "") or ""),
+                str(getattr(ctx.scope, "space_id", "") or ""),
+            ).get("web_url", "")
+            if web_url:
+                for event in goal_artifacts:
+                    ref = (event.payload or {}).get("artifact_ref", "")
+                    if ref:
+                        report_links[ref] = ReportLinks(page_url=web_url)
         event = await ctx.emitter.emit(
             "answer_part",
             {
@@ -229,5 +265,10 @@ class ResponseComposer:
                 "replaces": previous.event_id if previous else None,
             },
             goal_id=gid,
+            answer_view=AnswerView(
+                text=sanitize_display_text(text),
+                open_history_task_id=history_task,
+                report_links=report_links,
+            ),
         )
         ctx.answer_fingerprints[gid], ctx.answer_events[gid] = digest, event

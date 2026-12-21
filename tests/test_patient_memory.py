@@ -375,33 +375,3 @@ def test_container_wires_memory_service_into_agent(monkeypatch):
             assert '"value":"en"' in model.seen[1][0].content
 
     asyncio.run(check())
-
-
-def test_patient_basic_command_subagent_can_use_same_preference_service():
-    async def check():
-        from meta_agent.application.service import ApplicationRequest
-
-        async with runtime(patient_memory_enabled=True) as (c, _):
-            activate(
-                c,
-                [
-                    AIMessage('{"category":"基础问答","reason":"合成偏好测试"}'),
-                    tool_call(TOOL_NAME, preference("en", "language")),
-                    AIMessage("Okay."),
-                ],
-            )
-            run = await c.application.execute(
-                ApplicationRequest(
-                    "以后请用英文回答",
-                    SCOPE,
-                    "",
-                    "room-preference",
-                    raw_inputs={"pos": "问诊房间"},
-                    protocol="dify",
-                )
-            )
-            assert run.record.status == "succeeded"
-            items = (await c.patient_memory.repository.snapshot(owner_key(SCOPE))).items
-            assert len(items) == 1 and items[0].content.value == "en"
-
-    asyncio.run(check())

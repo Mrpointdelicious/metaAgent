@@ -437,7 +437,7 @@ class RecordAnchor(StrictModel):
 
 class ConversationState(StrictModel):
     # 每条 turn 存 {"user","assistant","created_at"}；created_at 为 unix 秒（int），
-    # 供 /v1/messages 按真实时间排序 + 游标分页。旧数据无 created_at 由读取端按列表顺序合成。
+    # 仅作上下文滑窗。历史分页由聊天仓储维护，版本标记放在存储外层。
     turns: list[dict[str, Any]] = Field(default_factory=list)
     agent_messages: list[dict[str, Any]] = Field(default_factory=list)
     current_record: RecordAnchor | None = None
@@ -466,6 +466,56 @@ class ConversationState(StrictModel):
         self.variables.pop(key, None)
 
 
+class ReportLinks(StrictModel):
+    display_url: str | None = None
+    page_url: str | None = None
+
+
+class AnswerView(StrictModel):
+    text: str
+    input_timestamp: str | None = None
+    report_links: dict[str, ReportLinks] = Field(default_factory=dict)
+    table_markdown: str | None = None
+    open_history_task_id: str | None = None
+    open_history_action_id: str | None = None
+    open_history_command_order: int | None = None
+    clinical_event_name: str | None = None
+
+
+class TurnArtifactRef(StrictModel):
+    """在线展示历史中的安全报告引用：不存签名 URL，读取时从当前有效 evidence 恢复。"""
+
+    artifact_ref: str
+    evidence_id: str
+    expires_at: str | None = None
+    page_url: str | None = None
+
+
+class TurnDisplaySummary(StrictModel):
+    text: str = ""
+    input_timestamp: str | None = None
+    table_markdown: str | None = None
+    artifacts: list[TurnArtifactRef] = Field(default_factory=list)
+    # M1 历史投影字段：稳定的报告引用标识（不含签名 URL），读取时按轮次授权回源。
+    report_artifacts: list[str] = Field(default_factory=list)
+
+
+class HistoryTurn(StrictModel):
+    turn_id: str  # 新轮用 run_id；迁移旧轮由来源+线程+原序号稳定派生
+    seq: int = 0  # 从 0 单调递增，兼容外部游标；三表 append 时按进度赋值
+    user: str
+    assistant: str
+    created_at: int
+    display: TurnDisplaySummary | None = None
+
+
+class ConversationProgress(StrictModel):
+    source: Literal["bound_v2", "pre_v2", "new", "unavailable"] = "new"
+    source_count: int = 0
+    next_seq: int = 0
+    last_turn_id: str | None = None  # 空会话为 None，已有轮次时指向最新已提交轮次
+
+
 class RunRecord(StrictModel):
     run_id: str
     request_id: str
@@ -484,6 +534,32 @@ class RunRecord(StrictModel):
     # 可信网关传入的原始 inputs（患者身份之外的透传字段，如 doctorId/tenantId/deviceId 等），
     # 供后续业务判断或取数消费；不参与作用域或幂等计算。
     raw_inputs: dict[str, Any] = Field(default_factory=dict)
+    # M1/M2 归档对账绑定，只在内部流转，不进入模型上下文或患者响应。
+    archive_meta: dict[str, Any] | None = None
+
+    @property
+    def completed(self) -> OutboundEvent | None:
+        """工作流可提前设置 status，只有完成事件才能确认运行终态。"""
+        return next((e for e in reversed(self.events) if e.type == "completed"), None)
+
+    @property
+    def confirmed_status(self) -> RunStatus:
+        event = self.completed
+        return event.payload["outcome"] if event else "running"
+
+    @property
+    def interruption(self) -> OutboundEvent | None:
+        if self.confirmed_status not in {"cancelled", "failed"}:
+            return None
+        return next(
+            (
+                e
+                for e in reversed(self.events)
+                if e.type == "task_failed"
+                and e.payload.get("code") in {"process_interrupted", "chat_history_save_failed"}
+            ),
+            None,
+        )
 
 
 class DomainError(RuntimeError):

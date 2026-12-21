@@ -91,14 +91,6 @@ def hospital_plan(query: str) -> IntentDecision:
     )
 
 
-def operator_decision(query: str) -> IntentDecision:
-    if re.search(r"平台|对比|比较|全院区|所有医院", query):
-        return IntentDecision(decision="unsupported", decision_summary="仅支持当前授权机构。")
-    if not re.search(r"运营|指标|门诊量|问诊量|机构报表", query) or CONDITIONAL.search(query):
-        return clarification("请明确本机构的运营指标和统计期间。")
-    return hospital_plan(query)
-
-
 class ConservativePlanner:
     """明确模式供离线演示/失效兜底；不以单个关键词自动执行自由口语。"""
 

@@ -23,7 +23,7 @@ class ResourceGrant(StrictModel):
 
     tenant_id: str
     user: str
-    role: Literal["clinician", "patient", "operator"]
+    role: Literal["clinician", "patient"]
     client_id: str
     expires_at: int = Field(gt=0, strict=True)
     capabilities: frozenset[str] = Field(min_length=1)
@@ -37,26 +37,13 @@ class ResourceGrant(StrictModel):
 
     @model_validator(mode="after")
     def validate_resource(self):
-        clinical = self.role != "operator"
         allowed = ROLE_AGENTS.for_role(self.role).capabilities
         if not self.capabilities <= {
-            name for name in allowed if name.startswith("clinical." if clinical else "hospital.")
+            name for name in allowed if name.startswith("clinical.")
         }:
             raise ValueError("授权能力不属于当前角色")
-        if clinical:
-            if not all((self.consultation_id, self.patient_ref, *self.lookup_inputs().values())):
-                raise ValueError("就诊授权缺少业务绑定")
-            if self.hospital_id is not None or self.sections:
-                raise ValueError("就诊授权不能包含运营范围")
-        elif (
-            self.hospital_id is None
-            or self.consultation_id
-            or self.patient_ref
-            or any(self.lookup_inputs().values())
-            or self.encounter_summary
-            or ("hospital.metrics" in self.capabilities and not self.sections)
-        ):
-            raise ValueError("机构授权范围无效")
+        if not all((self.consultation_id, self.patient_ref, *self.lookup_inputs().values())):
+            raise ValueError("就诊授权缺少业务绑定")
         return self
 
     def lookup_inputs(self):
@@ -70,16 +57,8 @@ class ResourceGrant(StrictModel):
             self.expires_at > time.time()
             and (self.tenant_id, self.user, self.role, self.client_id)
             == (scope.tenant_id, scope.end_user_id, scope.role, scope.client_id)
-            and (
-                self.hospital_id == scope.current_business_id
-                if self.role == "operator"
-                else self.consultation_id == scope.consultation_id
-                and (
-                    self.role != "patient"
-                    or scope.has_patient
-                    and self.patient_ref == scope.patient_ref
-                )
-            )
+            and self.consultation_id == scope.consultation_id
+            and (self.role != "patient" or scope.has_patient and self.patient_ref == scope.patient_ref)
         )
 
     def scope_key(self):
@@ -100,12 +79,10 @@ async def verify_resource(scope, token, settings, *, transport=None):
     if not isinstance(token, str) or not token.strip() or len(token) > 8192:
         raise ValueError("resource_context_token 无效")
     if not (
-        scope.role == "operator"
-        and scope.current_business_id
-        or scope.role in {"clinician", "patient"}
+        scope.role in {"clinician", "patient"}
         and scope.consultation_id
     ):
-        raise ValueError("缺少当前角色对应的就诊或机构标识")
+        raise ValueError("缺少当前角色对应的就诊标识")
     if not settings.resource_authorization_url or not settings.resource_authorization_token:
         raise DomainError(
             "resource_verifier_unavailable", "当前未接入业务授权校验。", outcome="unavailable"

@@ -4,7 +4,6 @@
 """
 
 import asyncio
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +12,6 @@ from starlette.requests import Request
 
 from meta_agent.agent.tools import tool_allowed
 from meta_agent.api.security import ClientIdentity, require_service_identity
-from meta_agent.orchestration.identity import TrustedScope
-from meta_agent.orchestration.resources import ResourceGrant
 from tests.helpers.settings import AppTestSettings
 
 
@@ -94,32 +91,9 @@ def test_hospital_ops_open_to_patient_by_default():
     assert tool_allowed(ctx, "query_hospital_directory") is True
 
 
-def test_hospital_ops_can_be_restricted_to_operator():
-    """回滚开关：关闭后恢复仅 operator 可见。"""
+def test_hospital_ops_can_be_restricted_by_switch():
+    """回滚开关：关闭后患者无法查询机构目录与运营数据。"""
     ctx = _ctx(ClientIdentity("primary"))
     ctx.settings.hospital_ops_open_to_all_roles = False
     assert tool_allowed(ctx, "query_hospital_operations") is False
     assert tool_allowed(ctx, "query_hospital_directory") is False
-
-    # 运营角色只能由 backoffice 接入方使用，且必须携带机构资源授权。
-    grant = ResourceGrant(
-        tenant_id="tenant",
-        user="actor",
-        role="operator",
-        client_id="backoffice",
-        expires_at=int(time.time()) + 3600,
-        capabilities=frozenset({"hospital.directory", "hospital.metrics"}),
-        hospital_id=1,
-        sections=frozenset({"all"}),
-    )
-    ctx.client = ClientIdentity("backoffice")
-    ctx.scope = TrustedScope(
-        tenant_id="tenant",
-        end_user_id="actor",
-        role="operator",
-        client_id="backoffice",
-        current_business_id=1,
-        resource_grant=grant,
-    )
-    assert tool_allowed(ctx, "query_hospital_operations") is True
-    assert tool_allowed(ctx, "query_hospital_directory") is True

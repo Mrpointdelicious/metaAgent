@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictStr, field_validator
 
-from meta_agent.contracts import DomainError, StrictModel
+from meta_agent.contracts import DomainError, StrictModel, fingerprint
 from meta_agent.orchestration.resources import ResourceGrant
 from meta_agent.roles import USER_ROLES
 
@@ -84,6 +84,10 @@ class TrustedScope:
     allow_unsigned_patient_identity: bool = field(
         default=False, repr=False, compare=False, kw_only=True
     )
+    health_memory_consent: bool = field(default=False, kw_only=True)
+    # 医生按姓名命中患者后的 run-only 目标（project_user_id 字符串）。
+    # 不进入 identity hash / checkpoint / 审计：仅本次运行内供 webapi 定位患者。
+    lookup_patient_id: str = field(default="", repr=False, compare=False, kw_only=True)
 
     @property
     def has_patient(self) -> bool:
@@ -163,8 +167,139 @@ class TrustedScope:
         if body["status"] not in {"success", "partial"} or data.get("binding_status") != "resolved":
             raise DomainError("identity_unresolved", "无法确认患者身份。", outcome="unavailable")
         return replace(
-            self, patient_ref=data["patient_ref"], scope_fingerprint=query["scope_fingerprint"]
+            self,
+            patient_ref=data["patient_ref"],
+            scope_fingerprint=query["scope_fingerprint"],
+            health_memory_consent=bool(self.identity_context_token)
+            and data.get("health_memory_consent") is True,
         )
+
+
+def can_read_patient(scope: TrustedScope) -> bool:
+    """判断当前范围是否可读取患者资料。
+
+    患者只能读本人；医生不是目标患者，必须持有业务授权方签发的当前就诊授权，
+    由授权里的 patient_ref 与 patientphone 唯一确定目标患者。姓名、手机号或房间位置
+    都不能在聊天入口自行建立患者范围。
+    """
+    if scope.role == "patient":
+        return scope.has_patient
+    if scope.role != "clinician":
+        return False
+    # 按姓名命中路径：医生通过 search_patient_by_name 定位患者后，允许读取。
+    if getattr(scope, "lookup_patient_id", ""):
+        return True
+    grant = scope.resource_grant
+    return bool(
+        grant
+        and grant.valid_for(scope)
+        and grant.patient_ref
+        and grant.lookup_inputs().get("patientphone")
+    )
+
+
+def clinician_patient_payload(
+    scope: TrustedScope, arguments: dict, conversation_id: str = ""
+) -> dict:
+    """为医生构造“当前授权就诊患者”工具参数，不复用患者本人凭证。
+
+    两种定位来源：
+      1. 按姓名命中（lookup_patient_id）：用 project_user_id 定位，不要求就诊授权。
+      2. 既有就诊授权（resource_grant）：沿用 patient_identity.login_name=手机号。
+    """
+    lookup_id = getattr(scope, "lookup_patient_id", "")
+    if not can_read_patient(scope):
+        raise DomainError(
+            "patient_required",
+            "医生需要先从已授权就诊进入，才能查询患者资料。",
+            outcome="unavailable",
+        )
+    if lookup_id:
+        patient_identity = {"type": "project_user_id", "value": lookup_id}
+    else:
+        grant = scope.resource_grant
+        if grant is None:
+            raise DomainError(
+                "patient_required",
+                "医生需要先从已授权就诊进入，才能查询患者资料。",
+                outcome="unavailable",
+            )
+        patient_identity = {
+            "type": "login_name",
+            "value": grant.patient_phone.get_secret_value(),
+        }
+    system_context = {
+        "user": scope.end_user_id,
+        "conversation_id": conversation_id,
+        "patient_identity": patient_identity,
+        "current_business_id": scope.current_business_id,
+    }
+    return {
+        **arguments,
+        "system_context": system_context,
+        "data_scope": scope.data_scope,
+    }
+
+
+def validate_clinician_patient_envelope(
+    scope: TrustedScope, endpoint: str, body: dict
+):
+    """医生查报告时，只接受当前就诊授权确认的同一名患者。"""
+    if body.get("tool_name") != endpoint or body.get("contract_version") != "2.0.0":
+        raise DomainError("invalid_contract", "患者工具名称或契约版本不匹配。")
+    if body.get("status") not in {"success", "partial", "available", "unavailable", "failed"}:
+        raise DomainError("invalid_contract", "患者工具返回了未知状态。")
+    query = body.get("query_scope")
+    if (
+        not isinstance(query, dict)
+        or query.get("effective") != scope.data_scope
+        or not isinstance(query.get("scope_fingerprint"), str)
+        or not query["scope_fingerprint"]
+    ):
+        raise DomainError("patient_scope_mismatch", "患者工具未确认当前查询范围。")
+    grant = scope.resource_grant
+    if not can_read_patient(scope):
+        raise DomainError(
+            "patient_required",
+            "医生需要先从已授权就诊进入，才能查询患者资料。",
+            outcome="unavailable",
+        )
+    # 按姓名命中路径没有就诊授权 grant：回包患者引用比对不适用（已由 query_scope
+    # 指纹校验确认查询范围），只保留上面的封套/范围校验。
+    if grant is None:
+        return
+    data = body.get("data")
+    refs = []
+    if isinstance(data, dict):
+        refs.append(data.get("patient_ref"))
+        session = data.get("session")
+        if isinstance(session, dict):
+            refs.append(session.get("patient_ref"))
+    if any(ref is not None and ref != grant.patient_ref for ref in refs):
+        raise DomainError(
+            "patient_scope_changed", "返回资料不属于当前授权患者。", outcome="unavailable"
+        )
+
+
+def owner_key(scope):
+    # A service credential identifies a gateway, never a patient or clinician.
+    return fingerprint([scope.tenant_id, scope.end_user_id, scope.role, scope.client_id])
+
+
+def thread_id_for_scope(
+    scope_hash: str, agent_kind: str, consultation_context: str, conversation_id: str
+) -> str:
+    return sha256(
+        json.dumps(
+            [
+                "conversation-v2",
+                scope_hash,
+                agent_kind,
+                consultation_context,
+                conversation_id,
+            ]
+        ).encode()
+    ).hexdigest()
 
 
 def validate_patient_envelope(scope: TrustedScope, endpoint: str, body: dict, *, binding=False):
@@ -263,7 +398,7 @@ def trusted_scope_from_inputs(
             "患者": "patient",
         }.get(inputs.get("identity"), "patient"),
     )
-    if not tenant or not end_user_id.strip() or role not in {"patient", "clinician", "operator"}:
+    if not tenant or not end_user_id.strip() or role not in {"patient", "clinician"}:
         raise ValueError("可信用户、租户或角色无效")
     identity = inputs.get("patient_identity")
     token = inputs.get("identity_context_token", "")

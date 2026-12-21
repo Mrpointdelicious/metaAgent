@@ -8,11 +8,15 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from meta_agent.memory.health_service import HealthSession
 
 from meta_agent.config import Settings
 from meta_agent.context.budget import LLMBudget
 from meta_agent.contracts import ConversationState, DomainError, Goal, RunRecord
+from meta_agent.domains.patient_basic import PatientBasic
 from meta_agent.domains.patient_identity import PatientBrief
 from meta_agent.events.stream import EventEmitter
 from meta_agent.infrastructure.limiter import PriorityLimiter
@@ -42,6 +46,10 @@ class RunContext:
     tool_calls: int = 0
     scene_invalidated: bool = False
     patient_brief: PatientBrief | None = None
+    # 会话级患者基本信息快照（运行期字段，不进入 metrics/checkpoint 的原始值）。
+    patient_basic: PatientBasic | None = field(default=None, repr=False)
+    patient_basic_scope: str = field(default="", repr=False)
+    profile_prefetch: asyncio.Timeout | None = field(default=None, repr=False)
     compilation: Any = None
     goals: dict[str, Goal] = field(default_factory=dict)
     answer_fingerprints: dict[str, str] = field(default_factory=dict)
@@ -77,6 +85,10 @@ class RunContext:
     # Runtime-only preference access; never serialized into conversation history or evidence.
     preference_owner: str | None = None
     preference_unavailable: bool = False
+    # P1 患者健康记忆：仅存活于一次运行的主题/语义会话，不进入 checkpoint。
+    health_session: "HealthSession | None" = field(default=None, repr=False)
+    # 健康记忆读取失败时置 True，运行时从模型可见工具中移除健康记忆工具。
+    health_memory_unavailable: bool = False
     # Whitelisted arguments for the authenticated fixed flow, held for this run only.
     flow_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     # Fallback clinical lookup inputs used only when disable_capability_policy=True.

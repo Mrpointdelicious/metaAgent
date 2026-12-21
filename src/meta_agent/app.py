@@ -44,6 +44,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=resolved_settings.service_version,
         lifespan=lifespan,
     )
+    if resolved_settings.chat_archive_enabled:
+        # M2 运行归档：默认关闭；采集 ASGI 实际帧供内部复盘，不影响在线业务。
+        from meta_agent.archive.transport import TransportMiddleware
+
+        application.add_middleware(TransportMiddleware)
     # 浏览器前端直连本服务时，按配置的 Origin 返回 CORS 头，避免跨域请求被浏览器拦截。
     application.add_middleware(
         CORSMiddleware,
@@ -51,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Chat-Response-Format", "X-Run-ID"],
     )
     application.include_router(router)
     return application

@@ -13,9 +13,11 @@ import httpx
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, model_validator
 
-from meta_agent.roles import USER_ROLES, Role
+from meta_agent.roles import USER_ROLES
 
 Domain = Literal["health", "product", "help"]
+# 知识库目录条目的可见性标签，独立于系统登录角色；历史数据中保留 operator 标签。
+CatalogRole = Literal["patient", "clinician", "student", "operator"]
 
 
 class NativeMaxKBConfig(BaseModel):
@@ -66,7 +68,7 @@ class KnowledgeSourceConfig(BaseModel):
     token_env: str = Field(default="", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$|^$")
     timeout_seconds: float = Field(default=20, gt=0, le=40)
     protocol: Literal["knowledge-search-v1", "maxkb"] = "knowledge-search-v1"
-    roles: frozenset[Role] | None = None
+    roles: frozenset[CatalogRole] | None = None
     maxkb: NativeMaxKBConfig | None = None
 
     @model_validator(mode="after")

@@ -25,6 +25,12 @@ postgres = [
   "langgraph-checkpoint-postgres>=3.1,<4.0",
   "psycopg[binary,pool]>=3.2,<4.0",
 ]
+# 启用「回复风格表 / 健康记忆表 / 对话长期留档」时需要 MySQL 驱动（mem 线合入）。
+# 默认依赖不含此项，避免影响既有部署镜像；本地与联调用 uv sync --extra mysql 安装。
+mysql = [
+  "aiomysql>=0.3,<0.4",
+  "pymysql[rsa]>=1.1,<2",
+]
 dev = [
   "pytest>=8.4,<10.0",
   "pytest-cov>=6.2,<8.0",

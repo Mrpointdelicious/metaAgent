@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from contextvars import ContextVar
+from dataclasses import replace
 
 from langchain_core.tools import StructuredTool
 
@@ -28,6 +29,7 @@ from meta_agent.agent.schemas import (
     IReCogSessionArgs,
     IReCogTrendArgs,
     KnowledgeArgs,
+    PatientNameArgs,
     PatientPageArgs,
     ReportArgs,
     SceneArgs,
@@ -35,6 +37,11 @@ from meta_agent.agent.schemas import (
     TourHistoryArgs,
     TourReportTrendArgs,
     TourTrendArgs,
+)
+from meta_agent.application.patient_context import (
+    PATIENT_BASIC_KEY,
+    patient_basic_allowed,
+    remember_patient_basic,
 )
 from meta_agent.contracts import (
     DomainError,
@@ -50,24 +57,39 @@ from meta_agent.domains.facts import aware_date
 from meta_agent.domains.hospital import HospitalAdapter
 from meta_agent.domains.irego import IReGoWorkflow
 from meta_agent.domains.knowledge import KnowledgeAdapter
+from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
+from meta_agent.medical_tools.adapters.platform.patient_search import resolve_patient_by_name
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
-from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
+from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.orchestration.capabilities import denial, require_for_run
+from meta_agent.orchestration.identity import can_read_patient
 
 logger = logging.getLogger(__name__)
 
 CURRENT_RUN: ContextVar = ContextVar("single_agent_run")
 
 BASIC_COMMAND_TOOLS = frozenset(
-    {"search_knowledge", "resolve_scene_instruction", "navigate_scene", MEMORY_TOOL_NAME}
+    {
+        "search_knowledge",
+        "resolve_scene_instruction",
+        "navigate_scene",
+        "search_patient_by_name",
+        MEMORY_TOOL_NAME,
+        HEALTH_TOOL,
+    }
 )
 
 TOOL_SPECS = {
     "resolve_scene_instruction": (EmptyArgs, "预览本轮场景指令的匹配结果，不交付动作。"),
     "open_chat_history": (EmptyArgs, "打开当前用户已授权的聊天历史页面。"),
     "query_hospital_directory": (DirectoryArgs, "为运营人员查询可信机构目录。"),
+    "search_patient_by_name": (
+        PatientNameArgs,
+        "医生按患者姓名查找患者：先核验患者是否存在，命中后再查询其信息与报告。"
+        "未找到患者时不会查询任何资料。只有确认患者存在后，才继续用 get_patient_profile 等工具查询。",
+    ),
     "get_patient_profile": (
         EmptyArgs,
         "查询当前患者基本档案及自述既往史，不含就诊病历。通常已有小摘要，可按需刷新。",
@@ -173,7 +195,11 @@ TOOL_SPECS = {
         GoReportTrendArgs,
         "仅在用户要求图片时生成IReGo连续训练趋势报表，3至10次。",
     ),
-    "search_doctors": (EmptyArgs, "查询系统注入的当前空间在线医生，不联系医生。"),
+    "search_doctors": (
+        EmptyArgs,
+        "查询当前空间在线医生名单，仅用于挂号/选医生/查有哪些医生。"
+        "不用于按姓名查询某个人的信息或资料；‘查某某的信息/资料’不要调用本工具。",
+    ),
     "navigate_scene": (
         SceneArgs,
         "按用户本轮原话解析并执行当前空间的场景动作；身份和目录版本由系统注入。",
@@ -186,15 +212,22 @@ TOOL_SPECS = {
 def tool_allowed(ctx, name):
     client = getattr(ctx, "client", None)
     return (
-        (name in TOOL_SPECS or name == MEMORY_TOOL_NAME)
+        (name in TOOL_SPECS or name in {MEMORY_TOOL_NAME, HEALTH_TOOL})
         and (not client or client.allowed_tools is None or name in client.allowed_tools)
         and denial(ctx.scope, ctx.settings, name, excluded=client.excluded_tools if client else ())
         is None
         and not (name == MEMORY_TOOL_NAME and ctx.preference_unavailable)
+        and not (name == HEALTH_TOOL and ctx.health_memory_unavailable)
     )
 
 
 def available_tools(ctx, tools):
+    # 角色工具白名单：不可被能力门开关绕过的硬隔离层。
+    # 先于 tool_allowed（后者依赖可被关闭的 capability policy）过滤。
+    profile = getattr(ctx, "profile", None)
+    allowed = getattr(profile, "tools", None) if profile is not None else None
+    if allowed is not None:
+        tools = [tool for tool in tools if tool.name in allowed]
     selected = [tool for tool in tools if tool_allowed(ctx, tool.name)]
     sources = sources_for_scope(ctx.settings.knowledge_sources, ctx.scope)
     if sources:
@@ -291,13 +324,24 @@ async def _read(ctx, name, args):
             raise DomainError(
                 "record_domain_mismatch", "记录引用属于另一类设备或测评。", outcome="unsupported"
             )
-    if not ctx.scope.has_patient:
-        raise DomainError("patient_required", "当前没有可信患者身份。", outcome="unavailable")
+    if not can_read_patient(ctx.scope):
+        raise DomainError(
+            "patient_required", "当前没有可信患者身份或就诊授权。", outcome="unavailable"
+        )
     payload = args
     key = "agent:profile"
+    # 显式刷新或会话已有档案快照时回源，避免刷新请求命中旧的工具缓存。
+    refresh = (
+        name == "get_patient_profile"
+        and patient_basic_allowed(ctx)
+        and (
+            getattr(ctx, "patient_basic", None) is not None
+            or ctx.memory.get_variable(PATIENT_BASIC_KEY) is not None
+        )
+    )
     cached = (
         await ctx.repository.get("cache", ctx.scope.scope_hash, key)
-        if name == "get_patient_profile"
+        if name == "get_patient_profile" and not refresh
         else None
     )
     evidence = (
@@ -341,6 +385,31 @@ async def _read(ctx, name, args):
 
 
 async def _adapter(ctx, name, args, tid):
+    if name == "search_patient_by_name":
+        patient_name = str(args.get("name", "")).strip()
+        lookup_client = getattr(ctx.backend, "client", None)
+        found = await resolve_patient_by_name(lookup_client, ctx.settings, patient_name)
+        if not found.get("found"):
+            # 未命中：不查任何 webapi，仅返回未找到（保持 scope 不变）。
+            return TaskResult(
+                task_id=tid,
+                status="unavailable",
+                code="patient_not_found",
+                message=f"未找到姓名为“{patient_name}”的患者。",
+                outputs={"found": False, "name": patient_name},
+            )
+        patient_id = found["patient_id"]
+        # 命中：把目标患者写入 run-only scope，后续 webapi 工具据此定位。
+        ctx.scope = replace(ctx.scope, lookup_patient_id=patient_id)
+        return TaskResult(
+            task_id=tid,
+            outputs={
+                "found": True,
+                "name": patient_name,
+                "patient_id": patient_id,
+                "message": f"已找到患者“{patient_name}”，可继续查询其信息与报告。",
+            },
+        )
     if name == "resolve_scene_instruction":
         return await SceneInstructionAdapter().execute(
             spec(ctx, name, tid, "scene.resolve", args), {"target": ctx.query}, ctx, dispatch=False
@@ -401,6 +470,11 @@ async def invoke_tool(ctx, name, args):
     tid = f"agent_tool_{len(ctx.record.results) + 1}"
     started = time.monotonic()
     result = TaskResult(task_id=tid, outputs={"tool_name": name, "arguments": args})
+    # 首轮预取期间由 ensure_patient_basic 设置；此时返回完整已核验响应，不裁剪。
+    profile_prefetch = getattr(ctx, "profile_prefetch", None) if name == "get_patient_profile" else None
+    if profile_prefetch:
+        # 标记辅助预取，终态统计时跳过，快照命中与否不改变业务结果。
+        result.outputs["profile_prefetch"] = True
     # Allocate before awaiting so concurrent tools get distinct audit identifiers.
     ctx.record.results[tid] = result
     await ctx.emitter.emit("progress", {"stage": "tool", "text": "正在查询相关信息。"}, task_id=tid)
@@ -418,6 +492,7 @@ async def invoke_tool(ctx, name, args):
             "search_knowledge",
             "query_hospital_operations",
             "navigate_scene",
+            "search_patient_by_name",
         }:
             async with asyncio.timeout(min(ctx.remaining, ctx.settings.tool_timeout_seconds)):
                 adapted = await _adapter(ctx, name, args, tid)
@@ -496,7 +571,11 @@ async def invoke_tool(ctx, name, args):
             ctx.artifact_refs.add((artifact["artifact_ref"], artifact["url"]))
         ctx.record.results[tid] = result
     except asyncio.CancelledError:
-        result.status, result.code = "cancelled", "request_cancelled"
+        if profile_prefetch is not None and profile_prefetch.expired():
+            # 快照预取的软超时到期：记为工具超时，供降级为负缓存，不当作请求取消。
+            result.status, result.code, result.retryable = "failed", "tool_timeout", True
+        else:
+            result.status, result.code = "cancelled", "request_cancelled"
         raise
     except (DomainError, TimeoutError) as exc:
         result.status = exc.outcome if isinstance(exc, DomainError) else "failed"
@@ -545,4 +624,20 @@ async def invoke_tool(ctx, name, args):
             },
         )
         await ctx.repository.save_run(ctx.record)
+    if profile_prefetch:
+        # 内部预取从完整已核验响应投影，不受模型工具输出裁剪影响。
+        return body
+    if (
+        name == "get_patient_profile"
+        and result.status in {"succeeded", "partial"}
+        and patient_basic_allowed(ctx)
+    ):
+        # 显式调用与系统提示使用同一字段白名单；完整响应只留在证据链。
+        basic = remember_patient_basic(ctx, from_profile_tool(body))
+        body = {
+            "tool_name": name,
+            "status": body["status"],
+            "evidence_id": basic.evidence_id,
+            "data": {"profile": basic.facts},
+        }
     return compact_result(body, ctx.settings.agent_tool_output_tokens)

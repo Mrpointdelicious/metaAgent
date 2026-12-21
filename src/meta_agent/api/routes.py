@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -33,7 +34,7 @@ from meta_agent.domains.routing import (
     route_from_inputs,
 )
 from meta_agent.events.dify import DifyEventAdapter as SettledDifyAdapter
-from meta_agent.events.dify import history_text
+from meta_agent.events.dify import dispatched_action_ids, history_text
 from meta_agent.events.stream import NativeEventAdapter
 from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import trusted_scope_from_inputs
@@ -132,7 +133,19 @@ async def start_chat(payload: NativeChatRequest, request: Request):
     container = request.app.state.container
     if len(payload.query) > container.settings.max_query_length:
         raise HTTPException(422, "query 超过本轮长度限制")
-    scope = await scope_for(payload, request)
+    # 聊天入口只接受前端实际下发的身份字段。role 由 identity 推断，租户与
+    # 数据范围由服务端固定，不接受调用方自报；临床令牌的分支路由与资源授权
+    # 分别走 client.flow 与 resource_context_token，不经过这些兼容字段。
+    inputs = {
+        key: value
+        for key, value in payload.inputs.items()
+        if key not in {"role", "tenant_id", "tenantId", "data_scope", "current_business_id"}
+    }
+    normalized = payload.model_copy(update={"inputs": inputs})
+    scope = await scope_for(normalized, request)
+    observer = getattr(getattr(request, "state", None), "archive_observer", None)
+    if observer:
+        observer.waits["auth"] = (observer.started, time.monotonic_ns())
     conversation = payload.conversation_id
     try:
         run = await container.application.start(
@@ -141,9 +154,12 @@ async def start_chat(payload: NativeChatRequest, request: Request):
                 scope,
                 conversation,
                 payload.request_id,
-                raw_inputs=dict(payload.inputs),
+                raw_inputs=dict(inputs),
                 client=getattr(getattr(request, "state", None), "client", None),
                 protocol="dify" if isinstance(payload, DifyChatRequest) else "native",
+                observer=observer,
+                response_mode=getattr(payload, "response_mode", None) if observer else "none",
+                response_format="legacy" if isinstance(payload, DifyChatRequest) else "native",
             )
         )
     except DomainError as exc:
@@ -195,18 +211,32 @@ async def chat(payload: ChatRequest, request: Request):
 @router.post("/v1/chat-messages", dependencies=[Depends(require_service_identity)])
 @router.post("/compat/dify/v1/chat-messages", dependencies=[Depends(require_service_identity)])
 async def dify_chat(payload: DifyChatRequest, request: Request):
+    settings = request.app.state.container.settings
+    # 只有 primary / secondary 且不在诊室内时切新输出；5 个 app 级独立令牌
+    # 与问诊房间内链路一律沿用旧格式，不受总闸影响。
+    client = request.state.client
+    structured = (
+        settings.chat_structured_response_enabled
+        and client.name in {"primary", "secondary"}
+        and not is_consultation_position(payload.inputs.get("pos", ""))
+    )
+    headers = _format_headers(structured)
     run, scope = await start_chat(payload, request)
-    adapter = SettledDifyAdapter()
+    adapter = SettledDifyAdapter(
+        structured=structured, views=run.emitter.answer_views, settings=settings
+    )
     if run.reused:
         return JSONResponse(
             adapter.message(run.record, reused=True),
+            headers=headers,
             status_code=202 if run.record.status == "running" else 200,
         )
     if payload.response_mode == "streaming":
         return StreamingResponse(
-            stream_dify(run, request),
+            stream_dify(run, request, structured=structured),
             media_type="text/event-stream",
             headers={
+                **headers,
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
                 "X-Run-ID": run.record.run_id,
@@ -219,13 +249,20 @@ async def dify_chat(payload: DifyChatRequest, request: Request):
         raise
     body = adapter.message(run.record)
     commands = [e.payload["command_code"] for e in run.record.events if e.type == "action_ready"]
-    if commands:
+    if commands and not structured:
         body["answer"] = "".join(commands) + body["answer"]
-    return JSONResponse(body)
+    return JSONResponse(body, headers=headers)
 
 
-async def stream_dify(run: ApplicationRun, request: Request):
-    adapter = DifyEventAdapter(run.record)
+def _format_headers(structured: bool) -> dict[str, str]:
+    return {"X-Chat-Response-Format": "structured"} if structured else {}
+
+
+async def stream_dify(run: ApplicationRun, request: Request, *, structured: bool = False):
+    settings = request.app.state.container.settings
+    adapter = DifyEventAdapter(
+        run.record, structured=structured, views=run.emitter.answer_views, settings=settings
+    )
     application = request.app.state.container.application
     incremental = (
         bool(application.agent_runtime) or run.record.metrics.get("branch") == "consultation_room"
@@ -247,11 +284,22 @@ async def stream_dify(run: ApplicationRun, request: Request):
                 frame = adapter.encode(event)
                 if frame:
                     yield frame
-                await run.emitter.mark_dispatched(event)
+                if structured:
+                    await run.emitter.mark_dispatched(
+                        event, dispatched_action_ids=adapter.dispatched_action_ids
+                    )
+                else:
+                    await run.emitter.mark_dispatched(event)
         if not incremental:
-            settled = SettledDifyAdapter()
-            for frame in settled.frames(run.record):
+            settled = SettledDifyAdapter(
+                structured=structured, views=run.emitter.answer_views, settings=settings
+            )
+            for frame in settled.iter_frames(run.record):
                 yield settled.encode(frame)
+                if structured:
+                    await run.emitter.mark_dispatched(
+                        dispatched_action_ids=dispatched_action_ids(frame)
+                    )
     finally:
         if not exhausted:
 
@@ -375,6 +423,7 @@ async def conversation_history(
             "query": turn["user"],
             "answer": turn["assistant"],
             "report_bindings": turn.get("report_bindings", {}),
+            "turn_id": turn.get("turn_id", ""),
             "inputs": {},
             "created_at": turn.get("created_at", int(binding.created_at) + i),
             "feedback": None,
@@ -390,6 +439,19 @@ async def conversation_history(
     page = rows[:limit]
     client = request.app.state.container.ai_webapi_client
     if ref is not None:
+        # M1 起报告原始授权从 turn 抽到独立的 chat_reports 仓库（按 thread+turn_id 存）。
+        # 图片回源时按可见轮次的 turn_id 取回 grant，注入 bindings 供 read_history_image 校验。
+        for row in page:
+            turn_id = row.get("turn_id")
+            if not turn_id:
+                continue
+            report = await repository.get("chat_reports", thread_id, turn_id)
+            if report:
+                row["report_bindings"] = {
+                    ref_: item["grant"]
+                    for ref_, item in report.items()
+                    if isinstance(item, dict) and item.get("grant")
+                }
         try:
             image = await read_history_image(
                 page, ref, request.query_params.get("message_id"), scope, client, conversation_id

@@ -602,7 +602,7 @@ def test_dify_clinical_lookup_works_without_installing_a_new_identity_provider(a
                 "query": "填写医嘱",
                 "response_mode": "blocking",
                 "inputs": {
-                    "role": "clinician",
+                    "identity": "医生",
                     "pos": "问诊房间",
                     alias: "13000000002",
                     "requesterphone": "13000000001",

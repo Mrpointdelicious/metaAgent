@@ -42,8 +42,8 @@ from meta_agent.observability.logging import redact_request_inputs
 from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import TrustedScope
 from meta_agent.planning.compiler import PlanCompiler
-from meta_agent.planning.parser import IntentPlanner, operator_decision
-from meta_agent.roles import ROLE_AGENTS
+from meta_agent.planning.parser import IntentPlanner
+from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,9 @@ class ApplicationRequest:
     raw_inputs: dict[str, Any] = field(default_factory=dict)
     client: Any = None
     protocol: str = "native"
+    response_mode: str = "none"
+    response_format: str = "native"
+    observer: Any = None
 
 
 @dataclass(slots=True)
@@ -102,12 +105,14 @@ class ApplicationService:
         tool_limiter: asyncio.Semaphore,
         composer: ResponseComposer | None = None,
         agent_runtime: Any = None,
+        archive: Any = None,
     ) -> None:
         self.settings, self.planner, self.compiler = settings, planner, compiler
         self.scheduler, self.repository, self.backend = scheduler, repository, backend
         self.tool_limiter = tool_limiter
         self.composer = composer or ResponseComposer()
         self.agent_runtime = agent_runtime
+        self.archive = archive
         self.request_limiter = asyncio.Semaphore(settings.max_concurrent_requests)
         self.locks = ThreadLockRegistry()
         self.active: dict[str, ApplicationRun] = {}
@@ -119,6 +124,9 @@ class ApplicationService:
 
     async def start(self, request: ApplicationRequest) -> ApplicationRun:
         started = time.monotonic()
+        # M2：归档计时原点。有 HTTP observer 时复用其单调时钟起点，否则自建。
+        origin = request.observer.started if request.observer else time.monotonic_ns()
+        waits = request.observer.waits if request.observer else {}
         if self.runtime_guard:
             await self.runtime_guard()
         if request.client:
@@ -140,7 +148,10 @@ class ApplicationService:
             ),
         )
         profile = ROLE_AGENTS.for_role(request.scope.role)
-        if profile.role in self.settings.disabled_agent_roles:
+        # 功能令牌固定流程只按令牌放行：角色被禁用也不拦这类专属分支。
+        # 主/副令牌 client_flow 为空，仍按角色禁用策略拦截。
+        fixed_flow = request.scope.client_flow in FIXED_CLINICAL_CAPABILITIES
+        if not fixed_flow and profile.role in self.settings.disabled_agent_roles:
             raise DomainError("agent_unavailable", profile.unavailable, outcome="unavailable")
         flow_inputs = {}
         client_flow = getattr(request.client, "flow", "")
@@ -180,26 +191,7 @@ class ApplicationService:
                     raise DomainError("conversation_not_found", "旧问诊运行缺少可核验的授权。")
                 if existing.request_hash != digest:
                     raise DomainError("idempotency_conflict", "同一请求编号已用于不同内容。")
-                if existing.status == "running" and existing.run_id not in self.active:
-                    # After restart, do not replay uncertain actions or re-create artifacts.
-                    existing.status = "cancelled"
-                    for action in existing.action_delivery:
-                        existing.action_delivery[action] = "delivery_unknown"
-                    if existing.plan:
-                        for task in existing.plan.tasks:
-                            existing.results.setdefault(
-                                task.task_id,
-                                TaskResult(
-                                    task_id=task.task_id,
-                                    status="cancelled",
-                                    code="process_interrupted",
-                                    message="服务中断，请发起新请求。",
-                                    attempts=0,
-                                ),
-                            )
-                        existing.goal_statuses = {g: "cancelled" for g in existing.plan.goal_ids}
-                    emitter = EventEmitter(existing, self.repository)
-                    await emitter.emit("completed", self.completion(existing))
+                await self._recover_if_inactive(existing, request.scope)
                 return ApplicationRun(
                     existing, EventEmitter(existing, self.repository), reused=True
                 )
@@ -221,10 +213,30 @@ class ApplicationService:
                     "branch": selected_scope.agent_kind,
                 },
             )
+            if self.archive:
+                try:
+                    record.archive_meta = self.archive.metadata(request, record, binding)
+                except Exception as exc:
+                    logger.error(
+                        "archive binding failed run_id=%s error_type=%s",
+                        record.run_id,
+                        type(exc).__name__,
+                    )
             await self.repository.save_run(record)
             await self.repository.map_request(record)
             emitter = EventEmitter(record, self.repository)
             await emitter.emit("accepted", {"text": "收到，我来处理。"})
+            if self.archive and record.archive_meta:
+                try:
+                    emitter.trace = self.archive.accept(request, record, origin, waits)
+                    if emitter.trace:
+                        emitter.trace.capture("event.emitted", event=record.events[0])
+                except Exception as exc:
+                    logger.error(
+                        "archive observer unavailable run_id=%s error_type=%s",
+                        record.run_id,
+                        type(exc).__name__,
+                    )
             ctx = RunContext(
                 query=request.query,
                 scope=request.scope,
@@ -262,10 +274,13 @@ class ApplicationService:
         run = await self.start(request)
         if run.task:
             await run.task
+        if error := run.emitter.terminal_error:
+            raise DomainError(error.payload["code"], error.payload["text"])
         return run
 
     async def _run(self, ctx: RunContext) -> None:
         thread = ctx.scope.thread_id(ctx.record.conversation_id)
+        saving = False
         try:
             async with asyncio.timeout(ctx.remaining):
                 async with self.request_limiter, self.locks.hold("conversation:" + thread):
@@ -275,19 +290,29 @@ class ApplicationService:
                         raise DomainError(
                             "resource_denied", "本轮业务授权已失效。", outcome="unsupported"
                         )
-                    ctx.memory = await self.repository.conversation(thread)
+                    ctx.memory, expected = await self.conversations.load_context(
+                        ctx.scope, ctx.record.conversation_id
+                    )
                     await self._dispatch(ctx)
-                    await self._save_memory(ctx, thread)
+                    saving = True
+                    await self._save_memory(ctx, expected)
+                    saving = False
         except asyncio.CancelledError:
             ctx.interrupted = True
             self._settle(ctx, "cancelled", "request_cancelled", "本次请求已取消。")
         except TimeoutError:
+            if saving:
+                await self._history_save_failed(ctx)
+                return
             self._settle(ctx, "failed", "request_timeout", "本次请求已达到执行时限。")
             await ctx.emitter.emit(
                 "task_failed",
                 {"code": "request_timeout", "text": "本次请求已达到执行时限。", "retryable": False},
             )
         except DomainError as exc:
+            if saving:
+                await self._history_save_failed(ctx)
+                return
             self._settle(ctx, exc.outcome, exc.code, exc.message)
             kind = "clarification" if exc.outcome == "clarification" else "task_failed"
             payload = (
@@ -297,6 +322,9 @@ class ApplicationService:
             )
             await ctx.emitter.emit(kind, payload)
         except Exception as exc:
+            if saving:
+                await self._history_save_failed(ctx)
+                return
             import traceback as _tb
 
             logger.error(
@@ -390,15 +418,11 @@ class ApplicationService:
     async def plan(self, ctx: RunContext) -> None:
         await ctx.emitter.emit("progress", {"stage": "planning", "text": "正在确认本轮目标。"})
         brief = ctx.patient_brief
-        decision = (
-            operator_decision(ctx.query)
-            if ctx.profile.fallback == "institution_query"
-            else await self.planner.parse(
-                ctx.query,
-                ctx.memory,
-                ctx.llm_budget,
-                patient_brief=brief.display_text if brief and brief.is_patient else None,
-            )
+        decision = await self.planner.parse(
+            ctx.query,
+            ctx.memory,
+            ctx.llm_budget,
+            patient_brief=brief.display_text if brief and brief.is_patient else None,
         )
         ctx.record.decision = decision
         ctx.goals = {goal.goal_id: goal for goal in decision.goals}
@@ -422,11 +446,7 @@ class ApplicationService:
             else:
                 # No tool evidence: only bounded conversational/capability language is allowed.
                 text = (
-                    (
-                        "你好，我可以协助查询本机构获授权的运营指标。"
-                        if ctx.profile.role == "operator"
-                        else "你好，我可以协助查询训练、医生和场景信息。"
-                    )
+                    "你好，我可以协助查询训练、医生和场景信息。"
                     if decision.decision == "respond"
                     else "该领域或操作暂未支持。"
                 )
@@ -527,7 +547,7 @@ class ApplicationService:
         if not ctx.record.goal_statuses or outcome == "cancelled":
             ctx.record.status = outcome
 
-    async def _save_memory(self, ctx: RunContext, thread: str) -> None:
+    async def _save_memory(self, ctx: RunContext, expected: str | None) -> None:
         anchors = {}
         for result in ctx.record.results.values():
             ref = result.outputs.get("session_ref")
@@ -559,17 +579,9 @@ class ApplicationService:
             for gid, g in ctx.goals.items()
             if ctx.record.goal_statuses.get(gid) == "clarification"
         ]
-        answers = "\n".join(e.payload["text"] for e in ctx.answer_events.values())
-        if not answers:
-            answers = "\n".join(
-                history_text(e)
-                for e in ctx.record.events
-                if e.type in {"answer_part", "clarification"}
-            )
-        # 每条 turn 记 unix 秒时间戳，供 /v1/messages 排序与游标分页。
-        # 不去重：用户真的连续问相同内容也忠实记录；回放导致的重复由数据侧一次性清理。
-        ctx.memory.turns.append(report_turn(ctx.query, answers, int(time.time())))
-        await self.repository.save_conversation(thread, ctx.memory)
+        # M1：三表追加 turn + 会话快照（完成事件为准）；legacy 索引仍写，兼容旧会话回看。
+        thread = ctx.scope.thread_id(ctx.record.conversation_id)
+        await self.conversations.save_turn(ctx, expected)
         await self.repository.save_conversation_index(
             user=owner_key(ctx.scope),
             conversation_id=ctx.record.conversation_id,
@@ -577,6 +589,85 @@ class ApplicationService:
             inputs=ctx.record.raw_inputs,
             name=ctx.query,
         )
+
+    async def _history_save_failed(self, ctx: RunContext) -> None:
+        # 业务目标可能已成功，不能用目标聚合结果覆盖持久化故障，也不能重跑业务。
+        ctx.record.status = "failed"
+        logger.error(
+            "chat history save not confirmed",
+            extra={"run_id": ctx.record.run_id, "event_type": "chat_history_save_failed"},
+        )
+        await ctx.emitter.emit(
+            "task_failed",
+            {
+                "code": "chat_history_save_failed",
+                "text": "本轮记录未能确认保存，请先核实操作结果，避免重复提交。",
+                "retryable": False,
+            },
+        )
+
+    async def _recover_if_inactive(
+        self, record: RunRecord, scope: TrustedScope | None = None
+    ) -> None:
+        """只有持久化的完成事件能证明运行结束。"""
+        if record.completed or record.run_id in self.active:
+            return
+        if self.runtime_guard:
+            await self.runtime_guard()
+        restricted = self.settings.patient_history_restricted and (
+            record.metrics.get("agent_role", "patient") == "patient"
+            or (scope is not None and scope.role == "patient")
+        )
+        text = (
+            "本轮处理中断，请先核实操作结果，避免重复提交。"
+            if restricted
+            else "本轮处理中断，请先查看聊天历史并核实操作结果。"
+        )
+        if scope is not None and not restricted:
+            try:
+                async with asyncio.timeout(1):
+                    saved = await self.conversations.has_committed_turn(
+                        scope, record.conversation_id, record.run_id
+                    )
+                if saved:
+                    text = "本轮处理中断，已保存的回答可在聊天历史中查看。"
+            except Exception as exc:
+                logger.warning(
+                    "interrupted turn lookup unavailable run_id=%s error_type=%s",
+                    record.run_id,
+                    type(exc).__name__,
+                )
+        record.status = "cancelled"
+        for action_id in record.action_delivery:
+            record.action_delivery[action_id] = "delivery_unknown"
+        if record.plan:
+            for task in record.plan.tasks:
+                record.results.setdefault(
+                    task.task_id,
+                    TaskResult(
+                        task_id=task.task_id,
+                        status="cancelled",
+                        code="process_interrupted",
+                        message=text,
+                        attempts=0,
+                    ),
+                )
+            for goal_id in record.plan.goal_ids:
+                record.goal_statuses.setdefault(goal_id, "cancelled")
+        emitter = EventEmitter(record, self.repository)
+        await emitter.finalize_once(self.completion(record), interruption=text)
+
+    async def recover_interrupted_runs(self) -> None:
+        """实例租约取得后、开放请求前执行。历史回看仍由原会话授权决定。"""
+        for scope, run_id in await self.repository.unfinished_runs():
+            record = await self.repository.run(scope, run_id)
+            if not record or not self._readable_run(record):
+                continue
+            try:
+                await self._recover_if_inactive(record)
+            except DomainError as exc:
+                if exc.code != "conversation_not_found":
+                    raise
 
     @staticmethod
     def completion(record: RunRecord) -> dict:
@@ -640,8 +731,24 @@ class ApplicationService:
             provider_usage=ctx.llm_budget.usage,
             token_count_method="estimated_unless_provider_usage_present",
         )
-        await ctx.emitter.emit("completed", self.completion(ctx.record))
-        self._log_request_summary(ctx)
+        try:
+            await ctx.emitter.finalize_once(self.completion(ctx.record))
+        except DomainError as exc:
+            if exc.code != "run_save_unconfirmed":
+                raise
+            logger.error("completion unconfirmed run_id=%s", ctx.record.run_id)
+            await ctx.emitter.unconfirmed(exc.message)
+        try:
+            self._log_request_summary(ctx)
+            await self._save_audit(ctx)
+        except Exception as exc:
+            logger.error(
+                "runtime audit save failed run_id=%s error_type=%s",
+                ctx.record.run_id,
+                type(exc).__name__,
+            )
+
+    async def _save_audit(self, ctx: RunContext) -> None:
         await self.repository.put(
             "audit",
             "runtime",

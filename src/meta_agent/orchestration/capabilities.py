@@ -14,7 +14,8 @@ from meta_agent.medical_tools.registry import (
     IRETOUR_REPORT_ENDPOINTS,
     PATIENT_ENDPOINTS,
 )
-from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
+from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME as MEMORY_TOOL
+from meta_agent.orchestration.identity import can_read_patient
 from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,9 @@ OPERATIONS = {
         "patient.read",
     ),
     "resolve_patient_identity": "patient.bind",
+    "search_patient_by_name": "patient.search",
     MEMORY_TOOL: "patient.preference",
+    HEALTH_TOOL: "patient.health_memory",
     "search_doctors": "doctors.search",
     "open_chat_history": "history.open",
     "resolve_scene_instruction": "scene.preview",
@@ -74,13 +77,9 @@ SWITCHES = {
 
 def bind_access_scope(scope, settings, excluded=()):
     ROLE_AGENTS.for_role(scope.role)
-    if (scope.role == "operator") != (scope.client_id == "backoffice"):
-        raise DomainError("role_access_denied", "该接入方无权使用所选角色。", outcome="unsupported")
     if scope.resource_grant and not scope.resource_grant.valid_for(scope):
         raise DomainError("resource_denied", "当前资源授权已失效。", outcome="unsupported")
     bounds = []
-    if scope.role == "operator":
-        bounds.append(["backoffice", scope.current_business_id])
     if settings.knowledge_sources or settings.knowledge_corpus_path or settings.portfolio_enabled:
         bounds.append(
             [
@@ -137,11 +136,13 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         return None
     capability = OPERATIONS.get(operation, operation)
     profile = ROLE_AGENTS.for_role(scope.role)
-    if scope.role in getattr(settings, "disabled_agent_roles", ()):
+    # 功能令牌绑定的固定临床流程只认令牌：令牌本身已绑定唯一 capability 与
+    # 独立分支，前端也不会把这类令牌下发给患者，故不再叠加身份能力表与资源
+    # 授权判定。主/副令牌 client_flow 为空，不受此豁免影响。
+    fixed_flow = getattr(scope, "client_flow", "") in FIXED_CLINICAL_CAPABILITIES
+    if not fixed_flow and scope.role in getattr(settings, "disabled_agent_roles", ()):
         return "agent_unavailable"
-    if (scope.role == "operator") != (getattr(scope, "client_id", None) == "backoffice"):
-        return "role_denied"
-    if capability not in profile.capabilities:
+    if not fixed_flow and capability not in profile.capabilities:
         return "role_denied"
     if not _client_permits(operation, capability, getattr(scope, "allowed_tools", None), excluded):
         return "client_denied"
@@ -152,10 +153,17 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         scope.patient_identity and scope.identity_context_token
     ):
         return "patient_required"
-    if capability in {"patient.read", "patient.preference"} and not scope.has_patient:
+    if capability == "patient.read" and not can_read_patient(scope):
+        return "patient_required"
+    if capability == "patient.preference" and not scope.has_patient:
         return "patient_required"
     if capability == "patient.preference" and not settings.patient_memory_enabled:
         return "disabled"
+    if capability == "patient.health_memory":
+        if not settings.patient_memory_enabled:
+            return "disabled"
+        if not scope.has_patient:
+            return "patient_required"
     if capability == "doctors.search" and not settings.doctors_enabled:
         return "disabled"
     if capability in {"scene.preview", "scene.act"} and not settings.scene_enabled:
@@ -175,18 +183,22 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
             ):
                 return "consultation_required"
         # 合并前 main 不按 pos 限制临床能力；功能令牌在大厅也可走对应流程。
-    if capability in {"hospital.directory", "hospital.metrics"} and scope.role != "operator":
+    if capability in {"hospital.directory", "hospital.metrics"}:
         if not (
             capability == "hospital.directory"
             and getattr(settings, "hospital_directory_public", False)
             or getattr(settings, "hospital_ops_open_to_all_roles", False)
         ):
-            return "operator_required"
+            return "hospital_ops_restricted"
     elif (
         capability.startswith("hospital.")
         or capability.startswith("clinical.")
         and capability != "clinical.basic"
     ):
+        # 功能令牌固定流程只按令牌放行，不要求 resource_context_token 签发的
+        # 就诊授权；缺口由令牌的专属分支与工具边界约束。
+        if fixed_flow:
+            return None
         grant = getattr(scope, "resource_grant", None)
         if not grant or not grant.valid_for(scope) or capability not in grant.capabilities:
             return "resource_denied"

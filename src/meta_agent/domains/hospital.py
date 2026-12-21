@@ -113,12 +113,7 @@ class HospitalAdapter:
     async def execute(self, task, args, ctx):
         require_for_run(ctx, "hospital.metrics", args)
         request = HospitalRequest.model_validate(args)
-        if ctx.scope.role == "operator":
-            request.hospital_id = ctx.scope.resource_grant.hospital_id
-        if request.hospital_name or (
-            ctx.scope.role != "operator"
-            and (request.hospital_id is not None or request.hospital_ids)
-        ):
+        if request.hospital_name or request.hospital_id is not None or request.hospital_ids:
             entries = (await ctx.call("query_hospital_directory", {}))["directory"]
             ids = {entry["hospital_id"] for entry in entries}
             if request.hospital_name and request.hospital_id is None:
@@ -163,8 +158,6 @@ class HospitalAdapter:
                 "hospital_required", "请明确两个不同的医院编号。", outcome="clarification"
             )
         arguments = request.model_dump(exclude_none=True)
-        if ctx.scope.role == "operator":
-            arguments.pop("hospital_name", None)
         body = await ctx.call("query_hospital_operations", arguments)
         try:
             envelope = PatientEnvelope.model_validate({"meta": {}, **body})

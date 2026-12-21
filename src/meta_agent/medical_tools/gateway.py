@@ -8,10 +8,7 @@
 - `dry_run`：一律走 AI_WebApi 适配器，由后端返回 demo 数据，不发起业务请求。
 """
 
-from pydantic import ValidationError
-
 from meta_agent.config import Settings
-from meta_agent.contracts import HospitalRequest
 from meta_agent.medical_tools.adapters.ai_webapi import AIWebApiAdapter
 from meta_agent.medical_tools.contracts import ToolAdapter, ToolContext, ToolRequest, ToolResult
 from meta_agent.medical_tools.errors import ToolError
@@ -82,15 +79,6 @@ class MedicalToolGateway:
             excluded=context.excluded_tools,
             arguments=arguments,
         )
-        if context.scope.role == "operator" and name == "query_hospital_operations":
-            try:
-                query = HospitalRequest.model_validate(arguments)
-            except ValidationError:
-                raise ToolError("invalid_request", "机构指标查询参数无效。") from None
-            if query.hospital_name:
-                raise ToolError("resource_denied", "机构名称须先在授权目录中核验。")
-            arguments = query.model_dump(exclude_unset=True, exclude_none=True)
-            arguments["hospital_id"] = context.scope.resource_grant.hospital_id
         # 原有 dry_run 仍统一由合成后端处理，不发起业务请求。
         provider = "ai_webapi" if self.settings.dry_run else spec.provider
         result = await self.adapters[provider].execute(ToolRequest(name, arguments), context)
