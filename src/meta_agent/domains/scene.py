@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.http import accepted_evidence, collect_backend_calls
 from meta_agent.contracts import DomainError, TaskResult, TaskSpec, fingerprint
 from meta_agent.domains.rehab import list_field, object_field
 from meta_agent.infrastructure.repository import resolve_pointer
@@ -30,6 +31,7 @@ def numeric_envelope(body: dict[str, Any]) -> dict[str, Any]:
 
 
 class SceneAdapter:
+    @collect_backend_calls
     async def execute(self, task: TaskSpec, args: dict[str, Any], ctx: RunContext) -> TaskResult:
         if task.capability == "scene.dispatch":
             return await self.dispatch(task, args["action_ref"], ctx)
@@ -79,6 +81,7 @@ class SceneAdapter:
         evidence = await ctx.repository.save_evidence(
             ctx.scope.scope_hash, "navigate_scene", ctx.record.request_id, body, "commands-array-v1"
         )
+        accepted_evidence(evidence, scoped=True)
         references, actions, goal_statuses = {}, {}, {}
         for command, gid in zip(commands, task.goal_ids, strict=True):
             ref = "action_ref_" + fingerprint([evidence.evidence_id, command["order"], gid])[:24]

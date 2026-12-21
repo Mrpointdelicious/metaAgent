@@ -5,6 +5,8 @@
 
 import asyncio
 
+from meta_agent.archive.http import backend_calls, call_ids, collect_backend_calls, request
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
 
@@ -36,7 +38,8 @@ class ConsultationClient:
             return ""
         return grant.encounter_summary.get_secret_value()
 
-    async def _request(self, method, *args, **kwargs):
+    @collect_backend_calls
+    async def _request(self, method, *args, trace_step="read", **kwargs):
         ctx = self.ctx
         async with (
             ctx.tool_slot(),
@@ -44,7 +47,13 @@ class ConsultationClient:
         ):
             if self.capability is not None:
                 require_for_run(ctx, self.capability)
-            response = await getattr(ctx.backend.client, method)(*args, **kwargs)
+            auth = method == "post" and trace_step == "read"
+            route = (
+                "consultation.login"
+                if auth
+                else f"{self.capability or 'consultation'}.{trace_step}"
+            )
+            response = await request(ctx.backend.client, route, method, *args, auth=auth, **kwargs)
             if self.capability is not None:
                 require_for_run(ctx, self.capability)
             if len(response.content) > 2_000_000:
@@ -53,12 +62,23 @@ class ConsultationClient:
                 )
             # Login responses contain tokens and must never enter evidence/history.
             if method == "get" and response.is_success:
-                await ctx.repository.save_evidence(
+                evidence = await ctx.repository.save_evidence(
                     ctx.scope.scope_hash,
                     "consultation.read",
                     ctx.record.request_id,
                     {"body": response.text},
                     "consultation-legacy-read-v1",
+                )
+                # The response is stored by the existing evidence mechanism. The
+                # caller validates it later, so never copy a raw clinical body here.
+                capture(
+                    "transform",
+                    stage="clinical_evidence",
+                    endpoint=route,
+                    evidence_id=getattr(evidence, "evidence_id", None),
+                    backend_call_ids=call_ids(),
+                    _state="metadata_only",
+                    _reason="await_validation",
                 )
             return response
 
@@ -74,16 +94,29 @@ async def fetch_details(ctx, client, url, token, ids):
 
     details = {}
     for value in dict.fromkeys(ids):
-        response = await _get(
-            client,
-            url,
-            token=token,
-            params={"Id": value},
-            step="recommendation_detail",
-            label="推荐详情查询",
-        )
+        with backend_calls() as ids_used:
+            response = await _get(
+                client,
+                url,
+                token=token,
+                params={"Id": value},
+                step="recommendation_detail",
+                label="推荐详情查询",
+            )
         body = response.json()
         if not isinstance(body, dict) or not isinstance(body.get("data"), dict):
             raise DomainError("invalid_contract", "推荐详情返回格式无效。")
         details[str(value)] = body["data"]
+        # Only attach a detail when the service confirms the exact allowed candidate.
+        actual_id = body["data"].get("id", body["data"].get("Id"))
+        matched = actual_id is not None and str(actual_id) == str(value)
+        capture(
+            "transform",
+            stage="consultation.detail",
+            backend_call_ids=ids_used,
+            matched=matched,
+            output=body["data"] if matched else None,
+            _state="scoped" if matched else "metadata_only",
+            _reason="allowed_candidate" if matched else "unverified_candidate",
+        )
     return details

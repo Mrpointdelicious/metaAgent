@@ -29,6 +29,8 @@ import logging
 import time
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import tool_trace, validated
+from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import (
     DomainError,
     OutcomeStatus,
@@ -301,6 +303,27 @@ class TaskScheduler:
         task: TaskSpec,
         ctx: RunContext,
     ) -> TaskResult:
+        with tool_trace(task.capability, task.arguments, origin="planner", bindings=task.bindings):
+            capture(
+                "decision",
+                origin="planner",
+                decision_kind="task",
+                task_id=task.task_id,
+                selected=[task.capability],
+                goal_ids=task.goal_ids,
+                depends_on=task.depends_on,
+                bindings=task.bindings,
+                guards=task.guards,
+            )
+            result = await self._run_attempts(task, ctx)
+            validated(None, task.task_id, executed=False, error=result.code)
+            return result
+
+    async def _run_attempts(
+        self,
+        task: TaskSpec,
+        ctx: RunContext,
+    ) -> TaskResult:
         """
         执行单个 TaskSpec。
 
@@ -359,6 +382,13 @@ class TaskScheduler:
                 task,
                 ctx,
             )
+            capture(
+                "transform",
+                stage="task_binding",
+                task_id=task.task_id,
+                bound_args=arguments,
+                bindings=task.bindings,
+            )
 
         except DomainError as exc:
             return TaskResult(
@@ -388,12 +418,13 @@ class TaskScheduler:
                 if timeout_seconds <= 0:
                     raise TimeoutError
 
-                async with asyncio.timeout(timeout_seconds):
-                    result = await self.dispatcher.execute(
-                        task,
-                        arguments,
-                        ctx,
-                    )
+                with span("dispatch", task.capability, task_id=task.task_id, attempt=attempts):
+                    async with asyncio.timeout(timeout_seconds):
+                        result = await self.dispatcher.execute(
+                            task,
+                            arguments,
+                            ctx,
+                        )
 
                 result.attempts = attempts
                 result.elapsed_ms = (time.monotonic() - started) * 1000
@@ -415,12 +446,14 @@ class TaskScheduler:
                     and attempts <= task.retry_limit
                     and ctx.remaining > 0
                 ):
-                    await asyncio.sleep(
-                        min(
-                            0.2 * attempts,
-                            0.5,
-                        )
-                    )
+                    with span(
+                        "retry_wait",
+                        task.capability,
+                        task_id=task.task_id,
+                        attempt=attempts,
+                        error_code=exc.code,
+                    ):
+                        await asyncio.sleep(min(0.2 * attempts, 0.5))
                     continue
 
                 return TaskResult(
@@ -475,6 +508,16 @@ class TaskScheduler:
         """统一写入 RunRecord 并持久化。"""
 
         ctx.record.results[task.task_id] = result
+        capture(
+            "tool.result",
+            task_id=task.task_id,
+            name=task.capability,
+            status=result.status,
+            attempts=result.attempts,
+            error_code=result.code,
+            evidence_ids=result.evidence_ids,
+            goal_ids=task.goal_ids,
+        )
 
         await ctx.repository.save_run(ctx.record)
 
@@ -738,6 +781,7 @@ class TaskScheduler:
                     if task.capability == "scene.dispatch" and task.task_id != next_scene:
                         continue
 
+                    capture("scheduler.fork", task_id=task.task_id, depends_on=task.depends_on)
                     future = asyncio.create_task(
                         self._execute_task(
                             task,
@@ -795,11 +839,15 @@ class TaskScheduler:
                 # 不等待整批任务，
                 # 这是支持 DAG 及时释放下游任务的关键。
                 # ----------------------------------------------------
-                done, _ = await asyncio.wait(
-                    set(running.values()),
-                    timeout=ctx.remaining,
-                    return_when=(asyncio.FIRST_COMPLETED),
-                )
+                with span("scheduler_wait", "first_completed", task_ids=list(running)):
+                    done, _ = await asyncio.wait(
+                        set(running.values()),
+                        timeout=ctx.remaining,
+                        return_when=(asyncio.FIRST_COMPLETED),
+                    )
+                    capture(
+                        "scheduler.join", completed_ids=[k for k, v in running.items() if v in done]
+                    )
 
                 # wait timeout
                 if not done:

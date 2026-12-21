@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from meta_agent.api.routes import router
+from meta_agent.archive.transport import TransportMiddleware
 from meta_agent.config import Settings, get_settings
 from meta_agent.infrastructure.container import create_container
 from meta_agent.observability.logging import configure_logging
@@ -44,11 +45,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=resolved_settings.service_version,
         lifespan=lifespan,
     )
-    if resolved_settings.chat_archive_enabled:
-        # M2 运行归档：默认关闭；采集 ASGI 实际帧供内部复盘，不影响在线业务。
-        from meta_agent.archive.transport import TransportMiddleware
-
-        application.add_middleware(TransportMiddleware)
     # 浏览器前端直连本服务时，按配置的 Origin 返回 CORS 头，避免跨域请求被浏览器拦截。
     application.add_middleware(
         CORSMiddleware,
@@ -58,6 +54,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Chat-Response-Format", "X-Run-ID"],
     )
+    if resolved_settings.chat_archive_enabled:
+        application.add_middleware(TransportMiddleware)
     application.include_router(router)
     return application
 

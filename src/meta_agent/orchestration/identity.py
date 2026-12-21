@@ -104,6 +104,14 @@ class TrustedScope:
 
     @property
     def scope_hash(self) -> str:
+        return self._scope_digest()
+
+    @property
+    def health_memory_scope_hash(self) -> str:
+        """保留既有请求鉴权和会话键。健康记忆额外区分空间，与开发版存量键一致。"""
+        return self._scope_digest(include_space=True)
+
+    def _scope_digest(self, *, include_space: bool = False) -> str:
         material = json.dumps(
             [
                 self.tenant_id,
@@ -115,6 +123,7 @@ class TrustedScope:
                 self.patient_ref,
                 self.scope_fingerprint,
                 self.client_id,
+                *([["space", self.space_id]] if include_space and self.space_id else []),
                 *([self.resource_grant.scope_key()] if self.resource_grant else []),
                 *([self.policy_scope] if self.policy_scope else []),
             ],
@@ -241,9 +250,7 @@ def clinician_patient_payload(
     }
 
 
-def validate_clinician_patient_envelope(
-    scope: TrustedScope, endpoint: str, body: dict
-):
+def validate_clinician_patient_envelope(scope: TrustedScope, endpoint: str, body: dict):
     """医生查报告时，只接受当前就诊授权确认的同一名患者。"""
     if body.get("tool_name") != endpoint or body.get("contract_version") != "2.0.0":
         raise DomainError("invalid_contract", "患者工具名称或契约版本不匹配。")

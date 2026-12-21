@@ -9,7 +9,7 @@ import logging
 from typing import Any, Protocol
 
 from meta_agent.adapters.chat_content import open_history_url
-from meta_agent.archive.trace import span
+from meta_agent.archive.trace import RunTrace, span
 from meta_agent.contracts import (
     AnswerView,
     EventType,
@@ -37,7 +37,7 @@ class NativeEventAdapter:
 
 class EventEmitter:
     def __init__(self, record: RunRecord, repository: Repository) -> None:
-        self.trace = None
+        self.trace: RunTrace | None = None
         self.record, self.repository = record, repository
         self.queue: asyncio.Queue[OutboundEvent | None] = asyncio.Queue(maxsize=128)
         self.lock = asyncio.Lock()
@@ -124,18 +124,10 @@ class EventEmitter:
         if kind == "completed":
             return await self.finalize_once(payload)
         async with self.lock:
-            if self.closed:
+            if self.closed or self.record.completed:
                 raise asyncio.CancelledError
-            seq = len(self.record.events) + 1
-            event = OutboundEvent(
-                request_id=self.record.request_id,
-                run_id=self.record.run_id,
-                conversation_id=self.record.conversation_id,
-                seq=seq,
-                type=kind,
-                payload=payload,
-                task_id=task_id,
-                goal_id=goal_id,
+            event = self._event(
+                kind, payload, len(self.record.events) + 1, task_id=task_id, goal_id=goal_id
             )
             if kind == "action_ready":
                 self.record.action_delivery[payload["action_id"]] = "delivery_unknown"
@@ -170,8 +162,26 @@ class EventEmitter:
                 kind, (event.created_at - self.record.created_at).total_seconds() * 1000
             )
             await self.repository.save_run(self.record)
+        if self.trace:
+            self.trace.capture("event.emitted", event=event)
+            if kind in {"answer_part", "clarification"}:
+                self.trace.capture(
+                    "answer.version",
+                    stage="internal",
+                    projection_kind="observed",
+                    event_ids=[event.event_id],
+                    text=payload.get("text"),
+                    revision=payload.get("revision"),
+                    replaces=payload.get("replaces"),
+                    goal_id=goal_id,
+                )
+            if kind == "action_ready":
+                self.trace.delivery(
+                    payload["action_id"], "registered", "delivery_unknown", event.event_id
+                )
+        if not self.closed:
             await self.queue.put(event)
-            return event
+        return event
 
     async def mark_dispatched(
         self,
@@ -195,6 +205,13 @@ class EventEmitter:
                     continue
                 self.record.action_delivery[action_id] = "dispatched"
                 changed = True
+                if self.trace:
+                    self.trace.delivery(
+                        action_id,
+                        "dispatched",
+                        "dispatched",
+                        event.event_id if event and event.type == "action_ready" else None,
+                    )
                 if (
                     event
                     and event.type == "action_ready"
@@ -232,5 +249,7 @@ class EventEmitter:
         async with self.lock:
             for action in self.record.action_delivery:
                 self.record.action_delivery[action] = "delivery_unknown"
+                if self.trace:
+                    self.trace.delivery(action, "disconnect", "delivery_unknown")
             if self.record.action_delivery:
                 await self._save_delivery()

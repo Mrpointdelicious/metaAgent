@@ -9,6 +9,9 @@ from typing import Any
 from pydantic import ValidationError
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.http import accepted_evidence, backend_calls
+from meta_agent.archive.report import ReportTrace
+from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import (
     DomainError,
     Fact,
@@ -49,19 +52,25 @@ class IReGoWorkflow:
     async def _read(self, ctx: RunContext, endpoint: str, payload: dict[str, Any]):
         """读步骤：传输错误重试一次。报表端点不经过该路径（制品不重试）。"""
         try:
-            return await self.adapter.fetch(ctx, endpoint, payload)
+            with span("attempt", endpoint, attempt=1) as first:
+                return await self.adapter.fetch(ctx, endpoint, payload)
         except DomainError as exc:
             if not exc.retryable:
                 raise
-            return await self.adapter.fetch(ctx, endpoint, payload)
+            with span("attempt", endpoint, attempt=2, reason=exc.code) as retry:
+                retry.link("retry_of", first.id)
+                return await self.adapter.fetch(ctx, endpoint, payload)
 
     async def _resolve(self, task: TaskSpec, selector, ctx: RunContext) -> TaskResult:
         try:
-            return await self.adapter.resolve(task, selector, ctx)
+            with span("attempt", "irego.resolve", attempt=1) as first:
+                return await self.adapter.resolve(task, selector, ctx)
         except DomainError as exc:
             if not exc.retryable:
                 raise
-            return await self.adapter.resolve(task, selector, ctx)
+            with span("attempt", "irego.resolve", attempt=2, reason=exc.code) as retry:
+                retry.link("retry_of", first.id)
+                return await self.adapter.resolve(task, selector, ctx)
 
     async def _overview(self, task: TaskSpec, request: IReGoRequest, ctx: RunContext) -> TaskResult:
         """患者概况由链首身份识别装填的基本档案直接回答。
@@ -134,11 +143,21 @@ class IReGoWorkflow:
                 and evidence.tool_name == "get_irego_session_analysis"
             ):
                 # 新鲜锚点：复用已持久化分析证据建立本轮事实，不重复调用分析接口。
+                capture(
+                    "cache.lookup",
+                    cache_layer="irego.anchor",
+                    hit=True,
+                    evidence_id=evidence.evidence_id,
+                )
+                accepted_evidence(evidence, cache_hit=True)
                 result = self.adapter.project(task, evidence)
                 result.outputs["session_ref"] = anchor.session_ref
                 result.outputs["session_time"] = anchor.session_time
                 return await self._finish(task, request, result, ctx)
             # 锚点过期或证据缺失：以同一 session_ref 重新分析，resolve 内部校验一致性。
+            capture(
+                "cache.lookup", cache_layer="irego.anchor", hit=False, stale_reason="invalid_anchor"
+            )
         if selector.mode in {"current_ref", "latest_usable"}:
             result = await self._resolve(task, selector, ctx)
             return await self._finish(task, request, result, ctx)
@@ -207,11 +226,16 @@ class IReGoWorkflow:
         if ctx.on_result and result.status in {"succeeded", "partial"}:
             ctx.record.results[task.task_id] = result
             await ctx.on_result(task, result, ctx)
-        if not request.need_artifact or result.status not in {"succeeded", "partial"}:
+        if not request.need_artifact:
+            return result
+        report = ReportTrace()
+        if result.status not in {"succeeded", "partial"}:
+            report.finish("analysis_unavailable")
             return result
         if report_payload is None:
             ref = result.outputs.get("session_ref")
             if not isinstance(ref, str) or not ref:
+                report.finish("missing_session")
                 return result
             report_payload = {"session_ref": ref}
         try:
@@ -232,12 +256,27 @@ class IReGoWorkflow:
                 )
             if domain == "irego":
                 analysis_args.update(ANALYSIS_ARGS)
-            fresh = await self.adapter.fetch(ctx, analysis_name, analysis_args)
+            with backend_calls() as ids:
+                fresh = await self.adapter.fetch(ctx, analysis_name, analysis_args)
             snapshot = (fresh.payload.get("data") or {}).get("source_snapshot")
+            status = fresh.payload.get("status")
+            report.stage(
+                "analysis",
+                "failed"
+                if status not in REPORT_STATUS or not snapshot
+                else "partial"
+                if status == "partial"
+                else "ok",
+                endpoint=analysis_name,
+                snapshot_valid=bool(snapshot),
+                analysis_evidence_id=fresh.evidence_id,
+                backend_call_ids=ids,
+            )
             if (
                 fresh.payload.get("status") not in {"success", "partial", "available"}
                 or not snapshot
             ):
+                report.finish()
                 raise DomainError(
                     "analysis_unavailable", "当前分析不可用，暂不生成报告。", outcome="unavailable"
                 )
@@ -245,31 +284,51 @@ class IReGoWorkflow:
             result.facts = projected.facts
             result.evidence_ids.append(fresh.evidence_id)
             report_payload = {**report_payload, "expected_source_snapshot": snapshot}
-            report_evidence = await self.adapter.fetch(ctx, endpoint, report_payload)
-            # WebApi 的 expires_at 是 5 分钟签名授权有效期，不是内容有效期。
-            # 投影后的 URL 已改写到匿名长期共享端点，因此不能用它判断链接是否过期；
-            # 但仍需在出图前拒绝后端明确返回已过期签名的结果，与 rehab 报告链保持一致。
-            report_data = report_evidence.payload.get("data")
-            original_expiry = (
-                aware_date(report_data.get("expires_at"))
-                if isinstance(report_data, dict)
-                else None
+            with backend_calls() as ids:
+                report_evidence = await self.adapter.fetch(ctx, endpoint, report_payload)
+            status = report_evidence.payload.get("status")
+            report.stage(
+                "generation",
+                "failed"
+                if status not in REPORT_STATUS
+                else "partial"
+                if status == "partial"
+                else "ok",
+                endpoint=endpoint,
+                analysis_evidence_id=fresh.evidence_id,
+                generation_evidence_id=report_evidence.evidence_id,
+                backend_call_ids=ids,
+                expected_snapshot_source="/data/source_snapshot",
+                snapshot_bound=True,
+                business_status=status,
             )
+            if status not in REPORT_STATUS:
+                report.finish()
             artifact = self._artifact(report_evidence)
-            if (
-                original_expiry is not None and original_expiry <= utcnow()
-            ) or not await ctx.backend.artifact_available(artifact["url"]):
+            # Shared links outlive their source. Reject an expired original report.
+            report_data = report_evidence.payload.get("data")
+            expiry = (
+                aware_date(report_data.get("expires_at")) if isinstance(report_data, dict) else None
+            )
+            expired = expiry is not None and expiry <= utcnow()
+            if not await report.check(
+                ctx.backend, artifact["artifact_ref"], artifact["url"], expired
+            ):
                 raise DomainError(
                     "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
                 )
         except DomainError as exc:
             # 报告失败不得抹掉已经建立的基础事实。
+            report.finish(exc.code)
             if result.status == "succeeded":
                 result.status = "partial"
             result.code = exc.code
             result.message = exc.message
             result.retryable = False
             return result
+        except BaseException as exc:
+            report.finish(type(exc).__name__)
+            raise
         result.outputs["artifact"] = artifact
         result.evidence_ids.append(report_evidence.evidence_id)
         result.message = "报告已生成。"

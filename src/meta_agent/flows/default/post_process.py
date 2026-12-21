@@ -25,6 +25,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.model import answer_version
 from meta_agent.domains.chat_history import build as build_chat_history_url
 from meta_agent.domains.hospital import render_hospital_markdown
 from meta_agent.tools.ai_webapi import normalize_artifact_url
@@ -72,6 +73,10 @@ def _web_page_url(ctx: RunContext) -> str:
     有 [Cweb] 就必须有 [web]；地址与「打开历史对话记录」完全一致（复用同一个
     chat_history.build），保证两个入口拼出的 user/space 链接不漂移。
     """
+    if getattr(ctx.scope, "role", None) == "patient" and getattr(
+        getattr(ctx, "settings", None), "patient_history_restricted", True
+    ):
+        return ""
     out = build_chat_history_url(
         str(getattr(ctx.scope, "end_user_id", "") or ""),
         str(getattr(ctx.scope, "space_id", "") or ""),
@@ -88,6 +93,7 @@ def post_process(
     # TODO: 替换成你 Dify 里 main() 的完整逻辑（下面先把指令命令前置到答复前）。
     # 场景/医生指令段（[ScenePoint:]/[DoctorRecommend:]）已在工具返回时作为独立 message
     # 实时下发（见 agent.tools.invoke_tool），此处不再拼进最终答复。
+    rules = []
     command = ""
     if not command:
         # 打开历史对话记录：legacy_web 即 "[web]<url>"，前置到答复前。
@@ -103,6 +109,7 @@ def post_process(
             raw = history_item.get("raw") or {}
             command = raw.get("legacy_web") or ""
             if command:
+                rules.append("open_history")
                 has_other_results = any(
                     item.get("tool") not in {"open_chat_history", "get_patient_profile"}
                     and item.get("status") in {"succeeded", "partial"}
@@ -110,6 +117,7 @@ def post_process(
                 )
                 if not has_other_results:
                     answer = raw.get("patient_message") or answer
+                    rules.append("history_only")
     # 生成报表：报告图片链接前置为 [Cweb]（工具返回啥就输出啥，不改写）；
     # 有 [Cweb] 就必须有 [web] 页面地址（拼 user/space 生成），二者成对输出；
     # 答复用品读短句覆盖 LLM 长答复，避免把 markdown 图片或多余话术塞进最终答复。
@@ -137,6 +145,7 @@ def post_process(
         cweb = "[Cweb]" + _public_artifact_url(ctx, image_url)
         web = _web_page_url(ctx)
         answer = _report_message(item.get("tool"))
+        rules.append("report_notice")
         break
     # 医院运营：用确定性表格渲染覆盖 LLM 自由答复（对齐 Dify render 代码节点）；
     # 报表图片前置为 [Cweb]、完整报告页为 [web]（有 [Cweb] 必须有 [web]），正文仍是表格。
@@ -149,6 +158,7 @@ def post_process(
         rendered = render_hospital_markdown(raw)
         if rendered:
             answer = rendered
+            rules.append("hospital_table")
         verified = next(
             (
                 r.outputs.get("artifact")
@@ -186,6 +196,11 @@ def post_process(
         "query_context": "",
         "evidence_count": str(len(collected)),
     }
+    answer_version(
+        "post_process",
+        result["answer"],
+        rule_ids=rules,
+    )
     logger.info(
         "final answer",
         extra={

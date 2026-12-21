@@ -96,6 +96,7 @@ class Settings(BaseSettings):
         env_prefix="META_AGENT__",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        hide_input_in_errors=True,
         extra="ignore",
     )
 
@@ -171,14 +172,15 @@ class Settings(BaseSettings):
     # 自定义 Agent 系统提示词；为空时使用内置 SYSTEM_PROMPT。
     # 设置后整体替换内置提示词，便于不重建镜像就调整回答边界/风格。
     agent_system_prompt: str = ""
-    # 长期记忆仅保存非医疗枚举偏好；启用前执行显式数据库迁移。
+    # 长期偏好和患者自述。启用前执行数据库迁移。
     patient_memory_enabled: bool = False
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
     # P1/P2 患者健康记忆：结构化主题召回 + 可选向量语义召回。
     patient_embedding_url: str = ""
+    patient_embedding_api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     patient_embedding_model: str = Field(default="", max_length=128)
     patient_embedding_revision: str = Field(default="", max_length=128)
-    patient_embedding_dim: int = Field(default=1024, ge=1, le=16384)
+    patient_embedding_dim: int = Field(default=1024, ge=1, le=16000)
     patient_embedding_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
     patient_embedding_min_similarity: float = Field(default=0.65, ge=0, le=1)
     # 患者基本信息会话快照：仅普通患者主 Agent，首轮预取并按证据有效期复用。

@@ -171,6 +171,20 @@ def _append(row, previous, turn, expected_last_turn_id, name, inputs):
     }
 
 
+def _initial_turns(row, turns, name, inputs):
+    """Resolve the complete legacy tail before publishing any part of a new binding."""
+    prepared = []
+    ids = set()
+    for turn in turns:
+        if turn.turn_id in ids:
+            raise _inconsistent()
+        saved, changes = _append(row, None, turn, row["last_turn_id"], name, inputs or {})
+        ids.add(turn.turn_id)
+        prepared.append(saved)
+        row.update(changes)
+    return prepared
+
+
 def _expose(row):
     if row is None:
         return None
@@ -207,8 +221,11 @@ class InMemoryChatHistoryRepository:
     async def alias(self, owner, alias_key):
         return self._aliases.get((owner, alias_key))
 
-    async def create(self, binding, thread_id, *, scope, alias_key=""):
+    async def create(
+        self, binding, thread_id, *, scope, alias_key="", initial_turns=(), name="", inputs=None
+    ):
         row = _new_row(binding, thread_id, scope, alias_key)
+        prepared = _initial_turns(row, initial_turns, name, inputs)
         owner, cid = binding.owner, binding.conversation_id
         current = self._rows.get((owner, cid))
         if current:
@@ -220,7 +237,7 @@ class InMemoryChatHistoryRepository:
         if not current:
             row["id"] = len(self._rows) + 1
             self._rows[owner, cid] = self._threads[thread_id] = row
-            self._turns[thread_id] = []
+            self._turns[thread_id] = deepcopy(prepared)
         if alias_key:
             self._aliases[owner, alias_key] = cid
         return _expose(deepcopy(current or row))
@@ -361,10 +378,13 @@ class PostgresChatHistoryRepository:
             row = await cur.fetchone()
             return row["conversation_id"] if row else None
 
-    async def create(self, binding, thread_id, *, scope, alias_key=""):
+    async def create(
+        self, binding, thread_id, *, scope, alias_key="", initial_turns=(), name="", inputs=None
+    ):
         from psycopg.types.json import Jsonb
 
         row = _new_row(binding, thread_id, scope, alias_key)
+        prepared = _initial_turns(row, initial_turns, name, inputs)
         row["public_inputs"] = Jsonb(row["public_inputs"])
         for key in ("created_at", "updated_at"):
             row[key] = datetime.fromtimestamp(row[key], UTC)
@@ -388,6 +408,10 @@ class PostgresChatHistoryRepository:
                 )
                 current = await cur.fetchone()
                 _check_existing(current, binding, thread_id, scope)
+            else:
+                # One transaction for the directory and every imported turn.
+                for saved in prepared:
+                    await self._insert_turn(cur, thread_id, saved)
             if alias_key:
                 await cur.execute(
                     "INSERT INTO chat.agent_conversation_alias "
@@ -421,6 +445,24 @@ class PostgresChatHistoryRepository:
             row = await cur.fetchone()
             return _progress(row, row and row["seq"], row and row["turn_id"])
 
+    @staticmethod
+    async def _insert_turn(cur, thread_id, saved):
+        from psycopg.types.json import Jsonb
+
+        await cur.execute(
+            f"INSERT INTO chat.agent_conversation_turn ({_TURN_COLUMNS}) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (
+                thread_id,
+                saved.turn_id,
+                saved.seq,
+                saved.user,
+                saved.assistant,
+                Jsonb(saved.display.model_dump(mode="json")) if saved.display is not None else None,
+                datetime.fromtimestamp(saved.created_at, UTC),
+            ),
+        )
+
     async def append(self, binding, thread_id, turn, *, expected_last_turn_id, inputs, name):
         from psycopg.types.json import Jsonb
 
@@ -446,21 +488,7 @@ class PostgresChatHistoryRepository:
             previous = _decode_turn(await cur.fetchone())
             saved, changes = _append(row, previous, turn, expected_last_turn_id, name, inputs)
             if changes:
-                await cur.execute(
-                    f"INSERT INTO chat.agent_conversation_turn ({_TURN_COLUMNS}) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                    (
-                        thread_id,
-                        saved.turn_id,
-                        saved.seq,
-                        saved.user,
-                        saved.assistant,
-                        Jsonb(saved.display.model_dump(mode="json"))
-                        if saved.display is not None
-                        else None,
-                        datetime.fromtimestamp(saved.created_at, UTC),
-                    ),
-                )
+                await self._insert_turn(cur, thread_id, saved)
                 await cur.execute(
                     "UPDATE chat.agent_conversation SET name=%s, public_inputs=%s, "
                     "status='normal', updated_at=%s, next_seq=%s, last_turn_id=%s "

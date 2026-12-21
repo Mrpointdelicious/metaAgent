@@ -11,6 +11,8 @@ from langgraph.store.base import BaseStore
 from pydantic import Field
 
 from meta_agent.adapters.chat_content import strip_signed_report_urls
+from meta_agent.archive.http import call_ids
+from meta_agent.archive.trace import capture
 from meta_agent.config import Settings
 from meta_agent.contracts import (
     AnswerView,
@@ -76,6 +78,7 @@ def _scrub_messages(value: Any) -> Any:
                 "api_key",
                 "password",
                 "token",
+                "webyuntoken",
                 "refresh_token",
                 "auth_token",
                 "api_token",
@@ -130,26 +133,25 @@ class Repository:
 
     async def _delete_expired(self, kind: str, scope: str, key: str) -> bool:
         # 扫描与删除之间可能完成了一轮续聊。只在原条目仍已过期时清理。
-        if kind in {"conversations", "runs", "run_views"}:
-            lock = (
-                self._context_locks.hold(scope)
-                if kind == "conversations"
-                else self._run_locks.hold(key)
-            )
-            async with lock:
-                current = await self.get_raw(kind, scope, key)
-                if current is None or current["expires_at"] > utcnow().timestamp():
-                    return False
-                await self.delete(kind, scope, key)
+        if kind == "conversations":
+            lock = self._context_locks.hold(scope)
+        elif kind == "runs":
+            lock = self._run_locks.hold(key)
+        elif kind == "requests":
+            lock = self._request_locks.hold(fingerprint([scope, key]))
         else:
             await self.delete(kind, scope, key)
-        return True
+            return True
+        async with lock:
+            current = await self.get_raw(kind, scope, key)
+            if current is None or current["expires_at"] > utcnow().timestamp():
+                return False
+            await self.delete(kind, scope, key)
+            return True
 
     async def delete(self, kind: str, scope: str, key: str) -> None:
-        if kind == "runs":
-            if self.checkpointer is not None:
-                await self.checkpointer.adelete_thread(key)
-            await self.store.adelete(self.namespace("run_views", scope), key)
+        if kind == "runs" and self.checkpointer is not None:
+            await self.checkpointer.adelete_thread(key)
         await self.store.adelete(self.namespace(kind, scope), key)
 
     async def save_evidence(
@@ -174,6 +176,15 @@ class Repository:
             evidence.evidence_id,
             evidence.model_dump(mode="json"),
             self.settings.evidence_ttl_seconds,
+        )
+        capture(
+            "evidence.stored",
+            evidence_id=evidence.evidence_id,
+            source_version=evidence.source_version,
+            tool=tool,
+            backend_call_ids=call_ids(),
+            _state="metadata_only",
+            _reason="evidence_reference",
         )
         return evidence
 
@@ -360,6 +371,22 @@ class Repository:
         )
 
     async def conversation_meta(self, user: str, conversation_id: str) -> dict[str, Any] | None:
+        # Compatibility for callers of the old directory API. New sessions live in M1.
+        row = await self.chat_history.get(user, conversation_id)
+        if row:
+            if row["status"] != "normal":
+                return None
+            return {
+                k: row[k]
+                for k in (
+                    "conversation_id",
+                    "thread_id",
+                    "name",
+                    "inputs",
+                    "created_at",
+                    "updated_at",
+                )
+            }
         return await self.get("conversation_index", user, conversation_id)
 
     async def list_conversations(self, user: str, limit: int = 1000) -> list[dict[str, Any]]:
@@ -391,6 +418,8 @@ class Repository:
                 value,
                 self.settings.run_ttl_seconds,
             )
+            if record.completed:
+                self._writers.pop(record.run_id, None)
 
     async def commit_completion(
         self, candidate: RunRecord, *, recovery: bool
@@ -502,20 +531,26 @@ class Repository:
 
     async def run(self, scope: str, run_id: str) -> RunRecord | None:
         value = await self.get("runs", scope, run_id)
-        return RunRecord.model_validate(value) if value else None
+        if not value:
+            return None
+        record = RunRecord.model_validate(value)
+        record.status = record.confirmed_status
+        return record
 
     async def request_run(self, scope: str, request_id: str) -> RunRecord | None:
         mapping = await self.get("requests", scope, fingerprint(request_id))
         return await self.run(scope, mapping["run_id"]) if mapping else None
 
     async def map_request(self, record: RunRecord) -> None:
-        await self.put(
-            "requests",
-            record.scope_key,
-            fingerprint(record.request_id),
-            {"run_id": record.run_id},
-            self.settings.run_ttl_seconds,
-        )
+        key = fingerprint(record.request_id)
+        async with self._request_locks.hold(fingerprint([record.scope_key, key])):
+            await self.put(
+                "requests",
+                record.scope_key,
+                key,
+                {"run_id": record.run_id},
+                self.settings.run_ttl_seconds,
+            )
 
     async def cleanup(self) -> int:
         count = 0

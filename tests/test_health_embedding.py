@@ -12,20 +12,25 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import SecretStr, ValidationError
 
 from meta_agent.archive.trace import RunTrace
 from meta_agent.contracts import utcnow
 from meta_agent.memory.embedding import EmbeddingService
 from meta_agent.memory.health import HealthItem, HealthRecord, HealthScope
 from meta_agent.memory.schemas import PreferenceError
+from tests.helpers.settings import AppTestSettings
 
 SCOPE = HealthScope("a" * 64, "b" * 64, "c" * 64)
 OTHER = replace(SCOPE, subject="d" * 64)
+SILICONFLOW = "https://api.siliconflow.cn/v1/embeddings"
+TEST_KEY = "synthetic-embedding-key"
 
 
 def settings(**overrides):
     values = dict(
         patient_embedding_url="http://127.0.0.1:8080/v1/embeddings",
+        patient_embedding_api_key=SecretStr(""),
         patient_embedding_model="test-zh",
         patient_embedding_revision="r1",
         patient_embedding_dim=2,
@@ -43,6 +48,110 @@ def records():
 
 def answer():
     return httpx.Response(200, json={"data": [{"embedding": [1, -0.25], "index": 0}]})
+
+
+def test_siliconflow_key_from_environment_single_and_batch(monkeypatch, caplog):
+    monkeypatch.setenv("META_AGENT__PATIENT_EMBEDDING_API_KEY", TEST_KEY)
+    config = AppTestSettings(
+        patient_embedding_url=SILICONFLOW,
+        patient_embedding_model="BAAI/bge-m3",
+        patient_embedding_revision="v1",
+    )
+    assert TEST_KEY not in repr(config) + config.model_dump_json()
+    with pytest.raises(ValidationError) as exc:
+        AppTestSettings(patient_embedding_url=SILICONFLOW, patient_embedding_model="")
+    assert TEST_KEY not in str(exc.value)
+    first, second = records()
+    unsafe = replace(first, item=replace(first.item, statement="我平时睡前检查ＡＰＩ＿ＫＥＹ"))
+    inputs = []
+    vectors = [[1.0, 0.0] + [0.0] * 1022, [0.0, 1.0] + [0.0] * 1022]
+
+    def handle(request):
+        assert request.method == "POST" and str(request.url) == SILICONFLOW
+        assert request.headers["authorization"] == f"Bearer {TEST_KEY}"
+        body = json.loads(request.content)
+        assert body == {"model": "BAAI/bge-m3", "input": body["input"]}
+        inputs.append(body["input"])
+        data = [{"index": i, "embedding": vectors[i]} for i in reversed(range(len(body["input"])))]
+        return httpx.Response(200, json={"data": data})
+
+    async def check():
+        repo = AsyncMock()
+        repo.missing.return_value = [first, unsafe, second]
+        repo.index.return_value = True
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            service = EmbeddingService(repo, config, client=client)
+            with RunTrace({"run_id": "synthetic"}, writer=None).bind() as trace:
+                assert await service.query("运动时间怎么安排") == vectors[0]
+                assert await service.backfill(SCOPE, AsyncMock(return_value=SCOPE)) == 2
+            assert trace.records == []
+            assert "authorization" not in client.headers
+            assert inputs == [["运动时间怎么安排"], [first.item.statement, second.item.statement]]
+            assert repo.index.await_args_list == [
+                call(SCOPE, first, service.model_key, vectors[0]),
+                call(SCOPE, second, service.model_key, vectors[1]),
+            ]
+            assert TEST_KEY not in caplog.text and first.item.statement not in caplog.text
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("url", "key"),
+    [
+        (SILICONFLOW, ""),
+        (SILICONFLOW, "bad\r\nheader"),
+        (SILICONFLOW, "key with spaces"),
+        ("http://localhost/v1/embeddings", TEST_KEY),
+        ("https://api.siliconflow.cn.example.org/v1/embeddings", TEST_KEY),
+        ("https://api.siliconflow.cn:8443/v1/embeddings", TEST_KEY),
+        ("https://api.siliconflow.cn/v1/other", TEST_KEY),
+    ],
+)
+def test_siliconflow_credential_bound_to_endpoint(url, key):
+    config = settings(patient_embedding_url=url, patient_embedding_api_key=SecretStr(key))
+    with pytest.raises(ValueError, match="^invalid patient embedding authentication$"):
+        EmbeddingService(None, config)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, None), (402, None), (403, None), (429, None), (400, 30001), (200, "30001")],
+)
+def test_siliconflow_failure_pauses_both_paths_and_recovers(monkeypatch, status, code):
+    now = 100.0
+    monkeypatch.setattr("meta_agent.memory.embedding.monotonic", lambda: now)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(status, json={"code": code, "message": "private response"})
+        return answer()
+
+    async def check():
+        nonlocal now
+        repo = AsyncMock()
+        config = settings(
+            patient_embedding_url=SILICONFLOW, patient_embedding_api_key=SecretStr(TEST_KEY)
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            service = EmbeddingService(repo, config, client=client)
+            with pytest.raises(PreferenceError, match="^embedding_unavailable$"):
+                await service.query("本轮问题")
+            now += 59
+            assert service.paused
+            with pytest.raises(PreferenceError, match="^embedding_unavailable$"):
+                await service.query("下一轮问题")
+            assert await service.backfill(SCOPE, AsyncMock(return_value=SCOPE)) == 0
+            repo.missing.assert_not_awaited()
+            assert len(requests) == 1
+            now += 1
+            assert not service.paused
+            assert await service.query("恢复") == [1.0, -0.25]
+            assert len(requests) == 2
+
+    asyncio.run(check())
 
 
 def test_embedding_transport_model_key_and_no_trace():
@@ -130,8 +239,11 @@ def test_redirect_not_followed_and_no_request_in_exception():
     async def check():
         transport = httpx.MockTransport(handle)
         async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+            config = settings(
+                patient_embedding_url=SILICONFLOW, patient_embedding_api_key=SecretStr(TEST_KEY)
+            )
             with pytest.raises(PreferenceError, match="^embedding_unavailable$"):
-                await EmbeddingService(None, settings(), client=client).query("本轮问题")
+                await EmbeddingService(None, config, client=client).query("本轮问题")
         assert len(requests) == 1
 
     asyncio.run(check())

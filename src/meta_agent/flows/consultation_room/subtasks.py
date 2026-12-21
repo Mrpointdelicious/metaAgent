@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING
 from meta_agent.agent.context import BASIC_COMMAND_SYSTEM_PROMPT
 from meta_agent.agent.results import collect_agent_results
 from meta_agent.agent.tools import BASIC_COMMAND_TOOLS
+from meta_agent.archive.model import answer_version, invoke_traced_model
+from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import DomainError
 from meta_agent.flows.default.post_process import post_process
 from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
@@ -73,6 +75,7 @@ async def _basic_or_command(
     collected = await collect_agent_results(ctx)
     result = post_process(ctx, answer, collected, include_timestamp=False)
     text = result.get("answer") if isinstance(result, dict) else result
+    answer_version("clinical_projection", text, goal_id="consultation_room:基础问答与指令")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -110,6 +113,7 @@ async def _medical_record(
             "fields": {"has_result": bool(result)},
         },
     )
+    answer_version("clinical_projection", result, goal_id="consultation_room:病历填写")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -143,6 +147,7 @@ async def _invite_doctor(
             "fields": {"has_result": bool(result)},
         },
     )
+    answer_version("clinical_projection", result, goal_id="consultation_room:邀请医生")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -176,6 +181,7 @@ async def _prescription(
             "fields": {"has_result": bool(result)},
         },
     )
+    answer_version("clinical_projection", result, goal_id="consultation_room:处方配置")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -209,6 +215,7 @@ async def _scale_assessment(
             "fields": {"has_result": bool(result)},
         },
     )
+    answer_version("clinical_projection", result, goal_id="consultation_room:量表测评")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -242,6 +249,7 @@ async def _medical_order(
             "fields": {"has_result": bool(result)},
         },
     )
+    answer_version("clinical_projection", result, goal_id="consultation_room:医嘱填写")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -278,6 +286,9 @@ async def _end_consultation(
             "event_type": "end_consultation_done",
         },
     )
+    answer_version(
+        "clinical_projection", _END_CONSULTATION_RESULT, goal_id="consultation_room:结束问诊"
+    )
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -303,7 +314,9 @@ async def _summary(
     transcript = build_transcript(ctx)
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "consultation_room_summary",
         SUMMARY_PROMPT.replace("{{transcript}}", transcript),
         config={
             "tags": ["consultation_room", "summary"],
@@ -327,6 +340,7 @@ async def _summary(
             "fields": {"turns": len(ctx.memory.turns)},
         },
     )
+    answer_version("clinical_projection", text, goal_id="consultation_room:纪要总结")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -359,6 +373,7 @@ async def _analysis(
             "event_type": "consultation_analysis_generated",
         },
     )
+    answer_version("clinical_projection", text, goal_id="consultation_room:评估分析")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -392,6 +407,14 @@ async def route(
 ) -> None:
     """按分类结果分发到对应子流程；未知类别兜底到基础问答与指令。"""
     handler = HANDLERS.get(category) or _basic_or_command
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="consultation_handler",
+        selected=[handler.__name__],
+        rule_id=category,
+    )
     require_for_run(ctx, CLINICAL_TASKS.get(category, "clinical.basic"))
     ctx.record.metrics["subtask"] = category
-    await handler(ctx, category, reason, application)
+    with span("orchestration", handler.__name__):
+        await handler(ctx, category, reason, application)

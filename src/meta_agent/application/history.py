@@ -6,10 +6,15 @@
 import re
 from dataclasses import replace
 
-from meta_agent.adapters.chat_content import clinical_text, display_summary, sanitize_history_text
+from meta_agent.adapters.chat_content import (
+    build_turn_display_summary,
+    clinical_text,
+    display_summary,
+    sanitize_history_text,
+)
 from meta_agent.application.report_history import REPORT, report_turn
 from meta_agent.archive.trace import capture, span
-from meta_agent.contracts import ConversationState, DomainError, HistoryTurn, fingerprint
+from meta_agent.contracts import ConversationState, DomainError, HistoryTurn
 from meta_agent.domains.routing import CLINICAL_BRANCHES
 from meta_agent.events.dify import settled_events
 from meta_agent.orchestration.identity import owner_key
@@ -25,7 +30,6 @@ class OnlineHistory:
         # 仅允许显式启用的无身份文本列表兼容入口，不能放宽带身份查询。
         return (
             self.settings.history_scope_relaxed
-            and scope.role == "patient"
             and not scope.patient_identity
             and not scope.patient_ref
             and not scope.resource_grant
@@ -40,28 +44,21 @@ class OnlineHistory:
         grant = scope.resource_grant
         if grant and not grant.valid_for(scope):
             return False
-        if binding.consultation_id and (
-            not grant or binding.consultation_id != grant.consultation_id
-        ):
-            return False
-        if binding.agent_kind == "default" and relaxed and self._relaxed(scope):
+        if relaxed and self._relaxed(scope):
             return True
-        if row["space_id"] != scope.space_id or binding.authorization_scope != scope.scope_hash:
+        if binding.authorization_scope != scope.scope_hash:
             return False
-        if (scope.patient_identity or scope.patient_ref) and not scope.has_patient:
+        if scope.space_id is not None and row["space_id"] != scope.space_id:
+            return False
+        if grant and binding.consultation_id and binding.consultation_id != grant.consultation_id:
             return False
         if binding.agent_kind in CLINICAL_BRANCHES:
-            # 仅凭账号无法证明输入手机号指向的患者。按可信授权重算问诊绑定。
-            patient = grant.patient_ref if grant else scope.patient_ref or ""
-            return binding.consultation_context == fingerprint(
-                ["room-access-v1", binding.position, binding.consultation_id, patient]
-            )
+            return True
         return not binding.consultation_context
 
     async def history_scope(self, scope, conversation_id=""):
         """仅在相同租户、接入方和账号下推断唯一可见的角色。"""
         candidates = []
-        # 医患分离后仅两种角色；operator/student 已移除，不再参与历史归属推断。
         for role in ("patient", "clinician"):
             candidate = replace(scope, role=role)
             if conversation_id:
@@ -69,7 +66,7 @@ class OnlineHistory:
                 matched = self._visible(candidate, row, relaxed=True)
             else:
                 matched = bool((await self.list_page(candidate, 1, ""))["data"])
-            if matched:
+            if matched or await self.legacy_matches(candidate, conversation_id):
                 candidates.append(candidate)
         if len(candidates) > 1:
             raise DomainError(
@@ -138,30 +135,15 @@ class OnlineHistory:
             and not scope.resource_grant.valid_for(scope)
         ):
             raise DomainError("conversation_binding_changed", "会话归属或业务授权已改变。")
-        # Legacy 迁移会话的 binding 只在 store；首次被 M1 读写时补建三表目录。
-        if await self.history.get(binding.owner, cid) is None:
-            await self.history.create(
-                binding, binding.thread, scope=scope, alias_key=""
-            )
         return binding
 
     async def load_context(self, scope, cid):
         binding = await self._active(scope, cid)
-        try:
-            progress = await self.history.progress(binding.thread)
-        except DomainError:
-            # Legacy 迁移会话只写入了 store 快照，尚未在三表建目录；回退旧上下文读取，
-            # 保证合规的旧会话恢复不被 M1 冷启动打断。首次续写时 save_turn 会补建三表目录。
-            state = await self.repository.conversation(binding.thread)
-            return state, None
+        progress = await self.history.progress(binding.thread)
         expected = progress.last_turn_id
         snapshot = await self.repository.context_snapshot(binding.thread) if expected else None
         actual = snapshot[1] if snapshot else None
-        if expected is None:
-            # 无三表轮次：可能是 legacy 迁移会话，回退 store 快照保住旧上下文。
-            state = await self.repository.conversation(binding.thread)
-        else:
-            state = snapshot[0] if snapshot and actual == expected else ConversationState()
+        state = snapshot[0] if snapshot and actual == expected else ConversationState()
         capture(
             "context.loaded",
             expected=expected,
@@ -207,6 +189,11 @@ class OnlineHistory:
             m["ref"]: m["base"] for m in REPORT.finditer(private["assistant"]) if m["ref"] in links
         }
         display = display_summary(private["assistant"], binding.agent_kind, refs)
+        if artifacts:
+            projection = build_turn_display_summary(
+                record, ctx.emitter.answer_views, settings=self.settings
+            )
+            display["artifacts"] = projection.artifacts
         # 旧前端通过 answer 中的无签名地址定位图片。原始授权单独按轮次过期。
         for ref in display.get("report_artifacts", []):
             base = refs[ref]

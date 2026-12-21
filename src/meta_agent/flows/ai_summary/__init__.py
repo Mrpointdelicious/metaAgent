@@ -19,6 +19,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import _extract_content
@@ -127,6 +129,14 @@ class Flow(FixedTaskFlow):
         merged = integrate(arg1, arg2)
         ctx.record.metrics["summary_exceed_six"] = merged["exceed_six"]
         ctx.record.metrics["summary_source"] = source
+        capture(
+            "decision",
+            origin="rule",
+            decision_kind="summary_source",
+            selected=[source],
+            rule_id="query_inputs_encounter_session",
+            record_count=len(records),
+        )
         if span:
             ctx.record.metrics["summary_time_span"] = span
 
@@ -134,7 +144,9 @@ class Flow(FixedTaskFlow):
             "{{result}}", merged["result"]
         )
         await ctx.llm_budget.take()
-        response = await model.ainvoke(
+        response = await invoke_traced_model(
+            model,
+            "ai_summary",
             prompt,
             config={
                 "tags": ["ai_summary", "summary"],

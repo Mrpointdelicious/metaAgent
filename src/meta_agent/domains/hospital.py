@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
+from meta_agent.archive.http import accepted_evidence, call_ids, collect_backend_calls
+from meta_agent.archive.report import ReportTrace
 from meta_agent.contracts import DomainError, HospitalRequest, TaskResult, utcnow
 from meta_agent.domains.facts import FactBuilder, aware_date, pointer_part
 from meta_agent.domains.rehab import PatientEnvelope
@@ -92,6 +94,7 @@ def _resolve_window(date_mode, start_date, end_date, today):
 
 
 class HospitalAdapter:
+    @collect_backend_calls
     async def directory(self, task, args, ctx):
         require_for_run(ctx, "hospital.directory")
         entries = (await ctx.call("query_hospital_directory", {}))["directory"]
@@ -104,6 +107,7 @@ class HospitalAdapter:
             {"directory": entries},
             "hospital-directory-v1",
         )
+        accepted_evidence(evidence, scoped=True)
         return TaskResult(
             task_id=task.task_id,
             evidence_ids=[evidence.evidence_id],
@@ -158,6 +162,18 @@ class HospitalAdapter:
                 "hospital_required", "请明确两个不同的医院编号。", outcome="clarification"
             )
         arguments = request.model_dump(exclude_none=True)
+        if ctx.scope.role == "operator":
+            arguments.pop("hospital_name", None)
+        trace = ReportTrace() if request.output_mode != "analysis" else None
+        try:
+            return await self._query(task, arguments, ctx, trace)
+        except BaseException as exc:
+            if trace:
+                trace.finish(getattr(exc, "code", type(exc).__name__))
+            raise
+
+    @collect_backend_calls
+    async def _query(self, task, arguments, ctx, trace):
         body = await ctx.call("query_hospital_operations", arguments)
         try:
             envelope = PatientEnvelope.model_validate({"meta": {}, **body})
@@ -175,6 +191,7 @@ class HospitalAdapter:
             body,
             envelope.contract_version,
         )
+        accepted_evidence(evidence, scoped=True)
         result = TaskResult(
             task_id=task.task_id,
             status={"success": "succeeded", "available": "succeeded"}.get(
@@ -183,7 +200,16 @@ class HospitalAdapter:
             evidence_ids=[evidence.evidence_id],
         )
         builder = FactBuilder(evidence)
+        if trace:
+            trace.stage(
+                "analysis",
+                {"succeeded": "ok", "partial": "partial"}.get(result.status, "failed"),
+                analysis_evidence_id=evidence.evidence_id,
+                backend_call_ids=call_ids(),
+            )
         if result.status in {"failed", "unavailable"}:
+            if trace:
+                trace.finish()
             result.code, result.message = "tool_" + result.status, "医院运营数据暂不可用。"
             return result
         if envelope.data is None:
@@ -206,17 +232,25 @@ class HospitalAdapter:
         project(envelope.data, "/data")
         result.facts = builder.views
         report = envelope.data.get("report")
-        if request.output_mode != "analysis":
+        if trace:
             expiry = aware_date(report.get("expires_at")) if isinstance(report, dict) else None
             image_url = hospital_report_urls(body)
+            trace.stage(
+                "generation",
+                "unknown",
+                generation_evidence_id=evidence.evidence_id,
+                backend_call_ids=call_ids(),
+                reason="embedded_report_no_generation_receipt",
+            )
             if not image_url or not report.get("artifact_ref"):
+                trace.finish("invalid_artifact")
                 result.status, result.code, result.message = (
                     "partial",
                     "artifact_unavailable",
                     "运营数据已返回，报表暂不可用。",
                 )
-            elif (expiry and expiry <= utcnow()) or not await ctx.backend.artifact_available(
-                image_url
+            elif not await trace.check(
+                ctx.backend, report["artifact_ref"], image_url, bool(expiry and expiry <= utcnow())
             ):
                 result.status, result.code, result.message = (
                     "partial",

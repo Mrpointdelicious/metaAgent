@@ -55,7 +55,9 @@ def _scope(ctx):
         raise PreferenceError("health_memory_not_authorized")
     scope = ctx.scope
     return HealthScope(
-        owner_key(scope), fingerprint([scope.tenant_id, scope.patient_ref]), scope.scope_hash
+        owner_key(scope),
+        fingerprint([scope.tenant_id, scope.patient_ref]),
+        scope.health_memory_scope_hash,
     )
 
 
@@ -85,14 +87,14 @@ class HealthMemoryService:
         return ctx.health_session
 
     def _schedule(self, ctx, session):
-        if not self.embedding:
+        if not self.embedding or self.embedding.paused:
             return
         session.dirty = True
         if session.task and not session.task.done():
             return
 
         async def authorize():
-            # 请求入口已解析签名身份。任务不能越过本次运行，也不持久化授权令牌。
+            # 复核本次请求绑定的患者和访问策略。任务不能越过本次运行。
             return _scope(ctx)
 
         async def fill():
@@ -124,12 +126,19 @@ class HealthMemoryService:
         self._schedule(ctx, session)
 
     async def _semantic(self, ctx, session):
-        if not self.embedding or _PRIVATE.search(ctx.query):
+        if not self.embedding or self.embedding.paused or _PRIVATE.search(ctx.query):
             return []
         if not session.queried:
             session.queried = True
+            # 当前患者尚无可检索向量时只补索引，避免向外部服务发送本轮问题。
+            available = await self.repository.has_vectors(
+                session.scope, self.embedding.model_key, self.embedding.dim
+            )
+            if _scope(ctx) != session.scope:
+                raise PreferenceError("memory_owner_mismatch")
             self._schedule(ctx, session)
-            session.vector = await self.embedding.query(ctx.query)
+            if available:
+                session.vector = await self.embedding.query(ctx.query)
         if session.vector is None:
             return []
         return await self.repository.search(
@@ -163,8 +172,12 @@ class HealthMemoryService:
                 if _scope(ctx) != session.scope:
                     raise PreferenceError("memory_owner_mismatch")
                 rows = _rank(structured, semantic)
-                if rows and self.embedding:
+                # Both retrieval paths are only candidates. Recheck owner, subject,
+                # scope, expiry and version against the authoritative rows before injection.
+                if rows:
                     rows = await self.repository.current(session.scope, rows)
+                if _scope(ctx) != session.scope:
+                    raise PreferenceError("memory_owner_mismatch")
         except Exception:
             ctx.health_memory_unavailable = True
             logger.warning("patient health memory read unavailable")

@@ -125,6 +125,10 @@ async def load_legacy_conversation(repository, scope, conversation_id):
     for turn in previous.turns:
         if not all(isinstance(turn.get(key), str) for key in ("user", "assistant")):
             return None
+        if "created_at" in turn:
+            stamp = turn["created_at"]
+            if type(stamp) not in (int, float) or not 0 <= stamp < 253402300800:
+                return None
         turns.append({k: turn[k] for k in ("user", "assistant", "created_at") if k in turn})
         messages.extend([HumanMessage(turn["user"]), AIMessage(turn["assistant"])])
     # Tool results, old evidence, pending actions and arbitrary variables are not

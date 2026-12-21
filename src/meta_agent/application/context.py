@@ -10,9 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from meta_agent.memory.health_service import HealthSession
-
+from meta_agent.archive.trace import admission, capture, span
 from meta_agent.config import Settings
 from meta_agent.context.budget import LLMBudget
 from meta_agent.contracts import ConversationState, DomainError, Goal, RunRecord
@@ -26,6 +24,10 @@ from meta_agent.medical_tools.gateway import MedicalToolGateway
 from meta_agent.medical_tools.registry import require_enabled
 from meta_agent.orchestration.identity import TrustedScope
 from meta_agent.roles import ROLE_AGENTS, RoleAgentProfile
+
+if TYPE_CHECKING:
+    from meta_agent.memory.health_service import HealthSession
+    from meta_agent.memory.schemas import PreferenceSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +86,11 @@ class RunContext:
     client: Any = None
     # Runtime-only preference access; never serialized into conversation history or evidence.
     preference_owner: str | None = None
+    preference_snapshot: "PreferenceSnapshot | None" = field(default=None, repr=False)
     preference_unavailable: bool = False
-    # P1 患者健康记忆：仅存活于一次运行的主题/语义会话，不进入 checkpoint。
     health_session: "HealthSession | None" = field(default=None, repr=False)
-    # 健康记忆读取失败时置 True，运行时从模型可见工具中移除健康记忆工具。
     health_memory_unavailable: bool = False
+    personal_recall_only: bool = False
     # Whitelisted arguments for the authenticated fixed flow, held for this run only.
     flow_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     # Fallback clinical lookup inputs used only when disable_capability_policy=True.
@@ -122,6 +124,7 @@ class RunContext:
             conversation_id=self.record.conversation_id,
             excluded_tools=self.client.excluded_tools if self.client else frozenset(),
         )
+        capture("gateway.input", endpoint=endpoint, arguments=payload)
         async with self.tool_slot(priority):
             result = await self.gateway.execute(endpoint, payload, context)
         return result.domain_payload()
@@ -139,5 +142,6 @@ class RunContext:
             if isinstance(self.tool_limiter, PriorityLimiter)
             else self.tool_limiter
         )
-        async with lease:
-            yield
+        async with admission(lease, "tool_queue", priority=priority):
+            with span("limiter", "tool_execute", priority=priority):
+                yield

@@ -11,11 +11,13 @@ import pytest
 
 from meta_agent.agent import role_context as rc
 from meta_agent.agent.role_context import (
-    _emotion_from_preferences, _lang_from_preferences, _tone_from_preferences,
+    _emotion_from_preferences,
+    _lang_from_preferences,
+    _tone_from_preferences,
     resolve_voice_lang,
 )
 from meta_agent.contracts import RunRecord
-from meta_agent.events.dify import DifyEventAdapter, _pack_voice, pack_structured_answer
+from meta_agent.events.dify import _pack_voice, pack_structured_answer
 from meta_agent.memory.schemas import ALLOWED_VALUES, EMOTION_VALUES, Preference
 
 
@@ -37,7 +39,7 @@ class _Snapshot:
 
 def test_language_preferences_allow_dialects():
     assert _lang_from_preferences(_Snapshot([("language", "粤语")])) == "粤语"
-    assert _lang_from_preferences(_Snapshot([("language", "川话")])) == "川话"
+    assert _lang_from_preferences(_Snapshot([("language", "四川话")])) == "四川话"
     assert _lang_from_preferences(_Snapshot([("language", "en")])) == "en"
     # zh-CN 是默认，回落为空（None/""）由 _pack_voice 走默认普通话。
     assert not _lang_from_preferences(_Snapshot([("language", "zh-CN")]))
@@ -64,7 +66,7 @@ def test_snapshot_none_returns_empty():
 
 def test_preference_schema_accepts_dialects_and_emotions():
     # Pydantic 校验层：方言 language 与 17 档 emotion 均为合法偏好。
-    for value in ["zh-CN", "en", "粤语", "川话"]:
+    for value in ["zh-CN", "en", "粤语", "四川话"]:
         assert Preference(key="language", value=value).value == value
     for value in EMOTION_VALUES:
         assert Preference(key="emotion", value=value).value == value
@@ -80,7 +82,7 @@ def test_preference_schema_accepts_dialects_and_emotions():
 def test_pack_voice_preference_dialect_drops_emotion():
     # 方言音色不下发情感（语言优先规则不变）。
     assert _pack_voice([], "粤语", "", "happy") == {"VoiceType": 101019}
-    assert _pack_voice([], "川话", "", "sad") == {"VoiceType": 404004}
+    assert _pack_voice([], "四川话", "", "sad") == {"VoiceType": 404004}
 
 
 def test_pack_voice_preference_emotion_on_mandarin():
@@ -93,15 +95,11 @@ def test_pack_voice_preference_emotion_on_mandarin():
 
 
 def test_end_to_end_preference_drives_five_keys():
-    packed = json.loads(
-        pack_structured_answer("好的", {}, "1.5", "粤语", "", "")
-    )
+    packed = json.loads(pack_structured_answer("好的", {}, "1.5", "粤语", "", ""))
     assert set(packed) == {"text", "voice", "actions", "artifacts", "timestamp"}
     assert packed["voice"] == {"VoiceType": 101019}  # 方言偏好驱动音色
 
-    packed2 = json.loads(
-        pack_structured_answer("好的", {}, "1.5", "", "", "exciting")
-    )
+    packed2 = json.loads(pack_structured_answer("好的", {}, "1.5", "", "", "exciting"))
     assert packed2["voice"] == {
         "VoiceType": 101001,
         "EmotionCategory": "exciting",
@@ -110,17 +108,27 @@ def test_end_to_end_preference_drives_five_keys():
 
 
 def _ctx(query, lang="", tone="", emotion=""):
-    record = RunRecord(run_id="r", request_id="q", request_hash="h", scope_key="s",
-                       conversation_id="conv", status="succeeded")
+    record = RunRecord(
+        run_id="r",
+        request_id="q",
+        request_hash="h",
+        scope_key="s",
+        conversation_id="conv",
+        status="succeeded",
+    )
     record.metrics["voice_lang"] = lang
     record.metrics["voice_tone"] = tone
     record.metrics["voice_emotion"] = emotion
-    return SimpleNamespace(query=query, record=record, scope=object(), settings=object(), client=None)
+    return SimpleNamespace(
+        query=query, record=record, scope=object(), settings=object(), client=None
+    )
 
 
 def _memory_with(pairs):
     snap = _Snapshot(pairs)
-    return SimpleNamespace(repository=SimpleNamespace(snapshot=lambda _owner: asyncio.sleep(0, result=snap)))
+    return SimpleNamespace(
+        repository=SimpleNamespace(snapshot=lambda _owner: asyncio.sleep(0, result=snap))
+    )
 
 
 def _resolve(monkeypatch, query, pairs, messages=None):
@@ -168,7 +176,80 @@ def test_current_turn_emotion_overrides_preference_emotion(monkeypatch):
     lang, tone, emotion = _resolve(
         monkeypatch,
         "开心地说",
-        [("language", "川话"), ("emotion", "angry")],
+        [("language", "四川话"), ("emotion", "angry")],
     )
-    assert lang == "川话"
+    assert lang == "四川话"
     assert emotion == "happy"  # 本轮覆盖偏好 angry
+
+
+def test_alias_is_input_only_and_mandarin_cancels_dialect(monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    assert Preference(key="language", value="川话").value == "四川话"
+    assert "川话" not in ALLOWED_VALUES["language"]
+    assert rc.detect_language("用川话回答") == "四川话"
+    assert rc.detect_language("不要用四川话回答") == "zh-CN"
+    assert rc.detect_emotion("我恶心又害怕，请用温柔的语气回答") == "peaceful"
+    assert rc.detect_language("粤语和四川话有什么区别？") == ""
+    history = [HumanMessage("请用粤语回答"), HumanMessage("这次用四川话说")]
+    assert _resolve(monkeypatch, "你好", [], history)[0] == "粤语"
+    assert _resolve(monkeypatch, "换回普通话", [("language", "粤语")], history)[0] == "zh-CN"
+    history.append(HumanMessage("以后用普通话回答"))
+    assert _resolve(monkeypatch, "你好", [("language", "粤语")], history)[0] == "zh-CN"
+    assert _resolve(monkeypatch, "别用四川话了，用粤语吧", [], history)[0] == "粤语"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "我最近恶心",
+        "我有点害怕，晚上很紧张",
+        "今天很开心",
+        "我很生气",
+        "发抖是怎么回事",
+        "有什么新闻？",
+    ],
+)
+def test_symptoms_and_emotions_are_not_style_requests(query):
+    assert rc.detect_emotion(query) == ""
+    assert rc.detect_tone(query) == ""
+
+
+def test_runtime_temporary_voice_override_does_not_persist_and_snapshot_read_once(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import AIMessage
+
+    from meta_agent.memory.schemas import TOOL_NAME
+    from tests.helpers.runtime import request, runtime
+    from tests.test_patient_memory import SCOPE, activate, memory_results
+    from tests.test_single_agent import tool_call
+
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            repo = c.patient_memory.repository
+            read = AsyncMock(wraps=repo.snapshot)
+            monkeypatch.setattr(repo, "snapshot", read)
+
+            def language(value):
+                return tool_call(TOOL_NAME, {"content": {"key": "language", "value": value}})
+
+            model = activate(c, [language("粤语"), AIMessage("已记住。")])
+            first = await c.application.execute(request("以后用粤语回答", "voice1", scope=SCOPE))
+            assert first.record.metrics["voice_lang"] == "粤语"
+            assert read.await_count == len(model.seen)
+            model = activate(c, [language("四川话"), AIMessage("仅这一轮。")])
+            second = await c.application.execute(request("这次用四川话说", "voice2", scope=SCOPE))
+            assert second.record.metrics["voice_lang"] == "四川话"
+            assert memory_results(model.seen[-1])[0]["status"] == "error"
+            model = activate(c, [AIMessage("你好。")])
+            third = await c.application.execute(request("你好", "voice3", scope=SCOPE))
+            assert third.record.metrics["voice_lang"] == "粤语"
+            assert (
+                "四川话"
+                not in model.seen[0][0]
+                .content.split("当前有效偏好：")[-1]
+                .split("</patient_response_preferences>")[0]
+            )
+
+    asyncio.run(check())

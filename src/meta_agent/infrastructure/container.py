@@ -25,6 +25,7 @@ from meta_agent.infrastructure.limiter import PriorityLimiter
 from meta_agent.infrastructure.repository import Repository
 from meta_agent.llm.models import create_planner_model
 from meta_agent.medical_tools.gateway import MedicalToolGateway
+from meta_agent.memory.embedding import EmbeddingService
 from meta_agent.memory.repository import InMemoryPreferenceRepository
 from meta_agent.memory.service import PatientMemoryService
 from meta_agent.planning.compiler import PlanCompiler
@@ -63,7 +64,7 @@ class ServiceContainer:
     async def ready(self) -> bool:
         if self.lease_connection:
             await self.lease_connection.execute("SELECT 1")
-        return await self.repository.ready()
+        return await self.repository.ready() and await self.chat_history.ready()
 
 
 def create_task_planner(settings: Settings) -> IntentPlanner:
@@ -158,13 +159,17 @@ async def create_container(settings: Settings) -> ServiceContainer:
                 health_repository = InMemoryHealthRepository()
             embedding = None
             if settings.patient_embedding_url:
-                from meta_agent.memory.embedding import EmbeddingService
-
-                if settings.auto_setup_persistence:
-                    await health_repository.setup_vector()
-                await health_repository.vector_ready()
-                embedding = EmbeddingService(health_repository, settings)
-                stack.push_async_callback(embedding.close)
+                try:
+                    if settings.auto_setup_persistence:
+                        await health_repository.setup_vector()
+                    await health_repository.vector_ready()
+                    embedding = EmbeddingService(health_repository, settings)
+                    stack.push_async_callback(embedding.close)
+                except Exception as exc:
+                    logger.warning(
+                        "Patient vector search unavailable, using topics only: %s",
+                        type(exc).__name__,
+                    )
             patient_memory = PatientMemoryService(
                 preference_repository, health_repository, embedding
             )
@@ -176,37 +181,29 @@ async def create_container(settings: Settings) -> ServiceContainer:
         agent_runtime = None
         model = None
         if settings.orchestration_mode == "agent":
-            agent_model = create_planner_model(
-                settings.model_copy(
-                    update={
-                        "planner_model": settings.agent_model or settings.planner_model,
-                        "planner_timeout_seconds": settings.agent_model_timeout_seconds,
-                        "planner_max_retries": 0,
-                    }
-                )
-            )
-            # 按角色独立 LLM 配置：每个角色可用不同模型标识（留空回退到 agent_model）。
-            # 与角色工具白名单配合，实现"不同角色=不同模型+不同工具集"的硬隔离。
             from meta_agent.roles import USER_ROLES
 
-            role_models: dict[str, object] = {}
-            for role in USER_ROLES:
-                role_model_name = getattr(settings, f"{role}_agent_model", "") or (
-                    settings.agent_model or settings.planner_model
-                )
-                if role_model_name == (settings.agent_model or settings.planner_model) and role == USER_ROLES[0]:
-                    # 首个角色复用已创建的默认模型实例，避免重复建连。
-                    role_models[role] = agent_model
-                else:
-                    role_models[role] = create_planner_model(
-                        settings.model_copy(
-                            update={
-                                "planner_model": role_model_name,
-                                "planner_timeout_seconds": settings.agent_model_timeout_seconds,
-                                "planner_max_retries": 0,
-                            }
-                        )
+            def agent_model_for(name):
+                return create_planner_model(
+                    settings.model_copy(
+                        update={
+                            "planner_model": name,
+                            "planner_timeout_seconds": settings.agent_model_timeout_seconds,
+                            "planner_max_retries": 0,
+                        }
                     )
+                )
+
+            default_name = settings.agent_model or settings.planner_model
+            agent_model = agent_model_for(default_name)
+            role_models = {}
+            for role in USER_ROLES:
+                name = getattr(settings, f"{role}_agent_model", "") or default_name
+                role_models[role] = (
+                    agent_model
+                    if role == "patient" and name == default_name
+                    else agent_model_for(name)
+                )
             agent_runtime = SingleAgentRuntime(
                 agent_model,
                 checkpointer=checkpointer,
@@ -235,8 +232,8 @@ async def create_container(settings: Settings) -> ServiceContainer:
             from meta_agent.archive.writer import ArchiveWriter
 
             if persistence == "postgres":
-                archive_archive_pool = await stack.enter_async_context(archive_pool(dsn))
-                archive_store = PostgresArchiveStore(archive_archive_pool)
+                archive_db_pool = await stack.enter_async_context(archive_pool(dsn))
+                archive_store = PostgresArchiveStore(archive_db_pool)
                 if settings.auto_setup_persistence:
                     await archive_store.migrate()
             else:

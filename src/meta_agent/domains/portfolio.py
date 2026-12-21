@@ -16,6 +16,8 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.http import accepted_evidence, call_ids, collect_backend_calls, request
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError, TaskResult, TaskSpec
 from meta_agent.domains.facts import FactBuilder
 
@@ -47,6 +49,7 @@ class PortfolioResponse(BaseModel):
 
 
 class PortfolioKnowledgeAdapter:
+    @collect_backend_calls
     async def execute(self, task: TaskSpec, args: dict, ctx: RunContext) -> TaskResult:
         settings = ctx.settings
         if ctx.scope.role == "student" or ctx.scope.role not in settings.portfolio_roles:
@@ -110,19 +113,24 @@ class PortfolioKnowledgeAdapter:
                 ctx.tool_slot(),
                 httpx.AsyncClient(timeout=settings.portfolio_timeout_seconds) as client,
             ):
-                response = await client.post(
+                payload = {
+                    "kb_ids": kb_ids,
+                    "queries": [{"q": q} for q in queries],
+                    "strategy": "hybrid",
+                    "candidate_k": 40,
+                    "top_k": settings.portfolio_top_k,
+                    "max_context_tokens": reserved,
+                    "rerank": True,
+                    "answer_mode": "evidence",
+                }
+                response = await request(
+                    client,
+                    "portfolio.retrieve",
+                    "post",
                     settings.portfolio_base_url.rstrip("/") + "/v1/retrieve",
                     headers={"Authorization": "Bearer " + token},
-                    json={
-                        "kb_ids": kb_ids,
-                        "queries": [{"q": q} for q in queries],
-                        "strategy": "hybrid",
-                        "candidate_k": 40,
-                        "top_k": settings.portfolio_top_k,
-                        "max_context_tokens": reserved,
-                        "rerank": True,
-                        "answer_mode": "evidence",
-                    },
+                    json=payload,
+                    projected=payload,
                 )
                 response.raise_for_status()
                 if len(response.content) > settings.max_tool_response_bytes:
@@ -140,6 +148,14 @@ class PortfolioKnowledgeAdapter:
             ) from exc
         budget["used_context_tokens"] += min(result.used_context_tokens, reserved) - reserved
         if not result.evidence:
+            capture(
+                "transform",
+                stage="portfolio.retrieve",
+                backend_call_ids=call_ids(),
+                result="no_evidence",
+                _state="metadata_only",
+                _reason="no_evidence",
+            )
             unavailable = result.decision == "unavailable"
             ctx.record.metrics.setdefault("knowledge_retrieval", []).append(
                 {
@@ -207,6 +223,7 @@ class PortfolioKnowledgeAdapter:
             },
             "portfolio-evidence-v1",
         )
+        accepted_evidence(envelope, scoped=True)
         builder = FactBuilder(envelope)
         for index, snippet in enumerate(snippets):
             builder.add(

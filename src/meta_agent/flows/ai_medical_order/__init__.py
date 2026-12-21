@@ -19,6 +19,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.flows.consultation_room.medical_record import _extract_content
 from meta_agent.flows.fixed_task import FixedTaskFlow
@@ -42,7 +44,15 @@ async def run_medical_order(ctx: RunContext, query: str, model: Any) -> str:
     conversation = conversation_text(query)
     ctx.record.metrics["medical_order_chars"] = len(conversation)
 
-    if not has_dialogue_roles(conversation):
+    has_dialogue = has_dialogue_roles(conversation)
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="order_source",
+        rule_id="has_dialogue_roles",
+        selected=["llm" if has_dialogue else "no_record"],
+    )
+    if not has_dialogue:
         # 空输入、纯文本闲聊、或记录里角色未知——一律按「无问诊记录」返回，
         # 不调用模型，避免它凭空编出主诉与诊断。
         ctx.record.metrics["medical_order_source"] = "no_record"
@@ -63,7 +73,9 @@ async def run_medical_order(ctx: RunContext, query: str, model: Any) -> str:
 
     ctx.record.metrics["medical_order_source"] = "llm"
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_medical_order",
         build_prompt(conversation),
         config={
             "tags": ["ai_medical_order", "medical_order"],
@@ -80,6 +92,7 @@ async def run_medical_order(ctx: RunContext, query: str, model: Any) -> str:
     # 并规整成 {ChiefComplaint, Diagnosis, Management} 的纯 JSON 对象文本。
     answer, parsed = build_order_json(text)
     ctx.record.metrics["medical_order_json"] = "ok" if parsed else "raw"
+    capture("transform", stage="medical_order_json", parsed=parsed)
     if not parsed:
         # 模型没给出合法 JSON（极少见）：原样返回文本，交给调用方判断，
         # 不在这里编造字段，也不把错误文本包成 JSON 掩过去。

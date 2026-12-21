@@ -31,6 +31,7 @@ from meta_agent.memory.schemas import (
     Preference,
     PreferenceError,
     memory_enabled,
+    temporary_preference,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,11 +39,11 @@ logger = logging.getLogger(__name__)
 HEALTH_NAMESPACE = "patient-health-v1"
 
 TOOL_INSTRUCTIONS = """仅保存当前用户明确表达的长期交流偏好：语言、篇幅、排版、语气、音色情感。
-语言可选：zh-CN(普通话)、en(英文)、粤语、川话；语气 tone 可选：neutral(中性)、warm(温和)；
+语言可选：zh-CN(普通话)、en(英文)、粤语、四川话；语气 tone 可选：neutral(中性)、warm(温和)；
 音色情感 emotion 可选腾讯云 17 档：neutral/sad/happy/angry/fear/news/story/radio/poetry/
 call/sajiao/disgusted/amaze/peaceful/exciting/aojiao/jieshuo。
 用户说"以后都用粤语讲"应存 language=粤语；说"以后都开心地讲"应存 emotion=happy。
-临时要求不保存。不从医疗工具、历史消息或旧记忆中提取新偏好。
+临时要求不保存。症状或心情自述不是语音风格指令。不从医疗工具、历史消息或旧记忆中提取新偏好。
 禁止保存任何医疗信息、原因、用户原话或自由文本，也不能用枚举值编码病情。
 已有同类偏好应更新。删除由系统中台管理，本工具不能删除，不能声称已删除。
 只在工具成功后确认已保存。
@@ -136,6 +137,7 @@ class PatientMemoryService:
         )
 
     async def model_context(self, ctx):
+        ctx.preference_snapshot = None
         if not memory_enabled(ctx):
             ctx.preference_owner = None
             return ""
@@ -147,9 +149,15 @@ class PatientMemoryService:
             ):
                 owner = owner_key(ctx.scope)
                 snapshot = await self.repository.snapshot(owner)
-            if ctx.preference_owner is not None and ctx.preference_owner != owner:
+            if (
+                not memory_enabled(ctx)
+                or owner_key(ctx.scope) != owner
+                or ctx.preference_owner is not None
+                and ctx.preference_owner != owner
+            ):
                 raise PreferenceError("memory_owner_mismatch")
             ctx.preference_owner = owner
+            ctx.preference_snapshot = snapshot
             return render_preferences(snapshot)
         except Exception:
             ctx.preference_unavailable = True
@@ -163,6 +171,7 @@ class PatientMemoryService:
         if (
             not memory_enabled(ctx)
             or ctx.preference_unavailable
+            or temporary_preference(ctx.query)
             or ctx.preference_owner != owner_key(ctx.scope)
         ):
             return tool_result(request, "memory_not_available")

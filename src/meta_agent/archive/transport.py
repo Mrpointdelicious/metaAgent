@@ -6,6 +6,7 @@ import json
 import time
 
 from meta_agent.contracts import utcnow
+from meta_agent.events.dify import structured_fields
 
 
 class Observer:
@@ -31,6 +32,20 @@ class Observer:
         actions = [a["action_id"] for a in meta.get("actions", []) if a.get("action_id")]
         artifacts = [a["artifact_ref"] for a in meta.get("artifacts", []) if a.get("artifact_ref")]
         answer = frame.get("answer", "")
+        if self.trace.meta.get("response_format") == "structured":
+            # Five-key answers carry actions and reports in JSON, split per key
+            # on streaming agents. End metadata is a summary, not another delivery.
+            fields = structured_fields(answer) if frame.get("event") == "message" else {}
+            actions = [
+                a["action_id"]
+                for a in fields.get("actions", [])
+                if a.get("action_id") in self.record.action_delivery
+            ]
+            artifacts = [
+                a["artifact_ref"] for a in fields.get("artifacts", []) if a.get("artifact_ref")
+            ]
+            # Never infer actions from prose or from an echoed workflow output.
+            answer = ""
         for event in self.record.events:
             p = event.payload
             if event.type == "artifact_ready" and (

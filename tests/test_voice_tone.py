@@ -8,7 +8,10 @@ import json
 from langchain_core.messages import AIMessage, HumanMessage
 
 from meta_agent.agent.role_context import (
-    _lang_from_history, detect_emotion, detect_language, detect_tone,
+    _lang_from_history,
+    detect_emotion,
+    detect_language,
+    detect_tone,
 )
 from meta_agent.contracts import OutboundEvent, RunRecord
 from meta_agent.events.dify import DifyEventAdapter, _pack_voice, pack_structured_answer
@@ -65,7 +68,7 @@ def test_pack_voice_neutral_and_default():
 def test_pack_voice_dialect_and_en_never_emit_emotion():
     # warm 也不能让方言/英文音色下发情感参数。
     assert _pack_voice([], "粤语", "warm") == {"VoiceType": 101019}
-    assert _pack_voice([], "川话", "warm") == {"VoiceType": 404004}
+    assert _pack_voice([], "四川话", "warm") == {"VoiceType": 404004}
     assert _pack_voice([], "en", "warm") == {"VoiceType": 101050}
 
 
@@ -76,9 +79,7 @@ def test_language_detection_still_independent():
 
 
 def test_pack_structured_answer_five_keys_with_warm_voice():
-    packed = json.loads(
-        pack_structured_answer("好的，温柔地回答", {}, "819.99", "", "warm")
-    )
+    packed = json.loads(pack_structured_answer("好的，温柔地回答", {}, "819.99", "", "warm"))
     assert set(packed) == {"text", "voice", "actions", "artifacts", "timestamp"}
     assert packed["voice"] == {
         "VoiceType": 101001,
@@ -176,14 +177,12 @@ def test_illegal_emotion_is_ignored():
 
 
 def test_dialect_and_en_drop_any_emotion():
-    for lang, voice_type in [("粤语", 101019), ("川话", 404004), ("en", 101050)]:
+    for lang, voice_type in [("粤语", 101019), ("四川话", 404004), ("en", 101050)]:
         assert _pack_voice([], lang, "", "happy") == {"VoiceType": voice_type}
 
 
 def test_pack_structured_answer_with_emotion():
-    packed = json.loads(
-        pack_structured_answer("好呀", {}, "1.5", "", "", "exciting")
-    )
+    packed = json.loads(pack_structured_answer("好呀", {}, "1.5", "", "", "exciting"))
     assert set(packed) == {"text", "voice", "actions", "artifacts", "timestamp"}
     assert packed["voice"] == {
         "VoiceType": 101001,
@@ -205,7 +204,7 @@ def test_lang_from_history_picks_latest_user_language_only():
         AIMessage(content="好呀，我同你讲……"),
         HumanMessage(content="再用四川话说一遍"),
     ]
-    assert _lang_from_history(history) == "川话"
+    assert _lang_from_history(history) == "四川话"
     assert _lang_from_history([AIMessage(content="我同您讲粤语啦")]) == ""
     assert _lang_from_history([]) == ""
 

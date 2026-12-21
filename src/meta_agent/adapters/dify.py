@@ -17,7 +17,6 @@ from meta_agent.adapters.chat_content import (
     normalize_artifact_item,
     project_event,
     sanitize_display_text,
-    scene_action,
 )
 from meta_agent.contracts import OutboundEvent, RunRecord, identifier
 
@@ -224,7 +223,7 @@ def split_json_frames(text: str) -> list[str]:
         elif ch in "}]":
             depth -= 1
         elif ch == "," and depth == 1:
-            frames.append(text[start:i + 1])
+            frames.append(text[start : i + 1])
             start = i + 1
     frames.append(text[start:])
     if "".join(frames) != text:
@@ -388,6 +387,7 @@ class DifyEventAdapter:
             return encode_sse(frame)
         if event.type == "completed":
             from meta_agent.events.dify import DifyEventAdapter as SettledDifyAdapter
+            from meta_agent.events.dify import dispatched_action_ids
 
             prefix = self._finish_open_nodes()
             if not self._workflow_finished:
@@ -404,7 +404,10 @@ class DifyEventAdapter:
                     for segment in split_json_frames(full_answer):
                         prefix += encode_sse(self.factory.message(segment))
                     # 动作已随五键帧交付，标记 dispatched。
-                    self.dispatched_action_ids = sorted(self._sent_actions)
+                    # A failed history commit may suppress actions registered earlier.
+                    self.dispatched_action_ids = dispatched_action_ids(
+                        {"event": "message", "answer": full_answer}
+                    )
                     answer = full_answer
                 else:
                     answer = "\n".join(self._answer_texts)

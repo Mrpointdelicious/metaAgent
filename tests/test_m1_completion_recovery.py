@@ -158,3 +158,83 @@ def test_late_delivery_and_stale_progress_cannot_replace_terminal(monkeypatch):
 
     asyncio.run(check())
 
+
+def test_expired_sessions_and_evidence_are_cleaned_without_touching_m1():
+    async def check():
+        async with runtime() as (c, _):
+            repo = c.repository
+            run = await c.application.execute(request("你好", "expire"))
+            thread = run.context.scope.thread_id(run.record.conversation_id)
+            await repo.put("conversations", thread, "state", {"turns": []}, -1)
+            await repo.put("evidence", "scope", "key", {}, -1)
+            assert await repo.context_snapshot(thread) is None
+            assert await repo.cleanup() == 2
+            assert await repo.get_raw("evidence", "scope", "key") is None
+            assert await repo.get_raw("conversations", thread, "state") is None
+            assert (await repo.chat_history.progress(thread)).last_turn_id == run.record.run_id
+
+    asyncio.run(check())
+
+
+def test_context_save_failure_preserves_turn_but_rejects_old_snapshot(monkeypatch):
+    async def check():
+        async with runtime(scene_actions_enabled=True) as (c, backend):
+            backend.overrides["navigate_scene"] = scene_response
+            app, repo = c.application, c.repository
+            first = await app.execute(request("你好", "first"))
+            scope, cid = first.context.scope, first.record.conversation_id
+            thread = scope.thread_id(cid)
+            assert (await repo.context_snapshot(thread))[1] == first.record.run_id
+
+            async def fail_context(*args, **kwargs):
+                raise TimeoutError
+
+            monkeypatch.setattr(repo, "save_conversation", fail_context)
+            req = request("打开面板", "second")
+            second = await app.execute(req)
+            assert second.record.confirmed_status == "failed"
+            error = next(e for e in second.record.events if e.type == "task_failed")
+            assert error.payload["code"] == "chat_history_save_failed"
+            assert DifyEventAdapter().message(second.record)["answer"] == error.payload["text"]
+            assert [event["type"] for event in snapshot(second.record)["events"]] == [
+                "task_failed",
+                "completed",
+            ]
+            retry = await app.execute(req)
+            assert retry.reused and len(backend.calls) == 1
+            turns = await repo.chat_history.turns(thread)
+            assert [t.turn_id for t in turns] == [second.record.run_id, first.record.run_id]
+            memory, expected = await app.conversations.load_context(scope, cid)
+            assert expected == second.record.run_id and not memory.turns
+
+    asyncio.run(check())
+
+
+def test_only_last_revision_is_recorded_without_credentials_or_commands(monkeypatch):
+    async def check():
+        async with runtime() as (c, _):
+
+            async def answer(ctx):
+                draft = await ctx.emitter.emit("answer_part", {"text": "废弃草稿"})
+                await ctx.emitter.emit(
+                    "answer_part",
+                    {
+                        "text": "[timestamp=123][ScenePoint:]3[Answer:]最终回答 "
+                        "webyuntoken=secret-1 https://example.test/a?signature=secret-2",
+                        "revision": 2,
+                        "replaces": draft.event_id,
+                    },
+                )
+                ctx.record.status = "succeeded"
+
+            monkeypatch.setattr(c.application, "_dispatch", answer)
+            run = await c.application.execute(request("提问 access_token=secret-3"))
+            thread = run.context.scope.thread_id(run.record.conversation_id)
+            (turn,) = await c.chat_history.turns(thread)
+            assert turn.display.input_timestamp == "123"
+            assert "最终回答" in turn.assistant and "提问" in turn.user
+            for fragment in ("secret-", "[ScenePoint:]", "废弃草稿"):
+                assert fragment not in turn.model_dump_json()
+                assert fragment not in DifyEventAdapter().message(run.record, reused=True)["answer"]
+
+    asyncio.run(check())

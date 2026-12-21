@@ -20,6 +20,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text  # noqa: F401
+from meta_agent.archive.http import collect_backend_calls
+from meta_agent.archive.model import invoke_traced_model
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import (
     MEDICAL_INFO_URL,
@@ -42,21 +44,61 @@ logger = logging.getLogger(__name__)
 # 康复疾病关键词表（Dify「代码执行 18 / 20」；只检查「初步判断：」之后的部分）。
 DISEASE_KEYWORDS = [
     # 原有疾病
-    "骨质疏松", "脑卒中早期", "脑卒中重症", "脑卒中",
-    "脑卒中患者立位平衡障碍", "帕金森", "膝骨关节炎", "髋关节置换",
-    "肩周炎", "腰椎间盘突出", "颈椎病", "肌少症", "糖尿病足",
-    "COPD", "冠心病术后康复", "衰弱综合征", "跌倒风险", "腰椎疾病",
-    "慢性疼痛", "脊髓损伤", "周围神经损伤", "周围神经病变",
+    "骨质疏松",
+    "脑卒中早期",
+    "脑卒中重症",
+    "脑卒中",
+    "脑卒中患者立位平衡障碍",
+    "帕金森",
+    "膝骨关节炎",
+    "髋关节置换",
+    "肩周炎",
+    "腰椎间盘突出",
+    "颈椎病",
+    "肌少症",
+    "糖尿病足",
+    "COPD",
+    "冠心病术后康复",
+    "衰弱综合征",
+    "跌倒风险",
+    "腰椎疾病",
+    "慢性疼痛",
+    "脊髓损伤",
+    "周围神经损伤",
+    "周围神经病变",
     # 神经性疾病
-    "多发性硬化", "格林巴利综合征", "脊髓小脑性共济失调", "面瘫", "脑瘫",
-    "脊髓炎", "路易体痴呆", "阿尔茨海默病", "重症肌无力",
-    "周围神经炎", "运动神经元病", "亨廷顿舞蹈症",
+    "多发性硬化",
+    "格林巴利综合征",
+    "脊髓小脑性共济失调",
+    "面瘫",
+    "脑瘫",
+    "脊髓炎",
+    "路易体痴呆",
+    "阿尔茨海默病",
+    "重症肌无力",
+    "周围神经炎",
+    "运动神经元病",
+    "亨廷顿舞蹈症",
     # 骨折/骨损伤
-    "骨折", "髋部骨折", "脊柱骨折", "椎体骨折", "肱骨骨折",
-    "桡骨骨折", "胫腓骨骨折", "股骨骨折", "骨盆骨折", "踝部骨折",
-    "肩胛骨骨折", "骨折术后", "骨不连", "骨延迟愈合",
+    "骨折",
+    "髋部骨折",
+    "脊柱骨折",
+    "椎体骨折",
+    "肱骨骨折",
+    "桡骨骨折",
+    "胫腓骨骨折",
+    "股骨骨折",
+    "骨盆骨折",
+    "踝部骨折",
+    "肩胛骨骨折",
+    "骨折术后",
+    "骨不连",
+    "骨延迟愈合",
     # 其他康复疾病/术后
-    "截肢", "截瘫", "脑外伤", "脊髓损伤后遗症",
+    "截肢",
+    "截瘫",
+    "脑外伤",
+    "脊髓损伤后遗症",
 ]
 
 # 分诊终结输出的两个标志（LLM 6 / LLM 7 各自的固定格式第一行）。
@@ -162,21 +204,15 @@ def booking_suffix(data: dict[str, Any], triage_text: str) -> str:
     names = str(data.get("doctorNames") or "")
     command = str(data.get("command") or "")
     if result == "无医生":
-        return (
-            f"[Answer:]{triage_text} 挂号情况：当前无在线医生，"
-            "您可以继续描述您的症状进行AI问诊"
-        )
+        return f"[Answer:]{triage_text} 挂号情况：当前无在线医生，您可以继续描述您的症状进行AI问诊"
     if result == "一个医生":
-        return (
-            f"{command}[Answer:]{triage_text} "
-            f"挂号情况：当前只有{names}在线，已为您挂号{names}"
-        )
+        return f"{command}[Answer:]{triage_text} 挂号情况：当前只有{names}在线，已为您挂号{names}"
     return (
-        f"[Answer:]{triage_text} "
-        f"挂号情况：当前有多个在线医生，分别是{names}，请选择您想选择的医生"
+        f"[Answer:]{triage_text} 挂号情况：当前有多个在线医生，分别是{names}，请选择您想选择的医生"
     )
 
 
+@collect_backend_calls
 async def run_triage(ctx: RunContext, model: Any) -> str:
     """AI 分诊完整链路，返回下发给前端的文本（[Answer:] 前缀 + 可能的挂号指令）。"""
     if model is None:
@@ -257,7 +293,9 @@ async def run_triage(ctx: RunContext, model: Any) -> str:
         medical_knowledge=medical_context,
     )
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_consultation_triage",
         prompt,
         config={
             "tags": ["ai_consultation", "triage"],
@@ -268,9 +306,7 @@ async def run_triage(ctx: RunContext, model: Any) -> str:
     if not text:
         from meta_agent.contracts import DomainError
 
-        raise DomainError(
-            "consultation_empty", "暂未生成分诊回复。", outcome="unavailable"
-        )
+        raise DomainError("consultation_empty", "暂未生成分诊回复。", outcome="unavailable")
 
     if not is_final_triage(text):
         return "[Answer:]" + text

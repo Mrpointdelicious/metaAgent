@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from meta_agent.archive.http import accepted_evidence, collect_backend_calls
+from meta_agent.archive.trace import capture, protect
 from meta_agent.contracts import fingerprint
 from meta_agent.medical_tools.adapters.platform.doctors import (
     build_envelope,
@@ -41,8 +43,24 @@ CLASS3_LABEL = "人员/医生相关咨询"
 # -------------------------------------------
 
 _CHOICE_KEYWORDS = [
-    "选", "选择", "要", "想要", "我想要", "我想选", "想选", "想挂号", "挂号",
-    "看", "找", "请", "就诊", "预约", "需要", "联系", "求", "点",
+    "选",
+    "选择",
+    "要",
+    "想要",
+    "我想要",
+    "我想选",
+    "想选",
+    "想挂号",
+    "挂号",
+    "看",
+    "找",
+    "请",
+    "就诊",
+    "预约",
+    "需要",
+    "联系",
+    "求",
+    "点",
 ]
 
 
@@ -84,9 +102,7 @@ def plain_booking_answer(data: dict[str, Any]) -> str:
     return f"[Answer:]当前有多个在线医生，分别是{names}，请选择您想选择的医生"
 
 
-def named_booking_answer(
-    name: str, names: list[str], phones: list[str]
-) -> tuple[str, str]:
+def named_booking_answer(name: str, names: list[str], phones: list[str]) -> tuple[str, str]:
     """指名医生后的匹配播报（Dify「条件分支 36」0/1/2/else 四态）。
 
     返回 (status, answer)：status ∈ 0(无医生) / 1(所指在线) / 2(仅1人但非所指) /
@@ -102,12 +118,9 @@ def named_booking_answer(
     if len(names) == 1:
         command = f"[DoctorRecommend:]{phones[0]}" if phones else ""
         return "2", (
-            f"{command}[Answer:]当前{name}已离线，当前只有{names[0]}在线，"
-            f"已为您挂号{names[0]}"
+            f"{command}[Answer:]当前{name}已离线，当前只有{names[0]}在线，已为您挂号{names[0]}"
         )
-    return "3", (
-        f"[Answer:]当前{name}已离线，目前还有{'、'.join(names)}在线，请选择你想挂号的医生"
-    )
+    return "3", (f"[Answer:]当前{name}已离线，目前还有{'、'.join(names)}在线，请选择你想挂号的医生")
 
 
 # -------------------------------------------
@@ -120,6 +133,7 @@ async def fetch_envelope(
 ) -> dict[str, Any]:
     """取在线医生封套（result / doctorNames / doctorPhones / command / count）。"""
     names, ids, phones = await fetch_doctors(client, ctx.settings, space_id)
+    protect(phones)
     return build_envelope(names, ids, phones)
 
 
@@ -128,9 +142,7 @@ async def fetch_envelope(
 # -------------------------------------------
 
 
-async def deliver_recommendation(
-    ctx: RunContext, answer: str, envelope: dict[str, Any]
-) -> str:
+async def deliver_recommendation(ctx: RunContext, answer: str, envelope: dict[str, Any]) -> str:
     """把 answer 开头的 [DoctorRecommend:] 拆出，作为 action_ready 独立下发。
 
     返回剥离指令后的 [Answer:] 文本。非流式响应由 api/routes.py 把事件里的
@@ -152,6 +164,7 @@ async def deliver_recommendation(
         envelope,
         "numeric-envelope-v1",
     )
+    accepted_evidence(evidence, scoped=True)
     await ctx.emitter.emit(
         "action_ready",
         {
@@ -177,6 +190,7 @@ async def deliver_recommendation(
     return rest.lstrip()
 
 
+@collect_backend_calls
 async def run_booking(ctx: RunContext, query: str, *, named: bool) -> str:
     """挂号分支完整链路，返回下发给前端的文本（[DoctorRecommend:] + [Answer:]）。"""
     space = (
@@ -207,5 +221,13 @@ async def run_booking(ctx: RunContext, query: str, *, named: bool) -> str:
     else:
         status = str(data.get("result") or "")
         answer = plain_booking_answer(data)
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="consultation_booking",
+        rule_id="named" if named else "plain",
+        candidate_count=len(names),
+        selected=[status],
+    )
     ctx.record.metrics["consultation_booking_status"] = status
     return await deliver_recommendation(ctx, answer, envelope)

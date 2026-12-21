@@ -12,6 +12,7 @@ live 模式要点：
   - 知识内容在 MaxKB 更新后即时可查，无需重新生成快照。
   - 安全边界：allowed_space_ids 白名单仍然强制校验；角色、域、类型仍按库名解析。
 """
+
 import asyncio
 import hashlib
 import json
@@ -21,6 +22,8 @@ from uuid import UUID
 
 import httpx
 
+from meta_agent.archive.http import backend_calls, stream
+from meta_agent.archive.trace import admission, capture, span
 from meta_agent.context.budget import estimate_tokens
 from meta_agent.integrations.knowledge import (
     KnowledgeAccessDenied,
@@ -89,8 +92,17 @@ class NativeClient:
 
     async def call(self, method, path, body=None):
         headers = {"Authorization": "Bearer " + self.token} if self.token else {}
-        async with self.http.stream(
-            method, str(self.source.url).rstrip("/") + path, headers=headers, json=body
+        auth = path == "/user/login"
+        route = "maxkb.login" if auth else "maxkb.recall" if method == "POST" else "maxkb.libraries"
+        async with stream(
+            self.http,
+            route,
+            method,
+            str(self.source.url).rstrip("/") + path,
+            headers=headers,
+            json=body,
+            auth=auth,
+            projected=None if auth else body,
         ) as response:
             response.raise_for_status()
             raw = bytearray()
@@ -227,9 +239,13 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role=None):
             # 2) 并发 hit_test；直接用 API 返回的正文与元数据构造结果
             limiter = asyncio.Semaphore(3)
 
-            async def recall(knowledge_id):
+            async def recall(knowledge_id, index):
+                with span("retrieval", "maxkb.recall", branch=index), backend_calls() as ids:
+                    return await recall_one(knowledge_id, ids)
+
+            async def recall_one(knowledge_id, ids):
                 kid = identifier(knowledge_id)
-                async with limiter:
+                async with admission(limiter, "knowledge_queue"):
                     hits = await client.call(
                         "POST",
                         prefix + "/" + kid + "/hit_test",
@@ -271,9 +287,19 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role=None):
                         "text": content,
                     }
                     selected.append((score, doc, meta, content))
+                capture(
+                    "transform",
+                    stage="maxkb.candidates",
+                    backend_call_ids=ids,
+                    count=len(hits),
+                    rejected=len(hits) - len(selected),
+                    _state="metadata_only",
+                    _reason="await_validation",
+                )
                 return selected
 
-            tasks = [asyncio.create_task(recall(kid)) for kid, _ in candidates]
+            capture("retrieval.fork", source="maxkb", branches=len(candidates))
+            tasks = [asyncio.create_task(recall(kid, i)) for i, (kid, _) in enumerate(candidates)]
             try:
                 groups = await asyncio.gather(*tasks)
             finally:
@@ -281,6 +307,13 @@ async def search(source, payload, *, request_id, max_bytes, catalog_role=None):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                capture(
+                    "retrieval.join",
+                    source="maxkb",
+                    branches=len(tasks),
+                    cancelled=sum(t.cancelled() for t in tasks),
+                    failed=sum(not t.cancelled() and t.exception() is not None for t in tasks),
+                )
             ranked = sorted(
                 [row for group in groups for row in group], key=lambda row: (-row[0], row[2]["id"])
             )[:6]

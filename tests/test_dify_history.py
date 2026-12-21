@@ -197,12 +197,10 @@ def test_relaxed_history_lists_patient_scope_conversation_with_only_user(
     ref = "irego_scope_v2_" + "a" * 64
     grant = "patient_artifact_v2.payload." + "b" * 43
     report_url = f"https://reports.test/api/ai/patients/report-artifacts/{ref}/content"
+
     def inject_report(user, answer, created_at):
         return report_turn(user, f"{answer}\n{report_url}?access_grant={grant}", created_at)
 
-    # M1 后 report_turn 的真正调用点从 service 搬到了 history.save_turn；
-    # 两处都打桩，避免写入路径变化让报告 URL 注入落空。
-    monkeypatch.setattr("meta_agent.application.service.report_turn", inject_report)
     monkeypatch.setattr("meta_agent.application.history.report_turn", inject_report)
     payload = chat_payload("带患者身份的问题")
     payload["user"] = "relaxed-user"

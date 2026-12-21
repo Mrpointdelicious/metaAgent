@@ -3,12 +3,13 @@
 文件功能：限定非医疗枚举偏好及普通患者长期记忆的访问范围。
 """
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from meta_agent.domains.routing import is_consultation_position
 from meta_agent.roles import ROLE_AGENTS
@@ -19,20 +20,47 @@ MEMORY_TOOLS = frozenset({TOOL_NAME, HEALTH_TOOL})
 NAMESPACE = "patient-preferences-v1"
 # 腾讯云 TTS 合法情感枚举（17 档），与 events/dify.py:_EMOTION_INTENSITY 保持一致。
 # emotion 作为独立偏好键，让长期音色情感可持久化；方言音色不下发情感（见 _pack_voice）。
-EMOTION_VALUES = frozenset({
-    "neutral", "sad", "happy", "angry", "fear", "news", "story", "radio",
-    "poetry", "call", "sajiao", "disgusted", "amaze", "peaceful",
-    "exciting", "aojiao", "jieshuo",
-})
+EMOTION_VALUES = frozenset(
+    {
+        "neutral",
+        "sad",
+        "happy",
+        "angry",
+        "fear",
+        "news",
+        "story",
+        "radio",
+        "poetry",
+        "call",
+        "sajiao",
+        "disgusted",
+        "amaze",
+        "peaceful",
+        "exciting",
+        "aojiao",
+        "jieshuo",
+    }
+)
 
 ALLOWED_VALUES = {
-    # zh-CN=普通话(101001)，en=英文(101050)，方言走粤语(101019)/川话(404004)音色。
-    "language": {"zh-CN", "en", "粤语", "川话"},
+    # zh-CN=普通话(101001)，en=英文(101050)，方言走粤语(101019)/四川话(404004)音色。
+    "language": {"zh-CN", "en", "粤语", "四川话"},
     "answer_length": {"short", "standard", "detailed"},
     "answer_format": {"paragraphs", "bullets", "steps"},
     "tone": {"neutral", "warm"},
     "emotion": set(EMOTION_VALUES),
 }
+
+
+_TEMPORARY = re.compile(
+    r"临时|暂时|(?:只|仅)(?:限|在)?(?:这轮|本轮|这次|本次|今天)|(?:这轮|本轮|这次|本次)(?!开始|起)"
+    r"|就这一次|不要(?:保存|记住)|不(?:用|必)记住|just (?:this )?once|this (?:time|turn) only",
+    re.I,
+)
+
+
+def temporary_preference(query: str) -> bool:
+    return bool(_TEMPORARY.search(query))
 
 
 class Preference(BaseModel):
@@ -43,7 +71,7 @@ class Preference(BaseModel):
         "zh-CN",
         "en",
         "粤语",
-        "川话",
+        "四川话",
         "short",
         "standard",
         "detailed",
@@ -69,6 +97,12 @@ class Preference(BaseModel):
         "aojiao",
         "jieshuo",
     ]
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def normalize_language(cls, value):
+        # 兼容旧客户端。模型、持久化和对外字段均使用规范名称。
+        return "四川话" if value == "川话" else value
 
     @model_validator(mode="after")
     def valid_pair(self):

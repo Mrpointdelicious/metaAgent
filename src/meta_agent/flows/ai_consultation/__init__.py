@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any
 
 from meta_agent.adapters.text import model_text
 from meta_agent.agent.tools import invoke_tool
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.domains.business_routing import classify_business_query
 from meta_agent.flows.fixed_task import FixedTaskFlow
@@ -118,11 +120,7 @@ async def scene_delivery(ctx: RunContext) -> str | None:
     # 必须带 [Answer:] 前缀：非流式响应 routes.py 会把 action_ready 的
     # command_code（如 [ScenePoint:]5）直接拼到 answer 前面，缺前缀就会变成
     # "[ScenePoint:]5好的，这就带您去二楼。"，前端无法把指令与话术分段。
-    return (
-        f"[Answer:]好的，这就带您去{names[0]}。"
-        if names
-        else "[Answer:]好的，已经为您带路。"
-    )
+    return f"[Answer:]好的，这就带您去{names[0]}。" if names else "[Answer:]好的，已经为您带路。"
 
 
 async def run_scene(ctx: RunContext, intent: dict[str, Any]) -> str:
@@ -177,7 +175,9 @@ async def run_knowledge(ctx: RunContext, model: Any) -> str:
         prompt = build_product_prompt(query, kb_context, use_knowledge)
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "ai_consultation_knowledge",
         prompt,
         config={
             "tags": ["ai_consultation", "knowledge"],
@@ -230,11 +230,16 @@ class Flow(FixedTaskFlow):
                 intent = classify_intent(ctx.query, conversation_history=conversation_history)
 
         name = str(intent.get("intent") or "qa")
+        capture(
+            "decision",
+            decision_kind="consultation_intent",
+            origin="model" if intent_source == "llm" else "rule",
+            rule_id=intent_source,
+            selected=[name],
+        )
         ctx.record.metrics["consultation_intent"] = name
         ctx.record.metrics["consultation_intent_source"] = intent_source
-        ctx.record.metrics["consultation_intent_confidence"] = str(
-            intent.get("confidence") or ""
-        )
+        ctx.record.metrics["consultation_intent_confidence"] = str(intent.get("confidence") or "")
         # 本轮 qa 不冲掉活跃问诊态；场景跳转则清空。下一轮据此判定省略句续聊。
         next_state = _next_intent_state(
             previous_intent, name, str(intent.get("selection_mode") or "")

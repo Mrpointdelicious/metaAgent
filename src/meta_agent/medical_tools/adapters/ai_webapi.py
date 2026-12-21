@@ -6,6 +6,7 @@
 `clinician_patient_payload`；这里统一装填目标患者并校验回包，避免遗漏隔离校验。
 """
 
+from meta_agent.archive.trace import capture
 from meta_agent.medical_tools.contracts import (
     HOSPITAL_METRICS,
     ToolContext,
@@ -32,11 +33,17 @@ class AIWebApiAdapter:
         payload = request.payload()
         if context and request.name in PATIENT_ENDPOINTS:
             if context.scope.role == "clinician":
-                payload = clinician_patient_payload(
-                    context.scope, payload, context.conversation_id
-                )
+                payload = clinician_patient_payload(context.scope, payload, context.conversation_id)
             else:
                 payload = context.scope.patient_payload(payload, context.conversation_id)
+            capture(
+                "gateway.binding",
+                endpoint=request.name,
+                source="trusted_scope",
+                changed_paths=["system_context", "data_scope"],
+                _state="metadata_only",
+                _reason="trusted_identity",
+            )
         body = await self.backend.post(request.name, payload)
         if context and request.name in PATIENT_ENDPOINTS:
             if context.scope.role == "clinician":
@@ -48,6 +55,7 @@ class AIWebApiAdapter:
                     body,
                     binding=request.name == "resolve_patient_identity",
                 )
+            capture("gateway.verified", endpoint=request.name, scope_matches=True)
         return ToolResult(tool_name=request.name, payload=body)
 
 

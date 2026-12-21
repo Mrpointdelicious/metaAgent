@@ -26,6 +26,8 @@ import re
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.orchestration.capabilities import require_for_run
 
@@ -575,7 +577,9 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
     )
 
     await ctx.llm_budget.take()
-    rec_resp = await model.ainvoke(
+    rec_resp = await invoke_traced_model(
+        model,
+        "scale.recommend",
         prompt,
         config={
             "tags": ["consultation_room", "scale_assessment", "recommend"],
@@ -596,6 +600,9 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
 
     # 累计推荐结果覆盖会话变量，供下一轮「选择添加」/「重新推荐」复用。
     ctx.memory.set_variable("scale_ids", final["scale_ids"])
+    capture(
+        "decision", origin="model", decision_kind="scale_recommend", selected=final["scale_ids"]
+    )
     ctx.memory.set_variable("scale_names", final["scale_names"])
 
     return final["result"]
@@ -616,7 +623,9 @@ async def run_scale_assessment(ctx: RunContext, query: str, model: Any) -> str:
     intent_prompt = _build_intent_prompt(query, names_text, ids_text)
 
     await ctx.llm_budget.take()
-    intent_resp = await model.ainvoke(
+    intent_resp = await invoke_traced_model(
+        model,
+        "scale.intent",
         intent_prompt,
         config={
             "tags": ["consultation_room", "scale_assessment", "intent"],
@@ -626,6 +635,12 @@ async def run_scale_assessment(ctx: RunContext, query: str, model: Any) -> str:
     intent_text = _extract_content(intent_resp)
 
     ctx.record.metrics["scale_intent"] = "recommend" if "推荐处方" in intent_text else "select"
+    capture(
+        "decision",
+        origin="model",
+        decision_kind="scale_intent",
+        selected=[ctx.record.metrics["scale_intent"]],
+    )
 
     if "推荐处方" in intent_text:
         return await _run_recommendation(ctx, query, model)
@@ -635,7 +650,16 @@ async def run_scale_assessment(ctx: RunContext, query: str, model: Any) -> str:
     candidates = {
         str(value) for value in _parse_last_ids_list(ctx.memory.get_variable("scale_ids"))
     }
-    if any(str(value) not in candidates for value in selected):
+    rejected = any(str(value) not in candidates for value in selected)
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="scale_selection",
+        candidates=sorted(candidates),
+        selected=[] if rejected else selected,
+        rejected=rejected,
+    )
+    if rejected:
         raise DomainError(
             "selection_not_recommended", "请从本次问诊已推荐的量表中选择。", outcome="clarification"
         )

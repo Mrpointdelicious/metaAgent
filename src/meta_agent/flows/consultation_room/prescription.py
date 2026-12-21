@@ -28,6 +28,8 @@ import re
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.orchestration.capabilities import require_for_run
 
@@ -845,10 +847,11 @@ async def extract_disease(ctx, model, medical_text, conversation, query, previou
             ensure_ascii=False,
         )
     )
-    response = await model.ainvoke(prompt)
+    response = await invoke_traced_model(model, "prescription.disease", prompt)
     result = parse_disease_recommendation(
         medical_text, conversation, query, previous, answer=_extract_content(response)
     )
+    capture("transform", stage="prescription_disease", output=result["disease"])
     if not result["disease"]:
         raise DomainError(
             "disease_required", "请明确本次需要推荐的病种或评估目的。", outcome="clarification"
@@ -953,7 +956,9 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
     )
 
     await ctx.llm_budget.take()
-    rec_resp = await model.ainvoke(
+    rec_resp = await invoke_traced_model(
+        model,
+        "prescription.recommend",
         prompt,
         config={
             "tags": ["consultation_room", "prescription", "recommend"],
@@ -991,6 +996,12 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
 
     # 累计推荐结果覆盖会话变量，供下一轮「选择添加」/「重新推荐」复用。
     ctx.memory.set_variable("prescription_ids", final["prescription_ids"])
+    capture(
+        "decision",
+        origin="model",
+        decision_kind="prescription_recommend",
+        selected=final["prescription_ids"],
+    )
     ctx.memory.set_variable("prescription_names", final["prescription_names"])
     ctx.memory.set_variable("prescription_time_slots", final["prescription_time_slots"])
 
@@ -1012,7 +1023,9 @@ async def run_prescription(ctx: RunContext, query: str, model: Any) -> str:
     intent_prompt = _build_intent_prompt(query, names_text, ids_text)
 
     await ctx.llm_budget.take()
-    intent_resp = await model.ainvoke(
+    intent_resp = await invoke_traced_model(
+        model,
+        "prescription.intent",
         intent_prompt,
         config={
             "tags": ["consultation_room", "prescription", "intent"],
@@ -1024,6 +1037,12 @@ async def run_prescription(ctx: RunContext, query: str, model: Any) -> str:
     ctx.record.metrics["prescription_intent"] = (
         "recommend" if "推荐处方" in intent_text else "select"
     )
+    capture(
+        "decision",
+        origin="model",
+        decision_kind="prescription_intent",
+        selected=[ctx.record.metrics["prescription_intent"]],
+    )
 
     if "推荐处方" in intent_text:
         return await _run_recommendation(ctx, query, model)
@@ -1033,7 +1052,16 @@ async def run_prescription(ctx: RunContext, query: str, model: Any) -> str:
     candidates = {
         str(value) for value in _parse_last_ids_list(ctx.memory.get_variable("prescription_ids"))
     }
-    if any(str(value) not in candidates for value in selected):
+    rejected = any(str(value) not in candidates for value in selected)
+    capture(
+        "decision",
+        origin="rule",
+        decision_kind="prescription_selection",
+        candidates=sorted(candidates),
+        selected=[] if rejected else selected,
+        rejected=rejected,
+    )
+    if rejected:
         raise DomainError(
             "selection_not_recommended", "请从本次问诊已推荐的处方中选择。", outcome="clarification"
         )

@@ -9,6 +9,7 @@ import logging
 from typing import Any
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.model import invoke_traced_model
 from meta_agent.contracts import DomainError
 
 from .client import ConsultationClient
@@ -77,7 +78,9 @@ async def run_analysis(ctx: RunContext, query: str, model: Any) -> str:
         )
 
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        "consultation_room_analysis",
         _build_prompt(disease, chat_body, query),
         config={
             "tags": ["consultation_room", "analysis"],

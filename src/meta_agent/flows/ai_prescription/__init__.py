@@ -23,6 +23,8 @@ import logging
 import random
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.archive.model import invoke_traced_model
+from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import (
@@ -141,7 +143,9 @@ def _parse_gate(text: str) -> bool:
 
 async def _call_model(ctx: RunContext, model: Any, prompt: str, tag: str) -> str:
     await ctx.llm_budget.take()
-    response = await model.ainvoke(
+    response = await invoke_traced_model(
+        model,
+        f"ai_prescription.{tag}",
         prompt,
         config={"tags": ["ai_prescription", tag], "metadata": {"component": "ai_prescription"}},
     )
@@ -259,7 +263,14 @@ async def run_prescription(ctx: RunContext, query: str, model: Any) -> str:
     rng = random.Random()
 
     gate_text = await _call_model(ctx, model, build_gate_prompt(query), "gate")
-    if not _parse_gate(gate_text):
+    has_signal = _parse_gate(gate_text)
+    capture(
+        "decision",
+        origin="model",
+        decision_kind="prescription_gate",
+        selected=["extract" if has_signal else "no_signal"],
+    )
+    if not has_signal:
         ctx.record.metrics["prescription_mode"] = "no_signal"
         logger.info(
             "prescription skipped, no medical/location/time signal",
@@ -318,6 +329,14 @@ async def run_prescription(ctx: RunContext, query: str, model: Any) -> str:
     else:
         result = single_output(online, offline, params["disease_reasons"])
 
+    capture(
+        "transform",
+        stage="prescription_recommendations",
+        candidate_count=len(all_items),
+        detail_count=len(all_details),
+        online_count=len(result["online_prescriptions"]),
+        offline_count=len(result["offline_prescriptions"]),
+    )
     ctx.record.metrics["prescription_online"] = len(result["online_prescriptions"])
     ctx.record.metrics["prescription_offline"] = len(result["offline_prescriptions"])
     logger.info(

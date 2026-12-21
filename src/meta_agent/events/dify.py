@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from meta_agent.adapters.chat_content import (
+    clinical_text,
     filter_legacy_action_delivery,
     history_save_failure,
     open_history_url,
@@ -26,7 +27,9 @@ def history_text(event, branch=None):
     if branch is not None:
         consultation = branch != "default"
     if consultation and text.lstrip().startswith("{"):
-        return sanitize_history_text(text, is_consultation=True)
+        return sanitize_history_text(
+            clinical_text(text, branch or "consultation_room"), is_consultation=True
+        )
     return strip_executable_web_prefix(text)
 
 
@@ -55,10 +58,35 @@ def settled_events(record):
     return visible, failures, artifacts
 
 
+def structured_fields(answer: str) -> dict:
+    """Read a server-generated five-key object or one top-level SSE field."""
+    if not isinstance(answer, str) or not answer.startswith(("{", '"actions":', '"artifacts":')):
+        return {}
+    try:
+        fields = json.loads(answer if answer.startswith("{") else "{" + answer.rstrip(",") + "}")
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(fields, dict):
+        return {}
+    if answer.startswith("{") and set(fields) != {
+        "text",
+        "voice",
+        "actions",
+        "artifacts",
+        "timestamp",
+    }:
+        return {}
+    return fields
+
+
 def dispatched_action_ids(frame: dict) -> list[str]:
-    if frame["event"] != "message":
+    if frame.get("event") != "message":
         return []
-    return [action["action_id"] for action in frame.get("metadata", {}).get("actions", [])]
+    return [
+        item["action_id"]
+        for item in structured_fields(frame.get("answer", "")).get("actions", [])
+        if isinstance(item, dict) and item.get("action_id")
+    ]
 
 
 # 场景指令标签到新 answer.actions[].type 的映射（与规划稿一致）。
@@ -137,17 +165,29 @@ def _pack_artifacts(items: list[dict]) -> list[dict]:
 
 # language 档 -> 音色 ID。en=WeJack 英文男声 101050，方言女声优先。
 # 英文/方言音色按中性播报，不下发 EmotionCategory；仅普通话默认音色 101001 下发情感。
-_LANG_VOICE = {"en": 101050, "川话": 404004, "粤语": 101019}
+_LANG_VOICE = {"en": 101050, "四川话": 404004, "粤语": 101019}
 _DEFAULT_VOICE = 101001
 
 # 腾讯云实时语音合成 EmotionCategory 全量合法枚举 -> EmotionIntensity（范围 [50,200]）。
 # 明确情感档用 120 表达语气强度；中性、播报、客服风格保持默认 100。
 _EMOTION_INTENSITY = {
     "neutral": 100,
-    "sad": 120, "happy": 120, "angry": 120, "fear": 120,
-    "news": 100, "story": 100, "radio": 100, "poetry": 100, "call": 100,
-    "sajiao": 120, "disgusted": 120, "amaze": 120, "peaceful": 120,
-    "exciting": 120, "aojiao": 120, "jieshuo": 100,
+    "sad": 120,
+    "happy": 120,
+    "angry": 120,
+    "fear": 120,
+    "news": 100,
+    "story": 100,
+    "radio": 100,
+    "poetry": 100,
+    "call": 100,
+    "sajiao": 120,
+    "disgusted": 120,
+    "amaze": 120,
+    "peaceful": 120,
+    "exciting": 120,
+    "aojiao": 120,
+    "jieshuo": 100,
 }
 
 
@@ -175,13 +215,18 @@ def _pack_voice(actions, lang, tone="", emotion=""):
 
 
 def pack_structured_answer(
-    text: str, fields: dict, timestamp: str = "", lang: str = "", tone: str = "",
-    emotion: str = "", history_web: str = "",
+    text: str,
+    fields: dict,
+    timestamp: str = "",
+    lang: str = "",
+    tone: str = "",
+    emotion: str = "",
+    history_web: str = "",
 ) -> str:
     """普通问答的 answer：一行紧凑 JSON 字符串，五键结构（规划稿口径）。
 
     仅用于 structured 分支；诊室业务事件（structured=False）保持原样。
-    voice 按 language 档映射：en 101050 / 川话 404004 / 粤语 101019（均不下发情感）；默认 101001。
+    voice 按 language 档映射：en 101050 / 四川话 404004 / 粤语 101019（均不下发情感）；默认 101001。
     普通话音色再按 emotion(本轮语气词) > 场景动作 > tone 偏好 展开情感。
     timestamp 取本轮 inputs.timestamp（原样保留小数位），无则回退历史投影值。
     history_web 是本轮打开历史对话记录的聊天页地址：旧接口把它作为 [web] 前缀拼进
@@ -212,13 +257,24 @@ def pack_structured_answer(
 
 def _legacy_answer(record, reused):
     events = select_settled_events(record)
-    texts = [history_text(e) if reused else e.payload["text"] for e in events]
+    if reused:
+        events = (
+            [record.interruption] if record.interruption else events if record.completed else []
+        )
+    texts = [
+        sanitize_history_text(history_text(e, record.metrics.get("branch")))
+        if reused
+        else e.payload["text"]
+        for e in events
+    ]
     answer = "\n\n".join(dict.fromkeys(text for text in texts if text.strip()))
     artifacts = {
         event.payload["artifact_ref"]: event.model_dump(mode="json")["payload"]
         for event in record.events
         if event.type == "artifact_ready"
     }
+    if reused:
+        artifacts.clear()
     for artifact in artifacts.values():
         # 答复里已带报告链接时不再补 markdown 图；用 artifact_ref 判断最稳。
         ref = str(artifact.get("artifact_ref") or "")
@@ -244,7 +300,7 @@ class DifyEventAdapter:
     def message(
         self, record: RunRecord, *, reused: bool = False, include_scene_actions: bool = True
     ) -> dict[str, Any]:
-        if failure := history_save_failure(record):
+        if failure := record.interruption or history_save_failure(record):
             answer = sanitize_display_text(failure.payload["text"])
             fields = {"artifacts": []}
         elif self.structured:
@@ -255,23 +311,31 @@ class DifyEventAdapter:
                 settings=self.settings,
                 include_scene_actions=include_scene_actions,
             )
+            if reused:
+                fields["artifacts"] = []
+        else:
+            answer, fields = _legacy_answer(record, reused)
+        if self.structured:
             # 普通问答：answer 本身是五键 JSON 字符串；时间戳已在其中，外层去重。
             # 诊室业务事件走 structured=False，不进入此分支，answer 结构不变。
             stamp = record.raw_inputs.get("timestamp", "")
             lang = record.metrics.get("voice_lang", "")
             tone = record.metrics.get("voice_tone", "")
             emotion = record.metrics.get("voice_emotion", "")
-            history_web = _history_web_url(record)
+            history_web = "" if failure or reused else _history_web_url(record)
             answer = pack_structured_answer(
-                answer, fields, str(stamp) if stamp is not None else "", lang, tone, emotion,
+                answer,
+                fields,
+                str(stamp) if stamp is not None else "",
+                lang,
+                tone,
+                emotion,
                 history_web,
             )
             # metadata 必须与线上部署版本保持同一组字段：部署版本只暴露 artifacts，
             # actions/clinical_events/table_markdown/input_timestamp 等一律不外泄到 metadata。
             # actions 已经完整收进 answer 五键，重复放一份正是本次多出来的差异字段。
             fields = {"artifacts": fields.get("artifacts", [])}
-        else:
-            answer, fields = _legacy_answer(record, reused)
         message_id = "message_" + record.run_id.removeprefix("run_")
         return {
             "event": "message",
@@ -298,7 +362,7 @@ class DifyEventAdapter:
         return list(self.iter_frames(record))
 
     def iter_frames(self, record: RunRecord):
-        message = self.message(record, include_scene_actions=False)
+        message = self.message(record, include_scene_actions=self.structured)
         if record.status in {"failed", "cancelled"}:
             failure = history_save_failure(record) or next(
                 (e for e in reversed(record.events) if e.type == "task_failed"), None

@@ -9,6 +9,9 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from meta_agent.application.context import RunContext
+from meta_agent.archive.http import accepted_evidence, backend_calls, collect_backend_calls
+from meta_agent.archive.report import ReportTrace
+from meta_agent.archive.trace import active, capture
 from meta_agent.contracts import DomainError, Selector, TaskResult, TaskSpec, fingerprint, utcnow
 from meta_agent.domains.facts import FactBuilder, aware_date, pointer_part
 from meta_agent.infrastructure.repository import EvidenceEnvelope
@@ -75,6 +78,19 @@ def list_field(data: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return value
 
 
+def analysis_record_ref(name, data):
+    if "irecog" in name:
+        rows, key = data.get("sessions") or [], "session_ref"
+    elif "assessment" in name:
+        rows, key = data.get("records") or [], "assessment_ref"
+    else:
+        session = data.get("session") or {}
+        return session.get("session_ref") if isinstance(session, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return next((row.get(key) for row in rows if isinstance(row, dict)), None)
+
+
 class RehabAdapter:
     ENDPOINTS = {
         "rehab.overview": "get_multisource_patient_context",
@@ -85,6 +101,7 @@ class RehabAdapter:
         "rehab.trend_report": "generate_irego_longitudinal_report",
     }
 
+    @collect_backend_calls
     async def fetch(self, ctx: RunContext, endpoint: str, args: dict[str, Any]) -> EvidenceEnvelope:
         body = await ctx.call(endpoint, args)
         try:
@@ -95,9 +112,25 @@ class RehabAdapter:
             raise DomainError("unsupported_contract", "患者工具契约版本尚未支持。")
         if envelope.tool_name != endpoint:
             raise DomainError("wrong_tool_result", "工具返回与请求能力不一致。")
-        return await ctx.repository.save_evidence(
+        evidence = await ctx.repository.save_evidence(
             ctx.scope.scope_hash, endpoint, ctx.record.request_id, body, envelope.contract_version
         )
+        if active():
+            expected = args.get("session_ref") or args.get("assessment_ref")
+            if (
+                expected
+                and ("session_analysis" in endpoint or "result_analysis" in endpoint)
+                and analysis_record_ref(endpoint, envelope.data or {}) != expected
+            ):
+                capture(
+                    "evidence.rejected",
+                    evidence_id=evidence.evidence_id,
+                    _state="metadata_only",
+                    _reason="unverified_record",
+                )
+            else:
+                accepted_evidence(evidence)
+        return evidence
 
     def project(self, task: TaskSpec, evidence: EvidenceEnvelope) -> TaskResult:
         body = evidence.payload
@@ -317,6 +350,13 @@ class RehabAdapter:
                         ctx.scope.scope_hash, parent.outputs["analysis_evidence"]
                     )
                     if evidence:
+                        capture(
+                            "cache.lookup",
+                            cache_layer="rehab.session",
+                            hit=True,
+                            evidence_id=evidence.evidence_id,
+                        )
+                        accepted_evidence(evidence, cache_hit=True)
                         return self.project(task, evidence)
             args = {**args, "detail_level": "standard", "quality_detail": "summary"}
         elif task.capability.startswith("rehab.trend"):
@@ -338,10 +378,44 @@ class RehabAdapter:
                     ctx.scope.scope_hash, cached["evidence_id"]
                 )
                 if evidence:
+                    capture(
+                        "cache.lookup",
+                        cache_layer="rehab.overview",
+                        hit=True,
+                        evidence_id=evidence.evidence_id,
+                    )
+                    accepted_evidence(evidence, cache_hit=True)
                     result = self.project(task, evidence)
                     result.outputs["cache_hit"] = True
                     return result
-        evidence = await self.fetch(ctx, endpoint, args)
+            capture(
+                "cache.lookup",
+                cache_layer="rehab.overview",
+                hit=False,
+                stale_reason="missing_evidence" if cached else None,
+            )
+        report = ReportTrace() if task.effect == "prepare_artifact" else None
+        if report:
+            report.stage("analysis", "skipped", reason="separate_task")
+        with backend_calls() as ids:
+            try:
+                evidence = await self.fetch(ctx, endpoint, args)
+            except BaseException as exc:
+                if report:
+                    report.finish(getattr(exc, "code", type(exc).__name__))
+                raise
+        if report:
+            status = evidence.payload.get("status")
+            report.stage(
+                "generation",
+                {"success": "ok", "available": "ok", "partial": "partial"}.get(status, "failed"),
+                generation_evidence_id=evidence.evidence_id,
+                backend_call_ids=ids,
+                business_status=status,
+                endpoint=endpoint,
+            )
+            if status not in {"success", "available", "partial"}:
+                report.finish()
         result = self.project(task, evidence)
         if (
             task.capability == "rehab.session"
@@ -350,16 +424,15 @@ class RehabAdapter:
             and result.outputs.get("session_ref") != args["session_ref"]
         ):
             raise DomainError("record_mismatch", "工具返回了不同记录，本次结果不用于回答。")
-        if task.effect == "prepare_artifact" and result.status in {"succeeded", "partial"}:
+        if report and result.status in {"succeeded", "partial"}:
             data = object_field(evidence.payload, "data")
             ref, url = data.get("artifact_ref"), data.get("image_url")
             expiry = aware_date(data.get("expires_at"))
             if not isinstance(ref, str) or not ref or not isinstance(url, str) or not url:
+                report.finish("invalid_artifact")
                 raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
-            if (
-                expiry is not None
-                and expiry <= utcnow()
-                or not await ctx.backend.artifact_available(url)
+            if not await report.check(
+                ctx.backend, ref, url, expiry is not None and expiry <= utcnow()
             ):
                 raise DomainError(
                     "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
