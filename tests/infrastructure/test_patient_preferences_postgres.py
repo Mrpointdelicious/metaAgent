@@ -51,9 +51,10 @@ def test_postgres_preference_schema_and_roundtrip():
                 repeated = await asyncio.gather(
                     *[repo.apply(owner, args, uuid4()) for _ in range(5)]
                 )
-                assert all(r.id == first.id for r in repeated)
+                assert first.status == "created"
+                assert all(r.id == first.id and r.status == "unchanged" for r in repeated)
                 assert (await repo.snapshot(owner)).items == (before,)
-                await repo.apply(
+                change = await repo.apply(
                     owner,
                     MemoryArgs(
                         action="update",
@@ -62,11 +63,20 @@ def test_postgres_preference_schema_and_roundtrip():
                     ),
                     uuid4(),
                 )
+                assert change.status == "updated"
                 after = (await repo.snapshot(owner)).items[0]
                 assert after.id == before.id and after.content.value == "detailed"
                 assert (
                     after.created_at == before.created_at and after.updated_at >= before.updated_at
                 )
+                same = MemoryArgs(action="update", id=first.id, content=after.content)
+                assert (await repo.apply(owner, same, uuid4())).status == "unchanged"
+                assert (await repo.snapshot(owner)).items == (after,)
+                upsert = await repo.apply(owner, args, uuid4())
+                assert upsert.status == "updated" and upsert.id == first.id
+                assert (await repo.snapshot(owner)).items[0].content == args.content
+                await repo.apply(owner, same, uuid4())
+                after = (await repo.snapshot(owner)).items[0]
                 with pytest.raises(PreferenceError, match="not_found"):
                     await repo.apply(
                         "b" * 64,

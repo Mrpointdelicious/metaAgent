@@ -69,6 +69,7 @@ from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_sche
 from meta_agent.medical_tools.adapters.platform.patient_search import resolve_patient_by_name
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, memory_enabled
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
+from meta_agent.memory.write_policy import write_decision
 from meta_agent.orchestration.capabilities import denial, require_for_run
 from meta_agent.orchestration.identity import can_read_patient
 
@@ -239,7 +240,26 @@ def available_tools(ctx, tools):
     allowed = getattr(profile, "tools", None) if profile is not None else None
     if allowed is not None:
         tools = [tool for tool in tools if tool.name in allowed]
-    selected = [tool for tool in tools if tool_allowed(ctx, tool.name)]
+    selected = []
+    for tool in tools:
+        if not tool_allowed(ctx, tool.name):
+            continue
+        # 只缩小本轮可调用的写入工具，不影响 model_context 读取已有记忆。
+        if tool.name in MEMORY_TOOLS:
+            decision = write_decision(ctx.query, tool.name)
+            capture(
+                "decision",
+                origin="rule",
+                decision_kind="memory_write",
+                tool=tool.name,
+                rule_id=decision.code,
+                mode=decision.mode,
+                _state="metadata_only",
+                _reason="memory_tool",
+            )
+            if not decision.allowed:
+                continue
+        selected.append(tool)
     sources = sources_for_scope(ctx.settings.knowledge_sources, ctx.scope)
     if sources:
         description = (

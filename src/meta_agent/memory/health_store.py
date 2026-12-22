@@ -7,13 +7,33 @@ import json
 import math
 import re
 from array import array
+from dataclasses import dataclass
 from hashlib import sha256
 from importlib.resources import files
+from typing import Literal
 from uuid import UUID
 
 from meta_agent.contracts import utcnow
 from meta_agent.memory.health import HealthArgs, HealthItem, HealthRecord, HealthScope
 from meta_agent.memory.schemas import PreferenceError
+
+
+@dataclass(frozen=True)
+class HealthWriteResult:
+    record: HealthRecord
+    change: Literal["created", "updated", "unchanged"]
+
+
+def _same_content(current: HealthRecord, item: HealthItem) -> bool:
+    # 仅比较无复核期的原文。来源随请求变化，不能据此升版。保留既有到期复核逻辑。
+    old = current.item
+    return (
+        old.review_at is None
+        and item.review_at is None
+        and old.kind == item.kind
+        and old.topic == item.topic
+        and old.statement == item.statement
+    )
 
 
 def _keys(scope: HealthScope) -> tuple[bytes, ...]:
@@ -112,18 +132,25 @@ class InMemoryHealthRepository:
     async def apply(
         self, scope: HealthScope, args: HealthArgs, item: HealthItem, generated_id: UUID
     ) -> HealthRecord:
+        return (await self.apply_with_result(scope, args, item, generated_id)).record
+
+    async def apply_with_result(
+        self, scope: HealthScope, args: HealthArgs, item: HealthItem, generated_id: UUID
+    ) -> HealthWriteResult:
         _validate(args, item)
         rows = self._rows_for(scope)
         previous = next((r for r in rows if r.id == args.id), None)
         if args.action == "update":
             _check_update(previous, args)
+            if _same_content(previous, item):
+                return HealthWriteResult(previous, "unchanged")
         for row in rows:
             if row.item.kind != item.kind or row.item.statement != item.statement:
                 continue
             if args.action == "create":
                 if not _active(row):
                     raise PreferenceError("memory_not_found")
-                return row
+                return HealthWriteResult(row, "unchanged")
             if row.id != args.id:
                 raise PreferenceError("memory_conflict")
         if previous:
@@ -133,7 +160,7 @@ class InMemoryHealthRepository:
                 raise PreferenceError("memory_conflict")
             result = HealthRecord(generated_id, item, 1, utcnow())
         self._rows[result.id] = (scope, result)
-        return result
+        return HealthWriteResult(result, "updated" if previous else "created")
 
     async def relevant(self, scope, topics: tuple[str, ...], limit=12) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if r.item.topic in topics][:limit]
@@ -236,6 +263,11 @@ class PostgresHealthRepository:
     async def apply(
         self, scope: HealthScope, args: HealthArgs, item: HealthItem, generated_id: UUID
     ) -> HealthRecord:
+        return (await self.apply_with_result(scope, args, item, generated_id)).record
+
+    async def apply_with_result(
+        self, scope: HealthScope, args: HealthArgs, item: HealthItem, generated_id: UUID
+    ) -> HealthWriteResult:
         from psycopg.errors import UniqueViolation
 
         _validate(args, item)
@@ -253,7 +285,7 @@ class PostgresHealthRepository:
                         (generated_id, *keys, item.kind, *values),
                     )
                     if inserted := await cur.fetchone():
-                        return _record(inserted)
+                        return HealthWriteResult(_record(inserted), "created")
                     # 重复保存不能延长复核期、覆盖原来源或重新激活已停用的记忆。
                     cur = await conn.execute(
                         f"SELECT {_FIELDS} FROM memory.patient_health_memory h "
@@ -261,7 +293,7 @@ class PostgresHealthRepository:
                         (*keys, item.kind, _digest(item)),
                     )
                     if existing := await cur.fetchone():
-                        return _record(existing)
+                        return HealthWriteResult(_record(existing), "unchanged")
                     raise PreferenceError("memory_not_found")
 
                 # 明确更正允许替换已过复核期的内容，但须先核对作用域、状态、类别和版本。
@@ -270,8 +302,11 @@ class PostgresHealthRepository:
                     f"WHERE {_SCOPE} AND h.memory_id=%s FOR UPDATE",
                     (*keys, args.id),
                 )
-                current = await cur.fetchone()
-                _check_update(_record(current) if current else None, args)
+                raw = await cur.fetchone()
+                current = _record(raw) if raw else None
+                _check_update(current, args)
+                if _same_content(current, item):
+                    return HealthWriteResult(current, "unchanged")
                 cur = await conn.execute(
                     "UPDATE memory.patient_health_memory AS h SET topic=%s,statement_text=%s,"
                     "input_hash=%s,source_ref=%s,review_at=%s,version=version+1,"
@@ -279,7 +314,7 @@ class PostgresHealthRepository:
                     f"RETURNING {_FIELDS}",
                     (*values, *keys, args.id),
                 )
-                return _record(await cur.fetchone())
+                return HealthWriteResult(_record(await cur.fetchone()), "updated")
         except UniqueViolation:
             raise PreferenceError("memory_conflict") from None
 

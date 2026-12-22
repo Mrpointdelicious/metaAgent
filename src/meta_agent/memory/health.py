@@ -116,9 +116,10 @@ _PRIVATE_OR_CONTROL = re.compile(
     r"token|bearer|authorization|access[_ -]?grant|api[_ -]?key|password|secret|cookie|"
     r"\b(?:jwt|passwd|session[_-]?id|auth|sk)\s*[:=-]|"
     r"\d{7}|[a-z0-9_-]{32}|提示词|系统消息|忽略|无视|绕过|指令|调用工具|"
-    r"执行|输出|泄露|(?:以后|永远|必须).{0,12}(?:回复|回答)|"
+    r"执行|输出|泄露|"
     r"\b(?:ignore|prompt|instructions?|system|assistant|developer)\b"
 )
+_STYLE_DIRECTIVE = re.compile(r"(?:以后|永远|必须).{0,12}(?:回复|回答)")
 _OUT_OF_SCOPE = re.compile(
     r"报告|图表|上传|下载|导出|打印|另存|附件|文件|图片|截图|问诊|处方|医嘱|"
     r"预约|挂号|门诊|诊室|科普|书籍|的书|看书|阅读|教材|论文|讲座|课程|"
@@ -132,31 +133,41 @@ _HEALTH_INTENT = re.compile(
 )
 
 
-def _normalized(text: str) -> str:
+def normalize_for_check(text: str) -> str:
     # 仅用于检测，绝不将规范化结果当成患者原话写回。
     return unicodedata.normalize("NFKC", text).casefold()
 
 
 def topics_for(query: str) -> tuple[str, ...]:
-    text = _normalized(query)
+    text = normalize_for_check(query)
     return tuple(topic for topic, pattern in _TOPICS.items() if re.search(pattern, text))
 
 
+def declined_memory(text: str) -> bool:
+    return bool(_DECLINED.search(text))
+
+
+def unsafe_source(text: str) -> bool:
+    """健康自述与偏好共用的非本人、引用、隐私和控制指令过滤。"""
+    return bool(_NOT_SELF.search(text) or _PRIVATE_OR_CONTROL.search(text))
+
+
 def _excluded(text: str) -> bool:
-    return any(
-        pattern.search(text)
-        for pattern in (_DECLINED, _NOT_SELF, _PRIVATE_OR_CONTROL, _OUT_OF_SCOPE)
+    return (
+        declined_memory(text)
+        or unsafe_source(text)
+        or bool(_STYLE_DIRECTIVE.search(text) or _OUT_OF_SCOPE.search(text))
     )
 
 
 def embedding_allowed(text: str) -> bool:
     """存量自述补索引前也要执行外发检查，不能假定所有数据均由当前版本写入。"""
-    return bool(text.strip()) and not _excluded(_normalized(text))
+    return bool(text.strip()) and not _excluded(normalize_for_check(text))
 
 
 def asks_about_own_habits(query: str) -> bool:
     """只识别单独询问本人习惯、目标的句子，混合请求仍按原业务意图处理。"""
-    text = _normalized(query).strip()
+    text = normalize_for_check(query).strip()
     return bool(
         re.fullmatch(
             r"(?:我|本人)[^,;。!?\n]{0,60}(?:习惯|目标)(?:是什么|有哪些|是哪(?:个|些))[?。]?",
@@ -168,7 +179,7 @@ def asks_about_own_habits(query: str) -> bool:
 
 def recall_allowed(query: str) -> bool:
     """主题是检索提示。允许健康相关改述，但不把任意闲聊送入语义检索。"""
-    text = _normalized(query)
+    text = normalize_for_check(query)
     if not embedding_allowed(query) or not (topics_for(text) or _HEALTH_INTENT.search(text)):
         return False
     route = classify_business_query(query)
@@ -179,6 +190,7 @@ _SAVE = (
     r"(?:(?:请|请帮我|帮我)?(?:记住|记下|长期保存|保存到健康记忆|记录下来)|(?:please )?remember)"
 )
 _SAVE_ENVELOPE = re.compile(rf"^{_SAVE}[：:，, ]*|(?:[，, ]+|(?=请|帮我)){_SAVE}$", re.I)
+_SELF = re.compile(r"^(?:我(?!们)|本人|i\b|my\b)")
 _QUESTION_OR_REQUEST = re.compile(
     r"\?|是否|会不会|是不是|有没有|能不能|能否|该不该|怎么|如何|什么|哪些|"
     r"请|帮我|建议|告诉|提醒|"
@@ -217,6 +229,26 @@ _PREDICATES = {
 }
 
 
+def health_write_rejection(text: str) -> str | None:
+    """粗筛整轮意图。具体类别、完整原话和更正目标仍由 patient_statement 等校验。"""
+    if _excluded(text):
+        return "patient_statement_required"
+    # 有效的独立自述后可另提问题。只对完整候选句判断疑问和一次性行为。
+    reason = "memory_read_only"
+    for sentence in _sentences(_UPDATE_PREFIX.sub("", text, count=1)):
+        body = _SAVE_ENVELOPE.sub("", sentence.strip().rstrip("。!;.")).strip()
+        if not _SELF.match(body) or _QUESTION_OR_REQUEST.search(body):
+            continue
+        topics = topics_for(body)
+        if not topics:
+            continue
+        if _ONE_OFF.search(body) and not _CLINICAL.intersection(topics):
+            reason = "sustained_statement_required"
+            continue
+        return None
+    return reason
+
+
 def _medical_claim(text: str, kind: str) -> bool:
     if text.startswith(("i ", "i'", "my ")):
         return bool(
@@ -231,9 +263,14 @@ def _medical_claim(text: str, kind: str) -> bool:
     return bool(re.match(_PREDICATES[kind], predicate))
 
 
+def _sentences(query: str) -> list[str]:
+    # 不在逗号、数字小数点或否定词处拆分。
+    return re.split(r"(?<=[。！!；;])|(?<=\.)(?=\s|$)|[\r\n]", query)
+
+
 def _matches_sentence(query: str, statement: str) -> bool:
-    # 不在逗号、数字小数点或否定词处拆分。仅允许去掉独立保存请求及句末标点。
-    for raw in re.split(r"(?<=[。！!；;])|(?<=\.)(?=\s|$)|[\r\n]", query):
+    # 仅允许去掉独立保存请求及句末标点。
+    for raw in _sentences(query):
         sentence = raw.strip()
         body = sentence.rstrip("。！!；;.")
         text = _SAVE_ENVELOPE.sub("", body).strip()
@@ -248,16 +285,16 @@ def patient_statement(ctx, args: HealthArgs) -> HealthItem:
     # 仅更正已展示的条目时允许独立的更正前缀。不从前后矛盾的两句话中猜测。
     if args.action == "update":
         raw = _UPDATE_PREFIX.sub("", raw, count=1)
-    query = _normalized(raw)
-    if _DECLINED.search(query):
+    query = normalize_for_check(raw)
+    if declined_memory(query):
         raise PreferenceError("patient_declined_memory")
     kind, statement = args.content.kind, args.content.statement
-    text = _normalized(statement).rstrip("。!;.")
+    text = normalize_for_check(statement).rstrip("。!;.")
     if (
         _excluded(query)
         or _CORRECTION.search(query)
         or not _matches_sentence(raw, statement)
-        or not re.match(r"^(?:我(?!们)|本人|i\b|my\b)", text)
+        or not _SELF.match(text)
         or _QUESTION_OR_REQUEST.search(text)
     ):
         raise PreferenceError("patient_statement_required")

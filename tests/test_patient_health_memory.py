@@ -31,7 +31,7 @@ from tests.helpers.memory_identity import bound_patient
 from tests.helpers.runtime import Backend, request, runtime
 from tests.helpers.settings import AppTestSettings
 from tests.test_archive_model import trace_for
-from tests.test_patient_memory import SCOPE, RecordingModel, activate, preference
+from tests.test_patient_memory import SCOPE, RecordingModel, activate, memory_results, preference
 from tests.test_single_agent import tool_call
 
 S = bound_patient(SCOPE)
@@ -153,7 +153,8 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
             more = await talk(c, ambiguous, "add", save(ambiguous, "allergy", result))
             assert receipt(more)["status"] == "error"
             assert "confirmation_required" not in str(saved.seen)
-            assert receipt(await talk(c, first, "b", save(first, "allergy"))) == result
+            repeat = receipt(await talk(c, first, "b", save(first, "allergy")))
+            assert repeat == dict(result, code="unchanged", change="unchanged", previous_version=1)
             corrected = "我没有青霉素过敏史"
             second = await talk(
                 c, "更正一下，" + corrected, "c", save(corrected, "allergy", result)
@@ -333,10 +334,15 @@ def test_siliconflow_outage_is_invisible_to_agent_and_preserves_p1(caplog):
             question = "我平时怎么锻炼？"
             fallback = await talk(c, question, "offline")
             assert emb.paused and HABIT in fallback.seen[0][0].content
-            assert {HEALTH_TOOL, TOOL_NAME}.issubset(fallback.seen_tools[0])
+            # 纯查询不应开放写工具。冷却期间的两种真实写入仍须可用。
+            assert {HEALTH_TOOL, TOOL_NAME}.isdisjoint(fallback.seen_tools[0])
+            style = await talk(c, "以后简短回答", "pref", tool_call(TOOL_NAME, preference()))
+            assert TOOL_NAME in style.seen_tools[0]
+            assert memory_results(style.seen[-1])[0]["change"] == "created"
             assert HABIT not in str((await talk(c, PARAPHRASE, "no-semantic")).seen)
             second = "我通常晚上十点睡觉"
             saved = await talk(c, second, "save", save(second))
+            assert HEALTH_TOOL in saved.seen_tools[0]
             assert receipt(saved)["status"] == "success"
             reader = await talk(c, "我平时几点睡觉？", "read")
             assert second in reader.seen[0][0].content
@@ -439,9 +445,28 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
                 saved = receipt(result)
                 assert saved["status"] == "success"
                 memory_id = saved["memory_id"]
-                sql = "SELECT count(*) FROM memory.agent_memory_embedding WHERE memory_id=%s"
-                cursor = await conn.execute(sql, (memory_id,))
-                assert (await cursor.fetchone())[0] == 1
+
+                async def snapshot():
+                    cursor = await conn.execute(
+                        "SELECT h.version, h.source_ref, h.updated_at, h.input_hash, "
+                        "e.source_version, e.input_hash, e.indexed_at "
+                        "FROM memory.patient_health_memory h "
+                        "JOIN memory.agent_memory_embedding e USING (memory_id) "
+                        "WHERE h.memory_id=%s",
+                        (memory_id,),
+                    )
+                    (one,) = await cursor.fetchall()
+                    assert one[0] == one[4] and one[3] == one[5]
+                    return one
+
+                before = await snapshot()
+                assert before[0] == 1
+                for i, prev in enumerate([saved, None]):
+                    model = await talk(
+                        c, HABIT, f"pg-repeat{i}", save(HABIT, previous=prev), scope=scope
+                    )
+                    assert receipt(model)["change"] == "unchanged"
+                    assert await snapshot() == before
             finally:
                 await c.close()
 
@@ -450,12 +475,28 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
                 c.application.backend = Backend()
                 model = await talk(c, PARAPHRASE, "pg-read", scope=scope)
                 assert HABIT in model.seen[0][0].content
+                corrected = "我平时只能在早餐后锻炼"
+                update = await talk(
+                    c,
+                    "更正一下，" + corrected,
+                    "pg-correct",
+                    save(corrected, previous=saved),
+                    scope=scope,
+                )
+                result = receipt(update)
+                assert result["memory_id"] == memory_id and result["change"] == "updated"
+                assert result["previous_version"] == 1 and result["version"] == 2
+                after = await snapshot()
+                assert all(a != b for a, b in zip(before, after, strict=True))
+                current = await talk(c, PARAPHRASE, "pg-corrected", scope=scope)
+                prompt = current.seen[0][0].content
+                assert corrected in prompt and HABIT not in prompt
                 await conn.execute(
                     "UPDATE memory.patient_health_memory SET state='inactive' WHERE memory_id=%s",
                     (memory_id,),
                 )
                 model = await talk(c, PARAPHRASE, "pg-hidden", scope=scope)
-                assert HABIT not in model.seen[0][0].content
+                assert corrected not in model.seen[0][0].content
             finally:
                 await c.close()
                 await conn.execute(

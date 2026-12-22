@@ -71,4 +71,4 @@ class InMemoryPreferenceRepository:
                 items[memory_id] = replace(
                     items[memory_id], content=args.content, updated_at=utcnow()
                 )
-            return MemoryChange("saved", memory_id)
+            return MemoryChange(status, memory_id)

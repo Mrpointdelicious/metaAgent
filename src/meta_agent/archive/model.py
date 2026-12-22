@@ -104,7 +104,12 @@ def _memory_receipt(text):
         return {}
     if not isinstance(body, dict):
         return {}
-    return {k: body[k] for k in ("code", "status", "memory_id", "version") if k in body}
+    result = {k: body[k] for k in ("code", "status", "memory_id", "version") if k in body}
+    if body.get("change") in ("created", "updated", "unchanged"):
+        result["change"] = body["change"]
+        if type(body.get("previous_version")) is int:
+            result["previous_version"] = body["previous_version"]
+    return result
 
 
 def _message(message):

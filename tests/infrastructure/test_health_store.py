@@ -96,6 +96,15 @@ async def _vectors(repo, scope, row):
         assert await repo.missing(other, "next") == []
         assert await repo.search(other, MODEL, [1, 0], 0) == []
 
+    # 不同请求号、相同内容。并发 update 保留版本、来源、时间及已有向量。
+    duplicate = replace(row.item, source_ref="another-run")
+    repeated = await asyncio.gather(*(_save(repo, scope, duplicate, row) for _ in range(10)))
+    assert all(result == row for result in repeated)
+    assert await repo.missing(scope, MODEL) == []
+    assert await repo.search(scope, MODEL, [1, 0], 0.9) == [row]
+    with pytest.raises(PreferenceError, match="memory_version_conflict"):
+        await _save(repo, scope, duplicate, replace(row, version=row.version + 1))
+
     # 两次更正携带同一版本，只有一个能生效；旧索引立即失效。
     results = await asyncio.gather(
         *(
@@ -109,6 +118,9 @@ async def _vectors(repo, scope, row):
     assert any(
         isinstance(r, PreferenceError) and r.code == "memory_version_conflict" for r in results
     )
+    assert await _save(repo, scope, replace(fresh.item, source_ref="repeated"), fresh) == fresh
+    with pytest.raises(PreferenceError, match="memory_version_conflict"):
+        await _save(repo, scope, fresh.item, row)
     assert await repo.search(scope, MODEL, [1, 0], 0) == []
     assert not await repo.has_vectors(scope, MODEL, 2)
     assert await repo.missing(scope, MODEL) == [fresh]
@@ -128,6 +140,28 @@ async def _vectors(repo, scope, row):
     assert await repo.search(scope, "next", [0, 0, 1], 0.9) == [second]
     assert await repo.search(scope, MODEL, [0, 0, 1], 0.9) == []
     return fresh
+
+
+def test_duplicate_is_scoped_and_reviewed_items_keep_existing_update_rules():
+    async def check():
+        repo = InMemoryHealthRepository()
+        scope = _scope()
+        first = await _save(repo, scope)
+        other = replace(scope, owner=uuid4().hex * 2)
+        separate = await _save(repo, other)
+        assert first.id != separate.id and first.version == separate.version == 1
+        with pytest.raises(PreferenceError, match="memory_not_found"):
+            await _save(repo, other, GOAL, first)
+        for kind, days in (("symptom", 7), ("medication", 30)):
+            expiry = utcnow() + timedelta(days=days)
+            item = HealthItem(kind, kind, "本轮本人自述", "old", expiry)
+            row = await _save(repo, scope, item)
+            fresh = replace(item, source_ref="new", review_at=expiry + timedelta(hours=1))
+            assert await _save(repo, scope, fresh) == row
+            corrected = await _save(repo, scope, fresh, row)
+            assert corrected.item == fresh and corrected.version == 2
+
+    asyncio.run(check())
 
 
 def test_memory_health_store():

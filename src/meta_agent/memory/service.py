@@ -31,8 +31,8 @@ from meta_agent.memory.schemas import (
     Preference,
     PreferenceError,
     memory_enabled,
-    temporary_preference,
 )
+from meta_agent.memory.write_policy import write_decision
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ call/sajiao/disgusted/amaze/peaceful/exciting/aojiao/jieshuo。
 临时要求不保存。症状或心情自述不是语音风格指令。不从医疗工具、历史消息或旧记忆中提取新偏好。
 禁止保存任何医疗信息、原因、用户原话或自由文本，也不能用枚举值编码病情。
 已有同类偏好应更新。删除由系统中台管理，本工具不能删除，不能声称已删除。
-只在工具成功后确认已保存。
+回执 saved 才能确认写入。unchanged 表示已有相同偏好，未做变更。
 """
 
 
@@ -80,7 +80,7 @@ class PreferenceToolStore(BaseStore):
         if op.value != expected:
             raise PreferenceError("invalid_memory_arguments")
         if self.health_item is not None:
-            self.change = await self.repository.apply(
+            self.change = await self.repository.apply_with_result(
                 self.owner, self.args, self.health_item, memory_id
             )
         else:
@@ -115,17 +115,32 @@ def build_health_tool(store=None):
     return tool.model_copy(update={"args_schema": HealthArgs})
 
 
-def tool_result(request, code, *, success=False, memory_id=None, version=None):
+def tool_result(request, code, *, success=False, memory_id=None, version=None, change=None):
     body = {"status": "success" if success else "error", "code": code}
     if memory_id is not None:
         body["memory_id"] = str(memory_id)
+    if change is not None:
+        body["change"] = change
     if version is not None:
         body["version"] = version
+        if change in {"updated", "unchanged"}:
+            body["previous_version"] = version - 1 if change == "updated" else version
     return ToolMessage(
         content=json.dumps(body, ensure_ascii=False),
         name=request.tool_call["name"],
         tool_call_id=request.tool_call["id"],
         status="success" if success else "error",
+    )
+
+
+def write_receipt(request, change, memory_id, version=None):
+    return tool_result(
+        request,
+        "unchanged" if change == "unchanged" else "saved",
+        success=True,
+        memory_id=memory_id,
+        version=version,
+        change=change,
     )
 
 
@@ -171,7 +186,6 @@ class PatientMemoryService:
         if (
             not memory_enabled(ctx)
             or ctx.preference_unavailable
-            or temporary_preference(ctx.query)
             or ctx.preference_owner != owner_key(ctx.scope)
         ):
             return tool_result(request, "memory_not_available")
@@ -179,6 +193,9 @@ class PatientMemoryService:
             args = MemoryArgs.model_validate(request.tool_call["args"])
         except ValidationError:
             return tool_result(request, "invalid_memory_arguments")
+        decision = write_decision(ctx.query, TOOL_NAME, args.content)
+        if not decision.allowed:
+            return tool_result(request, decision.code)
         store = PreferenceToolStore(self.repository, ctx.preference_owner, args)
         try:
             async with (
@@ -189,7 +206,7 @@ class PatientMemoryService:
             if store.change is None:
                 return tool_result(request, "invalid_memory_arguments")
             change = store.change
-            return tool_result(request, change.status, success=True, memory_id=change.id)
+            return write_receipt(request, change.status, change.id)
         except PreferenceError as exc:
             return tool_result(request, exc.code)
         except DomainError as exc:
@@ -204,6 +221,9 @@ class PatientMemoryService:
             return tool_result(request, "memory_not_available")
         try:
             args = HealthArgs.model_validate(request.tool_call["args"])
+            decision = write_decision(ctx.query, HEALTH_TOOL)
+            if not decision.allowed:
+                return tool_result(request, decision.code)
             async with (
                 ctx.tool_slot(),
                 asyncio.timeout(min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)),
@@ -211,13 +231,12 @@ class PatientMemoryService:
                 scope, item = self.health.prepare(ctx, args)
                 store = PreferenceToolStore(self.health.repository, scope, args, health_item=item)
                 await handler(request.override(tool=build_health_tool(store)))
-            row = store.change
-            if row is None:
+            result = store.change
+            if result is None:
                 return tool_result(request, "invalid_memory_arguments")
-            self.health.saved(ctx)
-            return tool_result(
-                request, "saved", success=True, memory_id=row.id, version=row.version
-            )
+            if result.change != "unchanged":
+                self.health.saved(ctx)
+            return write_receipt(request, result.change, result.record.id, result.record.version)
         except ValidationError:
             return tool_result(request, "invalid_memory_arguments")
         except (PreferenceError, DomainError) as exc:

@@ -49,29 +49,32 @@ class PostgresPreferenceRepository:
         args = MemoryArgs.model_validate(args.model_dump())
         async with self.pool.connection() as conn, conn.transaction():
             if args.action == "create":
-                # One atomic upsert per (owner, preference key); retain the original UUID.
                 cursor = await conn.execute(
-                    "INSERT INTO public.patient_preferences AS current "
+                    "INSERT INTO public.patient_preferences "
                     "(owner_key, memory_id, preference_key, preference_value) "
                     "VALUES (%s, %s, %s, %s) "
-                    "ON CONFLICT (owner_key, preference_key) DO UPDATE "
-                    "SET preference_value = EXCLUDED.preference_value, "
-                    "updated_at = CASE WHEN current.preference_value = EXCLUDED.preference_value "
-                    "THEN current.updated_at ELSE clock_timestamp() END "
-                    "RETURNING memory_id",
+                    "ON CONFLICT (owner_key, preference_key) DO NOTHING RETURNING memory_id",
                     (owner, generated_id, args.content.key, args.content.value),
                 )
-                memory_id = (await cursor.fetchone())[0]
-                return MemoryChange("saved", memory_id)
+                if row := await cursor.fetchone():
+                    return MemoryChange("created", row[0])
+
+            # 新增命中已有键和显式更新走同一条路径。同值时不改记录和更新时间。
             cursor = await conn.execute(
-                "UPDATE public.patient_preferences SET preference_value = %s, "
-                "updated_at = CASE WHEN preference_value = %s THEN updated_at "
-                "ELSE clock_timestamp() END "
-                "WHERE owner_key = %s AND memory_id = %s AND preference_key = %s "
-                "RETURNING memory_id",
-                (args.content.value, args.content.value, owner, args.id, args.content.key),
+                "SELECT memory_id, preference_value FROM public.patient_preferences "
+                "WHERE owner_key = %s AND preference_key = %s "
+                "AND (%s::uuid IS NULL OR memory_id = %s) FOR UPDATE",
+                (owner, args.content.key, args.id, args.id),
             )
             row = await cursor.fetchone()
             if row is None:
                 raise PreferenceError("memory_not_found_or_key_mismatch")
-            return MemoryChange("saved", row[0])
+            if row[1] == args.content.value:
+                return MemoryChange("unchanged", row[0])
+            await conn.execute(
+                "UPDATE public.patient_preferences "
+                "SET preference_value = %s, updated_at = clock_timestamp() "
+                "WHERE owner_key = %s AND memory_id = %s AND preference_key = %s",
+                (args.content.value, owner, row[0], args.content.key),
+            )
+            return MemoryChange("updated", row[0])
