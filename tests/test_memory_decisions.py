@@ -80,7 +80,7 @@ def test_failed_tool_closes_for_turn_even_if_model_rewrites_arguments(monkeypatc
             ]
             assert results == ["patient_statement_required", "memory_retry_blocked"]
             write.assert_not_awaited()
-            assert "简短回答" in answers(run.record) and "牛奶" not in answers(run.record)
+            assert answers(run.record).removeprefix("[Answer:]") == "明白了。"
             assert not run.context.memory_attempts and not run.context.memory_receipts
             again = await talk(c, fact, "new-run", save(fact, topic="diet"))
             assert receipt(again)["code"] == "saved"
@@ -119,7 +119,7 @@ def test_parallel_duplicate_is_reserved_before_first_write_and_other_fact_succee
             assert sorted(codes) == ["memory_retry_blocked", "saved", "saved"]
             assert write.await_count == 2
             text = answers(run.record)
-            assert text.count("遛弯") == text.count("喝杯奶") == 1
+            assert text.removeprefix("[Answer:]") == "明白了。"
             assert HEALTH_TOOL not in model.seen_tools[-1]
 
     asyncio.run(check())

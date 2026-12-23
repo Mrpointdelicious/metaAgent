@@ -17,21 +17,50 @@ TOOL_NAME = "manage_patient_preference"
 HEALTH_TOOL = "manage_patient_health_memory"
 MEMORY_TOOLS = frozenset({TOOL_NAME, HEALTH_TOOL})
 NAMESPACE = "patient-preferences-v1"
+# 腾讯云 TTS 合法情感枚举（17 档），与 events/dify.py:_EMOTION_INTENSITY 保持一致。
+# emotion 作为独立偏好键，让长期音色情感可持久化；方言音色不下发情感（见 _pack_voice）。
+EMOTION_VALUES = frozenset(
+    {
+        "neutral",
+        "sad",
+        "happy",
+        "angry",
+        "fear",
+        "news",
+        "story",
+        "radio",
+        "poetry",
+        "call",
+        "sajiao",
+        "disgusted",
+        "amaze",
+        "peaceful",
+        "exciting",
+        "aojiao",
+        "jieshuo",
+    }
+)
+
 ALLOWED_VALUES = {
-    "language": {"zh-CN", "en"},
+    # zh-CN=普通话(101001)，en=英文(101050)，方言走粤语(101019)/川话(404004)音色。
+    "language": {"zh-CN", "en", "粤语", "川话", "四川话"},
     "answer_length": {"short", "standard", "detailed"},
     "answer_format": {"paragraphs", "bullets", "steps"},
     "tone": {"neutral", "warm"},
+    "emotion": set(EMOTION_VALUES),
 }
 
 
 class Preference(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    key: Literal["language", "answer_length", "answer_format", "tone"]
+    key: Literal["language", "answer_length", "answer_format", "tone", "emotion"]
     value: Literal[
         "zh-CN",
         "en",
+        "粤语",
+        "川话",
+        "四川话",
         "short",
         "standard",
         "detailed",
@@ -40,6 +69,22 @@ class Preference(BaseModel):
         "steps",
         "neutral",
         "warm",
+        "sad",
+        "happy",
+        "angry",
+        "fear",
+        "news",
+        "story",
+        "radio",
+        "poetry",
+        "call",
+        "sajiao",
+        "disgusted",
+        "amaze",
+        "peaceful",
+        "exciting",
+        "aojiao",
+        "jieshuo",
     ]
 
     @model_validator(mode="after")
@@ -106,16 +151,12 @@ def ordinary_patient_scope(scope) -> bool:
 
 
 def health_memory_allowed(scope, settings) -> bool:
-    """读、写与补索引共用同一绑定结果，免签只允许服务端明确列出的测试范围。"""
+    """读写与补索引沿用服务端配置和 AI_WebApi 已绑定的患者本人身份。"""
     if not scope.has_patient or not scope.patient_entry:
         return False
     if scope.identity_context_token:
         return scope.verified_patient_self
-    return (
-        scope.allow_unsigned_patient_identity
-        and not settings.patient_identity_require_token
-        and scope.scope_hash in settings.patient_memory_unsigned_test_scopes
-    )
+    return scope.allow_unsigned_patient_identity and not settings.patient_identity_require_token
 
 
 def memory_enabled(ctx, tool=TOOL_NAME) -> bool:

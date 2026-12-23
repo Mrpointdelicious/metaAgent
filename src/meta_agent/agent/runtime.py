@@ -118,7 +118,7 @@ class RoleContextMiddleware(AgentMiddleware):
         if (
             any(block.startswith("\n<patient_health_memory>") for block in private_blocks)
             and not (route.patient or route.scene or route.navigation_question)
-            and asks_about_own_habits(ctx.query)
+            and (ctx.habits_requested or asks_about_own_habits(ctx.query))
         ):
             route = replace(route, knowledge=False)
             tools = [tool for tool in tools if tool.name != "search_knowledge"]
@@ -188,8 +188,14 @@ class RoleContextMiddleware(AgentMiddleware):
             prompt += "\n" + built.bundle.suffix
         if self.memory_service is None or ctx.preference_unavailable:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
-        if self.memory_service is None or ctx.health_memory_unavailable:
-            tools = [tool for tool in tools if tool.name != HEALTH_TOOL]
+        if (
+            self.memory_service is None
+            or self.memory_service.health is None
+            or ctx.health_memory_unavailable
+        ):
+            tools = [
+                tool for tool in tools if tool.name not in {HEALTH_TOOL, "read_patient_habits"}
+            ]
         if ctx.memory_rejections:
             tools = [tool for tool in tools if tool.name not in ctx.memory_rejections]
         if ctx.llm_budget.calls == 1 and any(tool.name == HEALTH_TOOL for tool in tools):
@@ -546,6 +552,7 @@ class SingleAgentRuntime:
             return answer
         finally:
             CURRENT_RUN.reset(token)
+            ctx.habits_requested = False
             ctx.memory_receipts.clear()
             ctx.memory_attempts.clear()
             ctx.memory_rejections.clear()

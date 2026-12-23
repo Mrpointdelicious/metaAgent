@@ -128,7 +128,7 @@ def test_health_memory_uses_existing_patient_binding():
     assert build_health_tool().args["action"]["enum"] == ["create", "update"]
 
 
-def test_unsigned_exception_requires_exact_bound_scope():
+def test_unsigned_patient_uses_resolved_identity_and_server_setting():
     settings = AppTestSettings(patient_memory_enabled=True, patient_identity_require_token=False)
     scope = replace(SCOPE, identity_context_token="", allow_unsigned_patient_identity=True)
     scope = bind_access_scope(scope, settings)
@@ -140,18 +140,12 @@ def test_unsigned_exception_requires_exact_bound_scope():
         assert (denial(candidate, settings, HEALTH_TOOL) is None) is result
         return result
 
-    assert not allowed(scope)
-    settings.patient_memory_unsigned_test_scopes = frozenset({scope.scope_hash})
     assert allowed(scope)
     for change in (
         {"patient_ref": None},
-        {"patient_ref": "other"},
-        {"scope_fingerprint": "new"},
-        {"end_user_id": "other"},
-        {"client_id": "secondary"},
-        {"tenant_id": "other"},
-        {"space_id": "other"},
-        {"policy_scope": "new"},
+        {"scope_fingerprint": ""},
+        {"patient_entry": False},
+        {"allow_unsigned_patient_identity": False},
         {"identity_context_token": " "},
         {"consultation_id": "visit"},
         {"agent_kind": "ai_summary"},
@@ -173,9 +167,6 @@ def test_health_memory_via_patient_chat(settings, auth_headers, monkeypatch, sig
     inputs = {"role": "patient", "patient_identity": S.patient_identity.model_dump()}
     if signed:
         inputs["identity_context_token"] = S.identity_context_token
-    else:
-        bound = bind_access_scope(S, settings)
-        settings.patient_memory_unsigned_test_scopes = frozenset({bound.scope_hash})
     model = RecordingModel(
         messages=iter(
             [
@@ -219,7 +210,7 @@ def test_health_memory_via_patient_chat(settings, auth_headers, monkeypatch, sig
         else:
             other["space_id"] = "other"
         chat("我平时什么时候锻炼？", other)
-        assert HEALTH_TOOL not in model.seen_tools[-1]
+        assert (HEALTH_TOOL in model.seen_tools[-1]) is not signed
         assert HABIT not in model.seen[-1][0].content
 
 
@@ -538,6 +529,10 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
                 c.application.backend = Backend()
                 model = await talk(c, PARAPHRASE, "pg-read", scope=scope)
                 assert HABIT in model.seen[0][0].content
+                recall = await talk(
+                    c, "我有哪些习惯？", "pg-habits", tool_call("read_patient_habits"), scope=scope
+                )
+                assert HABIT in recall.seen[-1][0].content
                 await conn.execute(
                     "UPDATE memory.patient_health_memory SET state='inactive' WHERE memory_id=%s",
                     (memory_id,),
@@ -562,7 +557,8 @@ def test_health_history_projection_preserves_m1_and_capped_context():
                 run = await c.application.execute(request(text, str(i), scope=S, conversation="c"))
                 assert run.record.status == "succeeded"
                 history = await c.repository.conversation(run.context.scope.thread_id("c"))
-                assert history.turns[-1]["user"] == text and text in history.turns[-1]["assistant"]
+                assert history.turns[-1]["user"] == text
+                assert history.turns[-1]["assistant"] == "明白了。"
                 assert HEALTH_TOOL not in str(history.agent_messages)
             model = await talk(c, "运动习惯怎么样？", "limit")
             prompt = model.seen[0][0].content
@@ -599,5 +595,35 @@ def test_health_authorization_is_independent_of_preference_whitelist():
             assert HEALTH_TOOL in model.seen_tools[0] and TOOL_NAME not in model.seen_tools[0]
             assert receipt(model)["status"] == "success"
             assert "<patient_response_preferences>" not in model.seen[0][0].content
+
+    asyncio.run(check())
+
+
+def test_agent_can_request_only_own_habits_in_fresh_conversation_without_embedding():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            fact = "我早上喜欢散散步，大约半小时。"
+            await talk(c, fact, "habit-source", save(fact))
+            private = "我对花生过敏。"
+            await talk(c, private, "allergy-source", save(private, "allergy"))
+            for i, query in enumerate(("你知道我平时的习惯了吧？", "你知道我有哪些习惯吗？")):
+                model = await talk(c, query, f"new-chat-{i}", tool_call("read_patient_habits"))
+                assert "read_patient_habits" in model.seen_tools[0]
+                assert fact not in model.seen[0][0].content
+                assert fact in model.seen[-1][0].content
+                assert private not in model.seen[-1][0].content
+                assert "read_patient_habits" not in model.seen_tools[-1]
+                assert all(fact not in str(m.content) for m in model.seen[-1][1:])
+            other = await talk(
+                c,
+                "我平时喜欢什么？",
+                "other-space",
+                tool_call("read_patient_habits"),
+                scope=replace(S, space_id="elsewhere"),
+            )
+            assert fact not in str(other.seen)
+            unbound = await talk(c, "我有哪些习惯？", "unbound-habits", scope=SCOPE)
+            assert "read_patient_habits" not in unbound.seen_tools[0]
+            assert len(c.patient_memory.health.repository._rows) == 2
 
     asyncio.run(check())

@@ -5,7 +5,7 @@
 
 import os
 from functools import lru_cache
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import (
     AnyHttpUrl,
@@ -181,10 +181,6 @@ class Settings(BaseSettings):
     # 普通患者长期偏好及获授权的本人自述。向量配置留空时保留主题查询。
     patient_memory_enabled: bool = False
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
-    # 限已核实的免签测试范围，使用绑定后的完整 scope_hash，默认不开放。
-    patient_memory_unsigned_test_scopes: frozenset[
-        Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    ] = Field(default_factory=frozenset, repr=False)
 
     patient_embedding_url: str = ""
     patient_embedding_api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)

@@ -144,6 +144,13 @@ class TrustedScope:
         )
         return sha256(material.encode()).hexdigest()
 
+    @property
+    def patient_data_scope(self) -> str:
+        """健康记忆沿用 hc202 的分空间键，不改变既有会话的 scope_hash。"""
+        if not self.space_id:
+            return self.scope_hash
+        return fingerprint([replace(self, space_id="").scope_hash, self.space_id])
+
     def thread_id(self, conversation_id: str) -> str:
         return thread_id_for_scope(
             self.scope_hash, self.agent_kind, self.consultation_context, conversation_id

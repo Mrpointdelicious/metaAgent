@@ -7,11 +7,33 @@ CREATE TABLE IF NOT EXISTS public.patient_preferences (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (owner_key, memory_id),
-    UNIQUE (owner_key, preference_key),
-    CONSTRAINT patient_preferences_allowed_pair CHECK (
-        (preference_key = 'language' AND preference_value IN ('zh-CN', 'en')) OR
-        (preference_key = 'answer_length' AND preference_value IN ('short', 'standard', 'detailed')) OR
-        (preference_key = 'answer_format' AND preference_value IN ('paragraphs', 'bullets', 'steps')) OR
-        (preference_key = 'tone' AND preference_value IN ('neutral', 'warm'))
-    )
+    UNIQUE (owner_key, preference_key)
 );
+
+-- CREATE TABLE IF NOT EXISTS does not change an existing CHECK. Replace the
+-- previous guard in the same transaction. Keep both spellings, without changing stored rows.
+DO $upgrade$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint
+        WHERE conrelid = 'public.patient_preferences'::regclass
+          AND conname = 'patient_preferences_allowed_pair_v3' AND contype = 'c'
+    ) THEN
+        ALTER TABLE public.patient_preferences
+            DROP CONSTRAINT IF EXISTS patient_preferences_allowed_pair,
+            DROP CONSTRAINT IF EXISTS patient_preferences_allowed_pair_v2;
+        ALTER TABLE public.patient_preferences ADD
+            CONSTRAINT patient_preferences_allowed_pair_v3 CHECK (
+                (preference_key = 'language' AND preference_value IN ('zh-CN', 'en', '粤语', '川话', '四川话')) OR
+                (preference_key = 'answer_length' AND preference_value IN ('short', 'standard', 'detailed')) OR
+                (preference_key = 'answer_format' AND preference_value IN ('paragraphs', 'bullets', 'steps')) OR
+                (preference_key = 'tone' AND preference_value IN ('neutral', 'warm')) OR
+                (preference_key = 'emotion' AND preference_value IN (
+                    'neutral', 'sad', 'happy', 'angry', 'fear', 'news', 'story', 'radio',
+                    'poetry', 'call', 'sajiao', 'disgusted', 'amaze', 'peaceful',
+                    'exciting', 'aojiao', 'jieshuo'
+                ))
+            );
+    END IF;
+END
+$upgrade$;

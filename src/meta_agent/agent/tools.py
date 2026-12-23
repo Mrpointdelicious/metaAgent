@@ -78,6 +78,10 @@ TOOL_SPECS = {
     "resolve_scene_instruction": (EmptyArgs, "预览本轮场景指令的匹配结果，不交付动作。"),
     "open_chat_history": (EmptyArgs, "打开当前用户已授权的聊天历史页面。"),
     "query_hospital_directory": (DirectoryArgs, "为运营人员查询可信机构目录。"),
+    "read_patient_habits": (
+        EmptyArgs,
+        "只读本人近期自述的生活习惯和目标。患者泛问习惯、喜好、爱好或目标时调用一次，下一次回答依据注入的自述，不查病历、不保存。",
+    ),
     "get_patient_profile": (
         EmptyArgs,
         "查询当前患者基本档案及自述既往史，不含就诊病历。通常已有小摘要，可按需刷新。",
@@ -194,6 +198,12 @@ TOOL_SPECS = {
 
 
 def tool_allowed(ctx, name):
+    if name == "read_patient_habits" and (
+        getattr(ctx, "habits_requested", False)
+        or not memory_enabled(ctx, HEALTH_TOOL)
+        or ctx.health_memory_unavailable
+    ):
+        return False
     if name == MEMORY_TOOL_NAME and (not memory_enabled(ctx) or ctx.preference_unavailable):
         return False
     if name == HEALTH_TOOL and (
@@ -366,6 +376,13 @@ async def _read(ctx, name, args):
 
 
 async def _adapter(ctx, name, args, tid):
+    if name == "read_patient_habits":
+        # 工具结果只保留本轮读取意图，原话在下一次模型调用的私有上下文中短暂可见。
+        async with ctx.tool_slot():
+            ctx.habits_requested = True
+        return TaskResult(
+            task_id=tid, message="仅参考本轮注入的本人自述，未展示时请说明暂时无法确认。"
+        )
     if name == "resolve_scene_instruction":
         return await SceneInstructionAdapter().execute(
             spec(ctx, name, tid, "scene.resolve", args), {"target": ctx.query}, ctx, dispatch=False
@@ -489,6 +506,7 @@ async def _invoke_tool(ctx, name, args):
         require_for_run(ctx, name, args)
         validated(args, tid)
         if name in {
+            "read_patient_habits",
             "resolve_scene_instruction",
             "open_chat_history",
             "query_hospital_directory",

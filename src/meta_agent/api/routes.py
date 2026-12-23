@@ -43,9 +43,26 @@ from meta_agent.orchestration.resources import verify_resource
 router = APIRouter()
 
 
+def _access_inputs(payload: RunAccessRequest, request: Request) -> dict[str, Any]:
+    inputs = dict(payload.inputs)
+    client = request.state.client
+    settings = request.app.state.container.settings
+    # 兼容现场的免签前端。服务端固定租户和数据范围，角色只认入口 identity。
+    # 带凭证、后台和专用临床接入沿用各自的校验流程。
+    if (
+        client.name in {"primary", "secondary"}
+        and not settings.patient_identity_require_token
+        and not inputs.get("identity_context_token")
+        and not inputs.get("resource_context_token")
+    ):
+        for key in ("role", "tenant_id", "tenantId", "data_scope", "current_business_id"):
+            inputs.pop(key, None)
+    return inputs
+
+
 async def scope_for(payload: RunAccessRequest, request: Request):
     try:
-        inputs = dict(payload.inputs)
+        inputs = _access_inputs(payload, request)
         client = request.state.client
         settings = request.app.state.container.settings
         # 与合并前 main 口径一致：不强制 role/identity，由 trusted_scope_from_inputs
@@ -157,7 +174,7 @@ async def start_chat(payload: NativeChatRequest, request: Request):
                 scope,
                 conversation,
                 payload.request_id,
-                raw_inputs=dict(payload.inputs),
+                raw_inputs=_access_inputs(payload, request),
                 client=getattr(getattr(request, "state", None), "client", None),
                 protocol="dify" if isinstance(payload, DifyChatRequest) else "native",
                 observer=observer,

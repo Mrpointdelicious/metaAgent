@@ -22,9 +22,7 @@
 
 ## P1 / P2 普通患者长期记忆
 
-仅普通患者主 Agent 可用。开启 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好仍按账号读取。健康记忆复用聊天入口的 `resolve_patient_identity` 绑定结果，要求经该接口校验的 V2 患者本人凭据。学生、医生委托、问诊和未绑定身份不能使用。MetaAgent 直接读写 PostgreSQL 并调用向量服务，AI_WebApi 无需新增字段或记忆接口。使用工具白名单时加入 `manage_patient_health_memory`。
-
-仅测试服务器可为免签的合成患者配置 `META_AGENT__PATIENT_MEMORY_UNSIGNED_TEST_SCOPES`，格式为绑定后完整 `scope_hash` 的 JSON 数组。先核实测试账号和患者角色，再使用与实际请求相同的服务端身份绑定、客户端及权限策略计算范围。默认值 `[]`。要求现有免签通路已开启且身份解析成功。配置不接受手机号、用户 ID 或通配符。用户、患者、租户、空间、客户端及权限范围变化后需要重新核实。移除配置并重载即可关闭该测试例外。
+仅普通患者主 Agent 可用。启用 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好按账号读取，健康记忆复用 AI_WebApi 的患者本人身份绑定。默认要求身份凭据。hc202 采用服务端已启用的免签通道，仍须成功解析患者本人身份。学生、医生委托、问诊和未绑定身份不能使用。记忆由 MetaAgent 直接读写 PostgreSQL。
 
 | 阶段 | PostgreSQL 表 | 行为 |
 | --- | --- | --- |
@@ -33,7 +31,7 @@
 
 普通患者聊天中，Agent 根据[本轮判断提示](src/meta_agent/prompts/templates/memory_health_guidance/1.0.0.md)和[工具说明](src/meta_agent/prompts/templates/memory_health_tool/1.0.0.md)逐项选择自述、主题和操作。系统核对本轮原文、敏感数据、患者范围和更新版本。家属、疑问、拒存等含义由 Agent 判定，不额外调用模型。模型可能误判，发布前可设置 `META_AGENT_LIVE_MEMORY_EVAL=1`，运行 `pytest tests/integration/test_memory_semantics_live.py`。该测试会把合成用例发给配置的模型，只查看工具选择和参数，不执行工具。
 
-同批不同事项独立处理。某个记忆工具拒绝写入后，本轮后续调用会隐藏该工具，并阻止改写参数后重试。Agent 用 `[[memory_result]]` 标记需要反馈的位置，服务端按调用 ID、参数摘要和真实写入回执逐项生成保存结果。已存在的条目显示为未更改。
+同批不同事项独立处理。某个记忆工具拒绝写入后，本轮后续调用会隐藏该工具，并阻止改写参数后重试。Agent 用 `[[memory_result]]` 标记需要反馈的位置，服务端校验调用 ID、参数摘要和真实写入回执后再给一次简短确认，不复述内容。
 
 症状和用药分别在记录 7 天和 30 天后停止召回。到期不自动删除。目标、习惯、病史、过敏持续保留至停用或删除。删除由中台负责，源表物理删除时向量级联清理。现有问答和医疗证据留存策略不变。问诊、其他角色、子智能体、报告、M1 聊天历史和 M2 归档均不作为长期记忆来源。
 
