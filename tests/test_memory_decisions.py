@@ -61,7 +61,7 @@ def test_failed_tool_closes_for_turn_even_if_model_rewrites_arguments(monkeypatc
             model = activate(
                 c,
                 [
-                    save("我每天下午喝两杯牛奶。", topic="diet"),
+                    save("每天下午喝一杯牛奶。", topic="diet", eligible=False),
                     save(fact, topic="diet", call_id="rewritten"),
                     tool_call(TOOL_NAME, preference(), call_id="style"),
                     AIMessage("[[memory_result]]"),

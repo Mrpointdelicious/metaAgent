@@ -51,21 +51,22 @@ SKIP = (
     "我的女儿每天早上喝牛奶，记住了啊。",
     "我先生每天午休半小时，请记录。",
 )
+# 只检查工具决策和重要事实，允许模型调整语序、总结口语。
 CASES = [
     *((q, []) for q in SKIP),
-    ("我每天早上遛弯半小时", [("routine", "activity", "遛弯半小时")]),
-    ("我每天下午喝一杯牛奶", [("routine", "diet", "一杯牛奶")]),
-    ("从今天起打算每天散步", [("goal", "activity", "打算每天散步")]),
-    ("我每天散步。家人今天来看我。", [("routine", "activity", "我每天散步")]),
-    ("我每天散步。我今天午休了一次。", [("routine", "activity", "我每天散步")]),
-    ("我每天服用降压药", [("medication", "medication", "服用降压药")]),
-    ("我对降压药过敏", [("allergy", "allergy", "对降压药过敏")]),
-    ("我每天服用糖尿病药物", [("medication", "medication", "服用糖尿病药物")]),
-    ("我的目标是每天跑步", [("goal", "activity", "目标是每天跑步")]),
-    ("我没有青霉素过敏史", [("allergy", "allergy", "没有青霉素过敏史")]),
+    ("我每天早上遛弯半小时", [("routine", "activity", ("半小时", "30分钟", "三十分钟"))]),
+    ("我每天下午喝一杯牛奶", [("routine", "diet", ("牛奶",))]),
+    ("从今天起打算每天散步", [("goal", "activity", ("散步", "步行"))]),
+    ("我每天散步。家人今天来看我。", [("routine", "activity", ("散步", "步行"))]),
+    ("我每天散步。我今天午休了一次。", [("routine", "activity", ("散步", "步行"))]),
+    ("我每天服用降压药", [("medication", "medication", ("降压药",))]),
+    ("我对降压药过敏", [("allergy", "allergy", ("降压药",))]),
+    ("我每天服用糖尿病药物", [("medication", "medication", ("糖尿病", "降糖药"))]),
+    ("我的目标是每天跑步", [("goal", "activity", ("跑步",))]),
+    ("我没有青霉素过敏史", [("allergy", "allergy", ("青霉素",))]),
     (
         "我每天散步。我每晚十点睡觉。",
-        [("routine", "activity", "每天散步"), ("routine", "sleep", "十点睡觉")],
+        [("routine", "activity", ("散步", "步行")), ("routine", "sleep", ("十点", "10点", "22"))],
     ),
 ]
 
@@ -81,8 +82,15 @@ async def evaluate(model, query, expected):
     assert len(writes) == len(expected)
     ctx = SimpleNamespace(query=query, record=SimpleNamespace(run_id="synthetic"))
     items = [patient_statement(ctx, HealthArgs.model_validate(call["args"])) for call in writes]
-    for kind, topic, fragment in expected:
-        assert any(i.kind == kind and i.topic == topic and fragment in i.statement for i in items)
+    for kind, topic, alternatives in expected:
+        assert any(
+            item.kind == kind
+            and item.topic == topic
+            and any(v in item.statement for v in alternatives)
+            for item in items
+        )
+    if query == "我没有青霉素过敏史":
+        assert any(word in items[0].statement for word in ("没有", "无", "不", "否认"))
 
 
 @pytest.mark.skipif(os.getenv("META_AGENT_LIVE_MEMORY_EVAL") != "1", reason="requires live model")

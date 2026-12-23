@@ -106,7 +106,7 @@ PATIENT_TOOLS = (
     | _COMMON_TOOLS
     | _HOSPITAL_TOOLS
     | _MEMORY_TOOLS
-    | {"search_doctors", "read_patient_habits"}
+    | {"search_doctors", "read_patient_memory"}
 )
 # 医生：患者数据全集 + 公共 + 医院 + 按姓名查患者；无个人偏好/健康记忆工具。
 CLINICIAN_TOOLS = _PATIENT_DATA_TOOLS | _COMMON_TOOLS | _HOSPITAL_TOOLS | {"search_patient_by_name"}

@@ -71,7 +71,7 @@ class PreferenceToolStore(BaseStore):
         if op.value != expected:
             raise PreferenceError("invalid_memory_arguments")
         if self.health_item is not None:
-            # LangMem 参数已逐项校验。持久化采用匹配到的患者原文，不能存入模型润色的文本。
+            # 摘要与 LangMem 提交内容保持一致，仅去除首尾空白。
             content = self.args.content.model_copy(update={"statement": self.health_item.statement})
             self.change = await self.repository.apply_with_result(
                 self.owner,

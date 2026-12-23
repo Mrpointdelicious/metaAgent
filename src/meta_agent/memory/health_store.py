@@ -25,7 +25,7 @@ class HealthWriteResult:
 
 
 def _same_content(current: HealthRecord, item: HealthItem) -> bool:
-    # 原话校验允许模型省略句末标点。仅比较时忽略它们和本轮来源，保留原文、摘要与复核期。
+    # 相同自述仅句末标点或来源轮次不同，沿用原记录与复核期。
     old = current.item
     return (
         _active(current)
@@ -166,8 +166,8 @@ class InMemoryHealthRepository:
     async def relevant(self, scope, topics: tuple[str, ...], limit=12) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if r.item.topic in topics][:limit]
 
-    async def habits(self, scope: HealthScope) -> list[HealthRecord]:
-        return [r for r in self._eligible(scope) if r.item.kind in {"routine", "goal"}][:3]
+    async def by_kind(self, scope: HealthScope, kinds: tuple[str, ...]) -> list[HealthRecord]:
+        return [r for r in self._eligible(scope) if r.item.kind in kinds][:3]
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:
         return _unchanged(rows, self._eligible(scope))
@@ -280,7 +280,7 @@ class PostgresHealthRepository:
         try:
             async with self.pool.connection() as conn, conn.transaction():
                 if args.action == "create":
-                    # 旧记录可能省略句末标点。按患者与类别查重，原文哈希仍用于并发插入约束。
+                    # 旧记录可能省略句末标点。按患者与类别查重，内容哈希仍用于并发插入约束。
                     cur = await conn.execute(
                         f"SELECT {_FIELDS},h.state FROM memory.patient_health_memory h "
                         "WHERE h.owner_key=%s AND h.subject_key=%s AND h.scope_key=%s "
@@ -349,11 +349,11 @@ class PostgresHealthRepository:
             (*_keys(scope), list(topics), limit),
         )
 
-    async def habits(self, scope: HealthScope) -> list[HealthRecord]:
+    async def by_kind(self, scope: HealthScope, kinds: tuple[str, ...]) -> list[HealthRecord]:
         return await self._read(
             f"SELECT {_FIELDS} FROM memory.patient_health_memory h "
-            f"WHERE {_VALID} AND h.kind IN ('routine', 'goal')" + _ORDER,
-            (*_keys(scope), 3),
+            f"WHERE {_VALID} AND h.kind=ANY(%s)" + _ORDER,
+            (*_keys(scope), list(kinds), 3),
         )
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:

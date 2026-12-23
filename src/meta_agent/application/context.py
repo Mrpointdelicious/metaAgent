@@ -28,6 +28,7 @@ from meta_agent.roles import ROLE_AGENTS, RoleAgentProfile
 
 if TYPE_CHECKING:
     from meta_agent.memory.health_service import HealthSession
+    from meta_agent.memory.schemas import MemoryReadArgs
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,7 @@ class RunContext:
     # Runtime-only preference access; never serialized into conversation history or evidence.
     preference_owner: str | None = None
     preference_snapshot: Any = field(default=None, repr=False)
-    habits_requested: bool = False
+    memory_read: "MemoryReadArgs | None" = None
     preference_unavailable: bool = False
     health_session: "HealthSession | None" = field(default=None, repr=False)
     health_memory_unavailable: bool = False

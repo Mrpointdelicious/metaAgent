@@ -55,7 +55,7 @@ OPERATIONS = {
     "resolve_patient_identity": "patient.bind",
     MEMORY_TOOL: "patient.preference",
     HEALTH_TOOL: "patient.health_memory",
-    "read_patient_habits": "patient.health_memory",
+    "read_patient_memory": "patient.health_memory",
     "search_patient_by_name": "patient.search",
     "search_doctors": "doctors.search",
     "open_chat_history": "history.open",

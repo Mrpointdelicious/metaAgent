@@ -116,15 +116,20 @@ class RoleContextMiddleware(AgentMiddleware):
         messages = built.history
         private_blocks = built.private_blocks
         prompt = built.prompt + f"\n当前时间：{utcnow().isoformat()}。"
-        # “我的习惯是什么”也会命中通用知识问句。已注入本人自述时避免重复引导检索。
-        if (
-            any(block.startswith("\n<patient_health_memory>") for block in private_blocks)
-            and not (route.patient or route.scene or route.navigation_question)
-            and (ctx.habits_requested or asks_about_own_habits(ctx.query))
+        # 专门回问记忆时无需再搜知识库。混合请求仍保留其他业务工具。
+        read = ctx.memory_read
+        if read is not None:
+            prompt += "\n" + load_template("memory_read").text
+        if not (route.patient or route.scene or route.navigation_question) and (
+            (read is not None and read.memory_only)
+            or (
+                read is None
+                and any(block.startswith("\n<patient_health_memory>") for block in private_blocks)
+                and asks_about_own_habits(ctx.query)
+            )
         ):
             route = replace(route, knowledge=False, general_knowledge=False)
             tools = [tool for tool in tools if tool.name != "search_knowledge"]
-            prompt += "\n本轮仅询问本人习惯或目标。只依据相符的本人自述回答，信息不足时说明。"
         knowledge_tool = next((t.name for t in tools if t.name == "search_knowledge"), None)
         if is_navigation_question(ctx.query) and knowledge_tool:
             domain = "的 product 领域（场景库）" if knowledge_tool == "search_knowledge" else ""
@@ -206,7 +211,7 @@ class RoleContextMiddleware(AgentMiddleware):
             or ctx.health_memory_unavailable
         ):
             tools = [
-                tool for tool in tools if tool.name not in {HEALTH_TOOL, "read_patient_habits"}
+                tool for tool in tools if tool.name not in {HEALTH_TOOL, "read_patient_memory"}
             ]
         if ctx.memory_rejections:
             tools = [tool for tool in tools if tool.name not in ctx.memory_rejections]
@@ -553,7 +558,7 @@ class SingleAgentRuntime:
                     goal_id=goal_id,
                 )
             # 原始患者消息和最终回答照常保留，避免把健康写入参数再存为历史工具消息。
-            if ctx.health_session is not None:
+            if ctx.health_session is not None or ctx.memory_read is not None:
                 history = without_health_calls(history)
             ctx.memory.agent_messages = messages_to_dict(
                 bounded_history(history, ctx.settings.agent_history_tokens)
@@ -585,7 +590,7 @@ class SingleAgentRuntime:
             return answer
         finally:
             CURRENT_RUN.reset(token)
-            ctx.habits_requested = False
+            ctx.memory_read = None
             ctx.memory_receipts.clear()
             ctx.memory_attempts.clear()
             ctx.memory_rejections.clear()

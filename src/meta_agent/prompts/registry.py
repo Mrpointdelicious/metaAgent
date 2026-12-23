@@ -21,6 +21,7 @@ MEMORY_KEYS = (
     "memory_preference_tool",
     "memory_preference_context",
     "memory_receipt",
+    "memory_read",
 )
 _ROOT = files("meta_agent").joinpath("prompts", "templates")
 

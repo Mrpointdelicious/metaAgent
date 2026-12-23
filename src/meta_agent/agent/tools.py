@@ -67,7 +67,7 @@ from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
 from meta_agent.medical_tools.adapters.platform.patient_search import verify_patient_name
-from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, memory_enabled
+from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, MemoryReadArgs, memory_enabled
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.orchestration.capabilities import denial, require_for_run
 from meta_agent.orchestration.identity import can_read_patient
@@ -84,9 +84,11 @@ TOOL_SPECS = {
     "resolve_scene_instruction": (EmptyArgs, "预览本轮场景指令的匹配结果，不交付动作。"),
     "open_chat_history": (EmptyArgs, "打开当前用户已授权的聊天历史页面。"),
     "query_hospital_directory": (DirectoryArgs, "为运营人员查询可信机构目录。"),
-    "read_patient_habits": (
-        EmptyArgs,
-        "只读本人近期自述的生活习惯和目标。患者泛问习惯、喜好、爱好或目标时调用一次，下一次回答依据注入的自述，不查病历、不保存。",
+    "read_patient_memory": (
+        MemoryReadArgs,
+        "只读当前患者本人长期记忆。按语义选 category：交流风格和语气 preferences，生活习惯 habits，"
+        "目标 goals，泛问喜好或同时问偏好和习惯 all（不含病史）。明确回问健康自述才选 health，"
+        "topic 可选 condition、allergy、symptom、medication。每轮一次，依据下次注入回答。",
     ),
     "search_patient_by_name": (
         PatientNameArgs,
@@ -211,8 +213,8 @@ def tool_allowed(ctx, name):
     allowed = getattr(getattr(ctx, "profile", None), "tools", None)
     if allowed is not None and name not in allowed:
         return False
-    if name == "read_patient_habits" and (
-        getattr(ctx, "habits_requested", False)
+    if name == "read_patient_memory" and (
+        getattr(ctx, "memory_read", None) is not None
         or not memory_enabled(ctx, HEALTH_TOOL)
         or ctx.health_memory_unavailable
     ):
@@ -393,12 +395,24 @@ async def _read(ctx, name, args):
 
 
 async def _adapter(ctx, name, args, tid):
-    if name == "read_patient_habits":
-        # 工具结果只保留本轮读取意图，原话在下一次模型调用的私有上下文中短暂可见。
+    if name == "read_patient_memory":
+        # 工具消息仅确认读取范围，不把患者数据放入工具回执、历史或 Trace。
+        read = MemoryReadArgs.model_validate(args)
+        if read.category == "preferences" and (
+            not memory_enabled(ctx) or ctx.preference_unavailable
+        ):
+            raise DomainError(
+                "memory_not_available", "当前无法确认交流偏好。", outcome="unavailable"
+            )
         async with ctx.tool_slot():
-            ctx.habits_requested = True
+            if ctx.memory_read is not None:
+                raise DomainError(
+                    "already_requested", "本轮已请求读取记忆。", outcome="unsupported"
+                )
+            ctx.memory_read = read
         return TaskResult(
-            task_id=tid, message="仅参考本轮注入的本人自述，未展示时请说明暂时无法确认。"
+            task_id=tid,
+            message="请参考本轮对应的交流偏好和本人自述。缺少记录时只能说明目前无法确认。",
         )
     if name == "search_patient_by_name":
         async with ctx.tool_slot():
@@ -537,7 +551,7 @@ async def _invoke_tool(ctx, name, args):
         require_for_run(ctx, name, args)
         validated(args, tid)
         if name in {
-            "read_patient_habits",
+            "read_patient_memory",
             "search_patient_by_name",
             "resolve_scene_instruction",
             "open_chat_history",
