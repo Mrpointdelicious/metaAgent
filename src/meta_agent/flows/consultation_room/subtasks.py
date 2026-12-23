@@ -14,7 +14,7 @@
   - 医嘱填写
   - 结束问诊
   - 纪要总结（只整理对话，不写临床系统）
-  - 评估分析（取病历与对话生成解读草稿，不下诊断结论）
+  - 患者信息查询（取病历与就诊记录整理展示，不解读、不下诊断结论）
 """
 
 from __future__ import annotations
@@ -33,10 +33,10 @@ from meta_agent.flows.default.post_process import post_process
 from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
 from meta_agent.prompts.registry import configured_template
 
-from .analysis import run_analysis
 from .invite_doctor import run_invite_doctor
 from .medical_order import run_medical_order
 from .medical_record import _extract_content, run_medical_record
+from .patient_info import run_patient_info
 from .prescription import run_prescription
 from .prompts import SUMMARY_PROMPT
 from .scale_assessment import run_scale_assessment
@@ -355,26 +355,26 @@ async def _summary(
     )
 
 
-async def _analysis(
+async def _patient_info(
     ctx: RunContext, category: str, reason: str, application: ApplicationService
 ) -> None:
-    """评估分析：取病历与对话，生成解读草稿；不下诊断结论，不写临床系统。"""
+    """患者信息查询：取病历与就诊记录整理展示；不解读、不下诊断结论，不写临床系统。"""
     runtime = application.agent_runtime
     model = runtime.model if runtime else None
 
-    text = await run_analysis(ctx, ctx.query, model)
+    text = await run_patient_info(ctx, ctx.query, model)
 
     require_for_run(ctx, "clinical.analysis")
-    ctx.record.goal_statuses["consultation_room:评估分析"] = "succeeded"
-    ctx.record.metrics["analysis_generated"] = True
+    ctx.record.goal_statuses["consultation_room:患者信息查询"] = "succeeded"
+    ctx.record.metrics["patient_info_queried"] = True
+    answer_version("clinical_projection", text, goal_id="consultation_room:患者信息查询")
     logger.info(
-        "consultation analysis generated",
+        "consultation patient info queried",
         extra={
             "run_id": ctx.record.run_id,
-            "event_type": "consultation_analysis_generated",
+            "event_type": "consultation_patient_info_queried",
         },
     )
-    answer_version("clinical_projection", text, goal_id="consultation_room:评估分析")
     await ctx.emitter.emit(
         "answer_part",
         {
@@ -384,7 +384,7 @@ async def _analysis(
             "revision": 1,
             "replaces": None,
         },
-        goal_id="consultation_room:评估分析",
+        goal_id="consultation_room:患者信息查询",
     )
 
 
@@ -399,7 +399,7 @@ HANDLERS: dict[str, Handler] = {
     "医嘱填写": _medical_order,
     "结束问诊": _end_consultation,
     "纪要总结": _summary,
-    "评估分析": _analysis,
+    "患者信息查询": _patient_info,
 }
 
 

@@ -16,6 +16,7 @@ from meta_agent.medical_tools.registry import (
 )
 from meta_agent.memory.schemas import HEALTH_TOOL, health_memory_allowed, ordinary_patient_scope
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
+from meta_agent.orchestration.identity import can_read_patient
 from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ CLINICAL_TASKS = {
     "邀请医生": "clinical.invite",
     "结束问诊": "clinical.end",
     "纪要总结": "clinical.summary",
-    "评估分析": "clinical.analysis",
+    "患者信息查询": "clinical.analysis",
 }
 
 OPERATIONS = {
@@ -54,6 +55,8 @@ OPERATIONS = {
     "resolve_patient_identity": "patient.bind",
     MEMORY_TOOL: "patient.preference",
     HEALTH_TOOL: "patient.health_memory",
+    "read_patient_habits": "patient.health_memory",
+    "search_patient_by_name": "patient.search",
     "search_doctors": "doctors.search",
     "open_chat_history": "history.open",
     "resolve_scene_instruction": "scene.preview",
@@ -142,6 +145,10 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         return "role_denied"
     # 患者记忆始终执行普通会话、患者授权和接入方校验，包括本地回退模式。
     capability = OPERATIONS.get(operation, operation)
+    if capability == "patient.search" and (
+        scope.role != "clinician" or not can_read_patient(scope)
+    ):
+        return "resource_denied"
     if capability in {"patient.preference", "patient.health_memory"}:
         if not ordinary_patient_scope(scope):
             return "role_denied"
@@ -163,10 +170,9 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         scope.patient_identity and scope.identity_context_token
     ):
         return "patient_required"
-    if (
-        capability in {"patient.read", "patient.preference", "patient.health_memory"}
-        and not scope.has_patient
-    ):
+    if capability == "patient.read" and not can_read_patient(scope):
+        return "patient_required"
+    if capability in {"patient.preference", "patient.health_memory"} and not scope.has_patient:
         return "patient_required"
     if capability == "patient.health_memory" and not health_memory_allowed(scope, settings):
         return "patient_required"

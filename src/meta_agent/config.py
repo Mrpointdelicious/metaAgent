@@ -159,6 +159,8 @@ class Settings(BaseSettings):
     # owner_key（租户 + user + role + 应用令牌）匹配，不跨用户/角色/应用。
     history_scope_relaxed: bool = False
     patient_history_restricted: bool = True
+    # 五键聊天只对普通前台入口生效，问诊及专用功能令牌保持原协议。
+    chat_structured_response_enabled: bool = False
     chat_archive_enabled: bool = False
     chat_archive_queue_mb: int = Field(default=128, ge=1, le=4096)
     chat_archive_code_revision: str = Field(default="", max_length=64)
@@ -166,6 +168,11 @@ class Settings(BaseSettings):
     dry_run: bool = True
     orchestration_mode: Literal["agent", "legacy"] = "agent"
     agent_model: str = ""
+    # 角色模型留空时回退到 agent_model，工具范围始终由角色限定。
+    patient_agent_model: str = ""
+    clinician_agent_model: str = ""
+    student_agent_model: str = ""
+    operator_agent_model: str = ""
     agent_max_model_calls: int = Field(default=8, ge=2, le=20)
     agent_model_timeout_seconds: float = Field(default=30, gt=0, le=120)
     agent_tool_output_tokens: int = Field(default=3000, ge=512, le=8000)
@@ -356,6 +363,19 @@ class Settings(BaseSettings):
     # 医生专用账号；留空时沿用 webyun_login_phone / webyun_login_password。
     doctor_login_phone: str = ""
     doctor_login_password: SecretStr = SecretStr("")
+
+    # 医生按姓名核验患者的业务接口。
+    patient_lookup_url: str = "http://192.168.8.71:8080/webservice/api/getAllPatient"
+    patient_lookup_body: dict = Field(
+        default_factory=lambda: {
+            "serialnumber": "iReCog-000000000",
+            "type": 0,
+            "enable": 0,
+            "doctorId": 0,
+            "roleid": 1,
+        }
+    )
+    patient_lookup_timeout_seconds: float = Field(default=15, gt=0, le=120)
 
     @classmethod
     def settings_customise_sources(

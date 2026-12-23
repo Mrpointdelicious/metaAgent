@@ -38,6 +38,7 @@ from meta_agent.contracts import DomainError
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.flows.consultation_room.medical_record import (
     MEDICAL_INFO_URL,
+    ONLINE_CONSULTATION_RECORDS_URL,
     TEMPLATE_CONTENT_URL,
     USER_ROLE_URL,
     _extract_content,
@@ -55,16 +56,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# 历史就诊记录（Dify「获取问诊记录」节点）。
-ONLINE_CONSULTATION_RECORDS_URL = (
-    "http://192.168.8.71:8085/webyun/api/SysMedical/GetOnlineConsultationRecords"
-)
-
 # 触发初始评估的关键词（Dify「条件分支 2」：sys.query contains 初始评估）。
 INITIAL_ASSESSMENT_KEYWORD = "初始评估"
 
 # 前端事件封装（Dify「规划输出」/「代码执行 4」两个节点的同一逻辑）。
 _EVENT_NAME = "analysis_record"
+
+# 实时对话分析：无实际意义输入时 LLM 的约定输出标记（见 prompts.py）。
+_NO_MEANINGFUL_MARKER = "NO_MEANINGFUL_CONTENT"
+
+_FILLERS = frozenset(
+    ("嗯", "嗯嗯", "哦", "哦哦", "啊", "好的", "你的", "这个", "那个", "收到", "谢谢")
+)
 
 
 def parse_query_payload(query: str) -> dict[str, Any] | None:
@@ -114,6 +117,25 @@ def wrap_analysis_event(text: str) -> str:
     return json.dumps(event, ensure_ascii=False)
 
 
+def wrap_empty_analysis_event() -> str:
+    """无实际意义输入：输出空展示的 analysis_record 事件，不生成建议文本。"""
+    return json.dumps({"event": _EVENT_NAME, "display_text": "", "payload": {}}, ensure_ascii=False)
+
+
+def is_meaningless_dialogue(dialogue: str) -> bool:
+    """高置信度前置判定：对话原文是否为敷衍、语气词、碎片或纯标点。
+
+    只拦截明确无信息量的输入，避免误杀「右腿疼」「头晕」这类简短但有临床意义的表达；
+    更宽泛的语义判定交给 DIALOGUE_ANALYSIS_PROMPT 的 NO_MEANINGFUL_CONTENT 分支。
+    """
+    # 按完整内容判断，不按字数过滤“发绀”“38”等短语及数值。
+    speaker, separator, text = dialogue.replace("：", ":").partition(":")
+    if separator and speaker.strip().rstrip("0123456789") in {"患者", "医生", "病人"}:
+        dialogue = text
+    core = "".join(char for char in dialogue if char.isalnum())
+    return not core or core in _FILLERS
+
+
 async def _initial_assessment(ctx: RunContext, model: Any) -> str:
     """模式 A：四路取数 → LLM 生成初始评估 → 缓存 patient_context。"""
     if model is None:
@@ -135,6 +157,7 @@ async def _initial_assessment(ctx: RunContext, model: Any) -> str:
             },
         )
     else:
+
         async def _fetch(step: str, label: str, url: str, params: dict[str, str]) -> str:
             try:
                 resp = await _get(client, url, token=token, params=params, step=step, label=label)
@@ -160,9 +183,10 @@ async def _initial_assessment(ctx: RunContext, model: Any) -> str:
             user_id = parse_user_role(role_body)["UserId"]
         except ValueError:
             user_id = ""
-        template_body = await _fetch(
-            "analysis_template", "病历模板查询", TEMPLATE_CONTENT_URL, {"userId": user_id}
-        )
+        if user_id:
+            template_body = await _fetch(
+                "analysis_template", "病历模板查询", TEMPLATE_CONTENT_URL, {"userId": user_id}
+            )
         visit_body = await _fetch(
             "analysis_visit_records",
             "历史就诊记录查询",
@@ -191,14 +215,13 @@ async def _initial_assessment(ctx: RunContext, model: Any) -> str:
     return text
 
 
-async def _dialogue_analysis(ctx: RunContext, query: str, model: Any) -> str:
+async def _dialogue_analysis(ctx: RunContext, query: str, model: Any, patient_context: str) -> str:
     """模式 B：query 对话原文 + 缓存的初始评估 → 实时对话分析建议。"""
     if model is None:
         raise DomainError(
             "analysis_model_unavailable", "评估分析模型暂不可用。", outcome="unavailable"
         )
 
-    patient_context = ctx.memory.get_variable("patient_context") or ""
     await ctx.llm_budget.take()
     response = await invoke_traced_model(
         model,
@@ -213,8 +236,6 @@ async def _dialogue_analysis(ctx: RunContext, query: str, model: Any) -> str:
     if not text:
         raise DomainError("analysis_empty", "暂未生成有效分析内容。", outcome="unavailable")
 
-    ctx.record.metrics["analysis_mode"] = "dialogue"
-    ctx.record.metrics["analysis_context_available"] = bool(patient_context)
     return text
 
 
@@ -230,11 +251,39 @@ async def run_analysis(ctx: RunContext, query: str, model: Any) -> str:
     )
     if initial:
         text = await _initial_assessment(ctx, model)
-    else:
-        text = await _dialogue_analysis(ctx, extract_dialogue_text(query), model)
-        ctx.record.metrics["analysis_query_format"] = (
-            "json" if parse_query_payload(query) else "text"
+        return wrap_analysis_event(text)
+
+    payload = parse_query_payload(query)
+    message = str(payload.get("message") or "") if payload is not None else query
+    ctx.record.metrics["analysis_query_format"] = "json" if payload is not None else "text"
+    patient_context = ctx.memory.get_variable("patient_context") or ""
+    ctx.record.metrics["analysis_mode"] = "dialogue"
+    ctx.record.metrics["analysis_context_available"] = bool(patient_context)
+
+    # 第一道防线：明显无意义的输入直接返回空事件，不调用 LLM。
+    if is_meaningless_dialogue(message):
+        ctx.record.metrics["analysis_skipped"] = "meaningless_input"
+        capture(
+            "decision",
+            origin="rule",
+            decision_kind="analysis_skipped",
+            selected=["empty_event"],
+            rule_id="meaningless_input",
         )
+        return wrap_empty_analysis_event()
+
+    text = await _dialogue_analysis(ctx, extract_dialogue_text(query), model, patient_context)
+    # 第二道防线：LLM 判定无实质临床信息，按约定标记输出空事件。
+    if text == _NO_MEANINGFUL_MARKER:
+        ctx.record.metrics["analysis_skipped"] = "llm_no_meaningful_content"
+        capture(
+            "decision",
+            origin="model",
+            decision_kind="analysis_skipped",
+            selected=["empty_event"],
+            rule_id="llm_no_meaningful_content",
+        )
+        return wrap_empty_analysis_event()
     return wrap_analysis_event(text)
 
 

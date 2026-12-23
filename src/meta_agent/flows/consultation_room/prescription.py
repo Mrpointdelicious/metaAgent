@@ -7,7 +7,8 @@
   2. 不含「推荐处方」→ parse_prescription_selection
   封装 prescription_selection 事件，输出 result；
   3. 含「推荐处方」→ 登录取 token → 取对话记录（对话内容）→ 取病历信息 →
-     parse_disease_recommendation 提取 disease（覆盖会话变量 disease）→
+     按当前处方库校验候选词 → parse_disease_recommendation 提取 disease
+     （三来源均无明确病种时返回空，抛 disease_required 澄清）→
      GET
      GetPrescriptionListNew（keyword=disease）→
      parse_prescription_filter 过滤线下处方 →
@@ -16,11 +17,11 @@
      调详情接口封装 prescription_recommendation 事件，
      并把 prescription_ids / prescription_names
      / prescription_time_slots 覆盖到会话变量；
-  4. 无剩余处方时固定输出「未找到适配的处方或已全部推荐最匹配的处方…」。
+  4. 无剩余线下处方时：全部已推荐过 → 「该疾病相关的处方已全部推荐…」文案；
+     处方库该病种 0 条 → 按来源区分「患者疾病无处方」或「直接指定病种无处方」。
 """
 
 import asyncio
-import difflib
 import json
 import logging
 import random
@@ -31,6 +32,7 @@ from meta_agent.application.context import RunContext
 from meta_agent.archive.model import invoke_traced_model
 from meta_agent.archive.trace import capture
 from meta_agent.contracts import DomainError
+from meta_agent.observability.trace import CURRENT_RUN_ID
 from meta_agent.orchestration.capabilities import require_for_run
 
 from .client import ConsultationClient, fetch_details
@@ -52,10 +54,26 @@ PRESCRIPTION_DETAIL_URL = (
     "http://192.168.8.71:8085/webyun/api/SysPrescription/GetPrescriptionInfoById"
 )
 
-# 无剩余线下处方时的固定输出。
-_NO_PRESCRIPTION_RESULT = (
-    "[Answer:]未找到适配的处方或已全部推荐最匹配的处方，请在系统里新建相应处方或直接添加处方"
+# 无剩余线下处方时的固定输出（该病种处方已全部推荐过）。
+_NO_PRESCRIPTION_RESULT = "[Answer:]该疾病相关的处方已全部推荐，请选择您想下达的处方"
+# 三个来源都没有明确病种时的澄清文案（走 disease_required）。
+_NO_DISEASE_MESSAGE = "该患者没有疾病信息，无法推荐处方，请去患者信息页面确认"
+# 有疾病信息但当前处方库没有对应线下处方的两种文案。
+_NO_PRESCRIPTION_FOR_PATIENT = (
+    "[Answer:]患者的疾病信息为{disease}，但目前没有相对应的处方，请去处方页面搜索确认"
 )
+_NO_PRESCRIPTION_FOR_QUERY = "[Answer:]目前没有该疾病相对应的处方，请去处方页面搜索确认"
+# 病历 MedicalHistory 中这些占位值视为「没有疾病」。
+_EMPTY_MEDICAL_VALUES = frozenset(
+    {"", "无", "暂无", "无特殊", "否认", "不详", "未见异常", "null", "none", "n/a"}
+)
+
+
+def no_prescription_message(disease: str, source: str) -> str:
+    """按病种来源区分「有疾病无处方」与「直接按病种推荐但无处方」的回复。"""
+    if source == "query":
+        return _NO_PRESCRIPTION_FOR_QUERY
+    return _NO_PRESCRIPTION_FOR_PATIENT.format(disease=disease)
 
 
 # -------------------------------------------
@@ -222,33 +240,58 @@ def _extract_raw_disease(arg):
     patient = data.get("PatientDetails") if isinstance(data, dict) else None
     disease = patient.get("MedicalHistory", "") if isinstance(patient, dict) else ""
 
-    if isinstance(disease, str):
-        disease = disease.split("，")[0].split(",")[0].strip()
-
-    return disease or ""
-
-
-def _align_answer(answer, terms):
-    """把 DeepSeek 返回的病名对齐到词表里真实存在的病名（防止 AI 改字）。"""
-    a = _normalize(answer)
-    if not a or a in ("无", "无匹配", "无相关", "无合适", "无适合"):
+    if not isinstance(disease, str):
         return ""
+    disease = disease.split("，")[0].split(",")[0].strip()
+    if disease.lower() in _EMPTY_MEDICAL_VALUES:
+        return ""
+    return disease
 
-    for t in terms:  # 精确
-        if t == a:
-            return t
-    for t in terms:  # 子串
-        if t in a or a in t:
+
+def _find_indication_in_text(text, terms):
+    """在给定文本里查找明确出现的词表病种（长词优先，不做相近猜测）。"""
+    norm = _normalize(text)
+    if not norm:
+        return ""
+    for t in terms:
+        nt = _normalize(t)
+        if nt and nt in norm:
             return t
     return ""
 
 
-def _fallback_closest(text, terms):
-    """兜底：从词表里选与描述最相近的病名，保证必有输出。"""
-    q = _normalize(text)
-    if not q or not terms:
-        return ""
-    return max(terms, key=lambda t: difflib.SequenceMatcher(None, q, _normalize(t)).ratio())
+def _offline_prescriptions(arg: Any) -> list[dict]:
+    """统一解析候选词校验及处方推荐使用的线下处方。"""
+    try:
+        root = json.loads(arg) if isinstance(arg, str) else arg
+    except ValueError:
+        return []
+    if not isinstance(root, dict):
+        return []
+    body = root.get("body", root)
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return []
+    data = body.get("data") if isinstance(body, dict) else {}
+    items = data.get("offline_prescriptions", []) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and item.get("Type") == 1]
+
+
+def filter_available_indications(arg: Any, terms: list[str] | None = None) -> list[str]:
+    """从当前线下处方提取可用候选词。处方库无有效索引时仍可按原词表检索。"""
+    vocabulary = list(terms or PRESCRIPTION_INDICATIONS)
+    text = "\n".join(
+        item[key]
+        for item in _offline_prescriptions(arg)
+        for key in ("Name", "Indication", "Prescription")
+        if isinstance(item.get(key), str)
+    )
+    usable = [term for term in vocabulary if term in text]
+    return usable or vocabulary
 
 
 # 「重新推荐」意图词：命中这些词时，直接复用上次输出的疾病，不重新提取
@@ -261,44 +304,59 @@ def _is_re_recommend(text):
 
 
 def parse_disease_recommendation(
-    arg: Any, conversation: str, doctor_request: str, last_disease: str = "", answer: str = ""
+    arg: Any,
+    conversation: str,
+    doctor_request: str,
+    last_disease: str = "",
+    answer: str = "",
+    terms: list[str] | None = None,
+    last_source: str = "",
 ) -> dict[str, str]:
     """
     按优先级判断疾病：医生的要求 > 医患对话内容 > 病历 MedicalHistory，
-    最终适配到处方 Indication 标准病名。
+    最终适配到处方 Indication 标准病名；三个来源都没有明确病种时返回空，不再相近猜测。
     arg:            病历信息接口响应（HTTP 响应 JSON，内含 MedicalHistory）
     conversation:   医患对话内容（字符串，可为空）
     doctor_request: 医生的要求（字符串，可为空）
     last_disease:   上次输出的疾病（会话变量传入，可为空）；命中「重新推荐」意图时直接复用
+    terms:          本轮可用候选词（默认使用完整 Indication 词表）
+    last_source:    上次疾病的来源（query / conversation / medical），「重新推荐」时透传
     输出：
-      disease: 最相近的 Indication 标准病名
+      disease: 命中的 Indication 标准病名（或病历里的原始病名），无明确病种则为空
+      source:  病种来源 query / conversation / medical，空表示未识别
     """
+    vocabulary = list(terms) if terms else PRESCRIPTION_INDICATIONS
     doctor = (doctor_request or "").strip()
     conv = (conversation or "").strip()
 
     # 「重新推荐」：仅当有上次疾病时直接复用；否则回退到正常提取
     last = (last_disease or "").strip()
     if last and (_is_re_recommend(conv) or _is_re_recommend(doctor)):
-        return {"disease": last}
+        return {"disease": last, "source": last_source}
 
     raw = _extract_raw_disease(arg)
 
-    if not raw and not doctor and not conv:
-        return {"disease": ""}
+    # 1. 三个来源里明确出现的词表病种，按 医生要求 > 对话 > 病历 优先级取第一个。
+    # 先匹配当前有线下处方的可用候选（长词优先），再匹配完整词表——
+    # 这样「脑卒中后遗症」会优先落到有处方的「脑卒中」，
+    # 而「直接推荐运动功能障碍者的处方」这类明确 0 条病种仍能被识别出来。
+    for source, text in (("query", doctor), ("conversation", conv), ("medical", raw)):
+        for priority_terms in (vocabulary, PRESCRIPTION_INDICATIONS):
+            matched = _find_indication_in_text(text, priority_terms)
+            if matched:
+                return {"disease": matched, "source": source}
 
-    answer = answer or ""
-    if answer.startswith("__DEEPSEEK_ERROR__:"):
-        return {"disease": answer}
+    # 2. 模型从候选词里选出的标准病名（可处理同义表述），对齐不到则不算命中。
+    matched = _normalize(answer)
+    if matched in vocabulary and (doctor or conv or raw):
+        source = "medical" if raw else ("conversation" if conv else "query")
+        return {"disease": matched, "source": source}
 
-    # 先按模型答案对齐词表；对齐不上再按 Dify 原逻辑做一次「最相近」兜底，
-    # 保证只要三个来源里有一个非空就必有输出（否则会误触发澄清）。
-    matched = _align_answer(answer, PRESCRIPTION_INDICATIONS)
-    if not matched:
-        matched = next((t for t in PRESCRIPTION_INDICATIONS if t in (doctor or conv or raw)), "")
-    if not matched:
-        matched = _fallback_closest(raw or conv or doctor, PRESCRIPTION_INDICATIONS)
+    # 3. 病历里有病名但不在词表里：保留原始病名，交给处方查询与「有疾病无处方」文案。
+    if raw:
+        return {"disease": raw, "source": "medical"}
 
-    return {"disease": matched}
+    return {"disease": "", "source": ""}
 
 
 # -------------------------------------------
@@ -306,15 +364,6 @@ def parse_disease_recommendation(
 # 处方列表过滤（照搬 Dify 代码节点）
 # -------------------------------------------
 # -------------------------------- #
-
-
-def _empty() -> dict[str, Any]:
-    return {
-        "result": json.dumps({"data": []}, ensure_ascii=False),
-        "hospitals": json.dumps([], ensure_ascii=False),
-        "count": 0,
-        "start_index": 1,
-    }
 
 
 def _parse_last_ids(raw):
@@ -350,33 +399,12 @@ def parse_prescription_filter(arg: Any, last_ids: Any = "") -> dict[str, Any]:
     last_ids：上次已推荐处方的 Id 列表（JSON 数组或逗号分隔），按
     Id 精确匹配后从本轮候选里剔除，避免重复推荐。
     """
-    root = json.loads(arg) if isinstance(arg, str) else arg
-    if not isinstance(root, dict):
-        return _empty()
-
-    # 兼容完整响应（body 为嵌套字符串）与 body 层直接作为输入
-    body = root.get("body", root)
-    if isinstance(body, str):
-        try:
-            body = json.loads(body)
-        except Exception:
-            body = {}
-
-    data = body.get("data") if isinstance(body, dict) else {}
-    # 新结构：data 是对象，线下处方在 offline_prescriptions；旧结构 data 直接是列表
-    items = data.get("offline_prescriptions", []) if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        items = []
-
     excluded = _parse_last_ids(last_ids)
 
     out = []
     hospital_names = []
     seen = set()
-    for it in items:
-        if not isinstance(it, dict) or it.get("Type") != 1:
-            continue
-
+    for it in _offline_prescriptions(arg):
         # 重新推荐：按 Id 精确匹配，剔除上次已推荐过的处方
         pid = str(it.get("Id", "")).strip()
         if pid and pid in excluded:
@@ -830,9 +858,50 @@ def _build_recommend_prompt(
     return prompt
 
 
-async def extract_disease(ctx, model, medical_text, conversation, query, previous):
+async def _available_indications(client, token):
+    """按当前处方库校验候选词表：查不到任何线下处方的词不作为候选。"""
+    try:
+        resp = await _get(
+            client,
+            PRESCRIPTION_LIST_URL,
+            token=token,
+            params={"keyword": ""},
+            step="prescription_candidates",
+            label="处方候选词校验",
+        )
+    except DomainError as exc:
+        if exc.outcome != "unavailable":
+            raise
+        logger.warning(
+            "prescription candidates unavailable, using default indications",
+            extra={
+                "run_id": CURRENT_RUN_ID.get(),
+                "event_type": "prescription_candidates_unavailable",
+                "fields": {"code": exc.code},
+            },
+        )
+        return PRESCRIPTION_INDICATIONS
+    usable = filter_available_indications(resp.text)
+    logger.info(
+        "prescription candidates filtered",
+        extra={
+            "run_id": CURRENT_RUN_ID.get(),
+            "event_type": "prescription_candidates_filtered",
+            "fields": {
+                "total": len(PRESCRIPTION_INDICATIONS),
+                "available": len(usable),
+            },
+        },
+    )
+    return usable
+
+
+async def extract_disease(
+    ctx, model, medical_text, conversation, query, previous, candidates=None, previous_source=""
+):
     if previous and _is_re_recommend(query):
-        return {"disease": previous}
+        return {"disease": previous, "source": previous_source}
+    vocabulary = list(candidates) if candidates else PRESCRIPTION_INDICATIONS
     await ctx.llm_budget.take()
     prompt = (
         "根据明确的本轮要求、对话及病历，从候选中选择疾病检索词。"
@@ -842,20 +911,26 @@ async def extract_disease(ctx, model, medical_text, conversation, query, previou
                 "query": query,
                 "conversation": conversation,
                 "medical": _extract_raw_disease(medical_text),
-                "candidates": PRESCRIPTION_INDICATIONS,
+                "candidates": vocabulary,
             },
             ensure_ascii=False,
         )
     )
     response = await invoke_traced_model(model, "prescription.disease", prompt)
     result = parse_disease_recommendation(
-        medical_text, conversation, query, previous, answer=_extract_content(response)
+        medical_text,
+        conversation,
+        query,
+        previous,
+        answer=_extract_content(response),
+        terms=vocabulary,
+        last_source=previous_source,
     )
-    capture("transform", stage="prescription_disease", output=result["disease"])
+    capture(
+        "transform", stage="prescription_disease", output=result["disease"], source=result["source"]
+    )
     if not result["disease"]:
-        raise DomainError(
-            "disease_required", "请明确本次需要推荐的病种或评估目的。", outcome="clarification"
-        )
+        raise DomainError("disease_required", _NO_DISEASE_MESSAGE, outcome="clarification")
     return result
 
 
@@ -900,12 +975,24 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
             )
 
     # 使用已配置模型提取检索词，覆盖当前问诊私有变量。
+    # 先按当前处方库校验候选词，避免选出查不到任何线下处方的词（如「运动功能障碍者」）。
     last_disease = ctx.memory.get_variable("disease") or ""
+    last_source = ctx.memory.get_variable("disease_source") or ""
+    candidates = await _available_indications(client, token)
     disease_result = await extract_disease(
-        ctx, model, medical_text, conversation, query, last_disease
+        ctx,
+        model,
+        medical_text,
+        conversation,
+        query,
+        last_disease,
+        candidates=candidates,
+        previous_source=last_source,
     )
     disease = disease_result.get("disease", "")
+    source = disease_result.get("source", "")
     ctx.memory.set_variable("disease", disease)
+    ctx.memory.set_variable("disease_source", source)
 
     # 处方列表接口。
     list_resp = await _get(
@@ -928,15 +1015,26 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
 
     # 无剩余线下处方（result 不含 Id）→ 固定输出，不进推荐 LLM。
     if count <= 0:
+        raw_count = parse_prescription_filter(list_resp.text, "")["count"]
+        if raw_count > 0:
+            # 该关键词有线下处方，但本轮都已推荐过 → 返回「已全部推荐」文案。
+            reply = _NO_PRESCRIPTION_RESULT
+        else:
+            # 处方库里没有该病种对应的线下处方，按病种来源区分文案。
+            reply = no_prescription_message(disease, source)
         logger.info(
             "no available prescription, returning fixed result",
             extra={
                 "run_id": ctx.record.run_id,
                 "event_type": "prescription_no_available",
-                "fields": {"count": count},
+                "fields": {
+                    "count": count,
+                    "raw_count": raw_count,
+                    "source": source,
+                },
             },
         )
-        return _NO_PRESCRIPTION_RESULT
+        return reply
 
     date_time = current_time()["dateTime"]
 

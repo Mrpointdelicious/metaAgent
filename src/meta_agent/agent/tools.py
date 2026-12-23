@@ -28,6 +28,7 @@ from meta_agent.agent.schemas import (
     IReCogSessionArgs,
     IReCogTrendArgs,
     KnowledgeArgs,
+    PatientNameArgs,
     PatientPageArgs,
     ReportArgs,
     SceneArgs,
@@ -39,6 +40,7 @@ from meta_agent.agent.schemas import (
 from meta_agent.application.patient_context import (
     PATIENT_BASIC_KEY,
     patient_basic_allowed,
+    patient_salutation_allowed,
     remember_patient_basic,
 )
 from meta_agent.archive.http import accepted_evidence, backend_calls, collect_backend_calls
@@ -64,20 +66,32 @@ from meta_agent.domains.rehab import analysis_record_ref
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
+from meta_agent.medical_tools.adapters.platform.patient_search import verify_patient_name
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, memory_enabled
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.orchestration.capabilities import denial, require_for_run
+from meta_agent.orchestration.identity import can_read_patient
 
 logger = logging.getLogger(__name__)
 
 CURRENT_RUN: ContextVar = ContextVar("single_agent_run")
 
-BASIC_COMMAND_TOOLS = frozenset({"search_knowledge", "resolve_scene_instruction", "navigate_scene"})
+BASIC_COMMAND_TOOLS = frozenset(
+    {"search_knowledge", "resolve_scene_instruction", "navigate_scene", "search_patient_by_name"}
+)
 
 TOOL_SPECS = {
     "resolve_scene_instruction": (EmptyArgs, "预览本轮场景指令的匹配结果，不交付动作。"),
     "open_chat_history": (EmptyArgs, "打开当前用户已授权的聊天历史页面。"),
     "query_hospital_directory": (DirectoryArgs, "为运营人员查询可信机构目录。"),
+    "read_patient_habits": (
+        EmptyArgs,
+        "只读本人近期自述的生活习惯和目标。患者泛问习惯、喜好、爱好或目标时调用一次，下一次回答依据注入的自述，不查病历、不保存。",
+    ),
+    "search_patient_by_name": (
+        PatientNameArgs,
+        "医生核对本次获准就诊的患者姓名，不能据此切换目标或取得其他患者资料。",
+    ),
     "get_patient_profile": (
         EmptyArgs,
         "查询当前患者基本档案及自述既往史，不含就诊病历。通常已有小摘要，可按需刷新。",
@@ -183,7 +197,7 @@ TOOL_SPECS = {
         GoReportTrendArgs,
         "仅在用户要求图片时生成IReGo连续训练趋势报表，3至10次。",
     ),
-    "search_doctors": (EmptyArgs, "查询系统注入的当前空间在线医生，不联系医生。"),
+    "search_doctors": (EmptyArgs, "仅用于挂号、选医生、查在线医生名单。不用于按姓名查资料。"),
     "navigate_scene": (
         SceneArgs,
         "按用户本轮原话解析并执行当前空间的场景动作；身份和目录版本由系统注入。",
@@ -194,6 +208,15 @@ TOOL_SPECS = {
 
 
 def tool_allowed(ctx, name):
+    allowed = getattr(getattr(ctx, "profile", None), "tools", None)
+    if allowed is not None and name not in allowed:
+        return False
+    if name == "read_patient_habits" and (
+        getattr(ctx, "habits_requested", False)
+        or not memory_enabled(ctx, HEALTH_TOOL)
+        or ctx.health_memory_unavailable
+    ):
+        return False
     if name == MEMORY_TOOL_NAME and (not memory_enabled(ctx) or ctx.preference_unavailable):
         return False
     if name == HEALTH_TOOL and (
@@ -296,10 +319,14 @@ async def _read(ctx, name, args):
             raise DomainError(
                 "record_domain_mismatch", "记录引用属于另一类设备或测评。", outcome="unsupported"
             )
-    if not ctx.scope.has_patient:
+    if not can_read_patient(ctx.scope):
         raise DomainError("patient_required", "当前没有可信患者身份。", outcome="unavailable")
+    # 称呼只在普通患者本人档案预取或主动刷新时请求，模型没有该入参。
+    salutation = name == "get_patient_profile" and patient_salutation_allowed(ctx)
     payload = args
-    key = "agent:profile"
+    if name == "get_patient_profile":
+        payload = {"include_salutation": True} if salutation else {}
+    key = "agent:profile:salutation" if salutation else "agent:profile"
     # 显式刷新、过期快照和失效证据都需要回源。首次预取仍复用有效的工具缓存。
     refresh = (
         name == "get_patient_profile"
@@ -366,6 +393,27 @@ async def _read(ctx, name, args):
 
 
 async def _adapter(ctx, name, args, tid):
+    if name == "read_patient_habits":
+        # 工具结果只保留本轮读取意图，原话在下一次模型调用的私有上下文中短暂可见。
+        async with ctx.tool_slot():
+            ctx.habits_requested = True
+        return TaskResult(
+            task_id=tid, message="仅参考本轮注入的本人自述，未展示时请说明暂时无法确认。"
+        )
+    if name == "search_patient_by_name":
+        async with ctx.tool_slot():
+            found = await verify_patient_name(
+                ctx.backend.client,
+                ctx.settings,
+                args["name"],
+                ctx.scope.resource_grant.patient_phone.get_secret_value(),
+            )
+        return TaskResult(
+            task_id=tid,
+            status="succeeded" if found else "unavailable",
+            message="姓名与本次就诊一致。" if found else "无法核对本次就诊的患者姓名。",
+            outputs={"found": found},
+        )
     if name == "resolve_scene_instruction":
         return await SceneInstructionAdapter().execute(
             spec(ctx, name, tid, "scene.resolve", args), {"target": ctx.query}, ctx, dispatch=False
@@ -489,6 +537,8 @@ async def _invoke_tool(ctx, name, args):
         require_for_run(ctx, name, args)
         validated(args, tid)
         if name in {
+            "read_patient_habits",
+            "search_patient_by_name",
             "resolve_scene_instruction",
             "open_chat_history",
             "query_hospital_directory",

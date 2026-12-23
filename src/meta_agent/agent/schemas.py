@@ -18,6 +18,10 @@ class DirectoryArgs(StrictModel):
     name: str | None = Field(default=None, max_length=100)
 
 
+class PatientNameArgs(StrictModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
 class PatientPageArgs(StrictModel):
     page_number: int = Field(default=1, ge=1, le=100000)
     page_size: int = Field(default=5, ge=1, le=20)

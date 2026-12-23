@@ -305,7 +305,7 @@ def test_explicit_refresh_uses_filtered_profile_and_preserves_full_evidence():
 
             backend.overrides["get_patient_profile"] = profile
             model = activate(c, [tool_call("get_patient_profile"), AIMessage("已刷新")])
-            run = await c.application.execute(request("刷新我的档案", scope=SCOPE))
+            run = await c.application.execute(request("刷新我的档案", scope=bound_patient(SCOPE)))
             assert "年龄：51岁" in model.seen[0][0].content
             assert "年龄：52岁" in model.seen[1][0].content
             assert "林春华" not in str(model.seen)
@@ -319,7 +319,7 @@ def test_explicit_refresh_uses_filtered_profile_and_preserves_full_evidence():
             assert evidence.payload["data"]["profile"]["name"] == "林春华"
             assert evidence.payload["data"]["profile"]["age"] == 52
             model = activate(c, [AIMessage("已读取")])
-            await c.application.execute(request("我多大？", "refresh", scope=SCOPE))
+            await c.application.execute(request("我多大？", "refresh", scope=bound_patient(SCOPE)))
             assert "年龄：52岁" in model.seen[0][0].content
             assert "- 可用称呼：林女士" in model.seen[0][0].content
             assert "林春华" not in str(model.seen)
@@ -402,5 +402,47 @@ def test_profile_cache_and_long_term_recall_share_prompt_but_remain_distinct_in_
             )
             assert not payloads(trace, "tool.begin")
             assert [name for name, _ in backend.calls] == ["get_patient_profile"]
+
+    asyncio.run(check())
+
+
+def test_profile_name_comes_from_bound_patient_only_and_is_not_model_input():
+    async def check():
+        async with runtime() as (c, backend):
+
+            def profile(payload):
+                body = demo_response("get_patient_profile", payload)
+                if payload.get("include_salutation"):
+                    body["data"]["profile"].update(name="姚测", gender="男")
+                return body
+
+            backend.overrides["get_patient_profile"] = profile
+            model = activate(c, [tool_call("get_patient_profile"), AIMessage("您好。")])
+            run = await c.application.execute(request("我姓什么？", scope=bound_patient(SCOPE)))
+            assert all("姚先生" in step[0].content for step in model.seen)
+            assert "姚测" not in str(model.seen)
+            assert "姚测" not in str(run.context.memory.get_variable(PATIENT_BASIC_KEY))
+            assert len(backend.calls) == 2
+            assert all(payload.get("include_salutation") for _, payload in backend.calls)
+            other = bound_patient(SCOPE, actor_role="student")
+            model = activate(c, [AIMessage("您好。")])
+            await c.application.execute(request("您好", "no-name", scope=other))
+            assert "姚先生" not in str(model.seen)
+            activate(c, [AIMessage("您好。")])
+            await c.application.execute(
+                request("你好", "as-other", scope=other, conversation="new")
+            )
+            assert "include_salutation" not in backend.calls[-1][1]
+
+            c.application.settings.patient_identity_require_token = False
+            unsigned = replace(
+                SCOPE, identity_context_token="", allow_unsigned_patient_identity=True
+            )
+            model = activate(c, [AIMessage("您好。")])
+            await c.application.execute(
+                request("你好", "as-self", scope=unsigned, conversation="signed-by-service")
+            )
+            assert "姚先生" in model.seen[0][0].content
+            assert "姚测" not in str(model.seen)
 
     asyncio.run(check())

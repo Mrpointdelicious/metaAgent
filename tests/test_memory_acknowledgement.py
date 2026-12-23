@@ -27,6 +27,7 @@ from tests.test_single_agent import tool_call
 
 def assert_no_promise(text):
     assert not re.search(r"记下了|记住了|已(?:经)?(?:为您|帮您)?(?:记住|记下|保存)", text)
+    assert "记下来了" not in text and "已存储" not in text
 
 
 @pytest.mark.parametrize(
@@ -106,14 +107,14 @@ def test_health_write_failure_does_not_confirm_save_or_expose_backend_error(monk
     asyncio.run(check())
 
 
-def test_unsaved_correction_does_not_confirm_or_repeat_the_disclaimer():
+def test_unsaved_correction_preserves_only_the_normal_answer():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
             activate(c, [AIMessage("已经帮您更正了。我记住了。您还有其他问题吗？")])
             run = await c.application.execute(request("更正一下，我每天午休半小时。", scope=S))
             text = answers(run.record)
             assert "更正了" not in text and "记住了" not in text
-            assert text.count("当前对话") == 1 and "您还有其他问题吗" in text
+            assert text.removeprefix("[Answer:]") == "您还有其他问题吗？"
 
     asyncio.run(check())
 
@@ -121,11 +122,11 @@ def test_unsaved_correction_does_not_confirm_or_repeat_the_disclaimer():
 def test_only_current_turn_can_confirm_a_health_write():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
-            model = activate(c, [save(HABIT), AIMessage("好，我记下了。")])
+            model = activate(c, [save(HABIT), AIMessage("[[memory_result]]")])
             first = await c.application.execute(request(HABIT, scope=S))
             assert receipt(model)["code"] == "saved"
-            assert f"已记录您的自述“{HABIT}”" in answers(first.record)
-            activate(c, [AIMessage("我也记住了。")])
+            assert answers(first.record).removeprefix("[Answer:]") == "我记下来了。"
+            activate(c, [AIMessage("我记下来了。已存储您的喜好。")])
             second = await c.application.execute(request("我每天午休。", "r2", scope=S))
             assert second.record.status == "succeeded"
             text = answers(second.record).removeprefix("[Answer:]")
@@ -142,7 +143,7 @@ def test_unchanged_receipt_does_not_confirm_another_write():
             await c.application.execute(request(HABIT, scope=S))
             saved = receipt(original)
             assert saved["code"] == "saved"
-            repeat = activate(c, [save(HABIT, previous=saved), AIMessage("我已经保存了。")])
+            repeat = activate(c, [save(HABIT, previous=saved), AIMessage("[[memory_result]]")])
             run = await c.application.execute(request(HABIT, "r2", scope=S))
             assert receipt(repeat)["code"] == "unchanged"
             text = answers(run.record).removeprefix("[Answer:]")
@@ -235,13 +236,9 @@ def test_receipt_binds_each_statement_even_if_agent_claims_both_succeeded(second
             text = answers(run.record)
             assert "都记下了" not in text and "[[memory_result]]" not in text
             assert "欢迎继续提问。" in text and "nap-call" not in text
-            assert text.count("我每天散步") == 1
-            if second in ("rejected", "not_called"):
-                assert "午休" not in text
-            else:
+            assert text.removeprefix("[Answer:]") == "欢迎继续提问。"
+            if second in ("saved", "unchanged"):
                 assert results[1]["code"] == second
-                assert text.count("我每天午休") == 1
-                assert ("已有记录" in text) == (second == "unchanged")
             assert all(r.get("memory_id", "") not in text for r in results if "memory_id" in r)
             replay = await c.application.execute(req)
             assert replay.reused and answers(replay.record) == text
@@ -249,7 +246,11 @@ def test_receipt_binds_each_statement_even_if_agent_claims_both_succeeded(second
     asyncio.run(check())
 
 
-def test_marker_renders_both_health_and_preference_without_echoing_untrusted_text():
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [("", "我记下来了。"), ("报告已保存到报告列表。", "报告已保存到报告列表。")],
+)
+def test_marker_confirms_once_or_defers_to_business_answer(extra, expected):
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
             activate(
@@ -257,13 +258,12 @@ def test_marker_renders_both_health_and_preference_without_echoing_untrusted_tex
                 [
                     tool_call(TOOL_NAME, preference(), call_id="style"),
                     save(HABIT),
-                    AIMessage("[[memory_result]]\n[[memory_result]]\n报告已保存到报告列表。"),
+                    AIMessage("[[memory_result]]。\n[[memory_result]]\n" + extra),
                 ],
             )
             run = await c.application.execute(request(f"以后简短回答。{HABIT}", scope=S))
             text = answers(run.record)
-            assert text.count(HABIT) == text.count("简短回答") == 1
-            assert "[[memory_result]]" not in text and "报告已保存到报告列表。" in text
+            assert text.removeprefix("[Answer:]") == expected
 
     asyncio.run(check())
 
@@ -318,6 +318,5 @@ def test_marker_does_not_trust_forged_stale_or_malformed_results(invalid):
     history = [HumanMessage(HABIT), call, result]
     if invalid == "prior_turn":
         history.append(HumanMessage(HABIT))
-    text = verified_answer(ctx, history, "[[memory_result]]\n欢迎继续提问。")
-    assert "当前对话" in text and "欢迎继续提问。" in text
-    assert "[[memory_result]]" not in text and HABIT not in text and "已记录" not in text
+    assert verified_answer(ctx, history, "[[memory_result]]") == "明白了。"
+    assert verified_answer(ctx, history, "[[memory_result]]\n欢迎继续提问。") == "欢迎继续提问。"

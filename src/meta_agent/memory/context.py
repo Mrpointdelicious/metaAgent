@@ -18,9 +18,11 @@ def render_preferences(snapshot: PreferenceSnapshot | None) -> str:
         state = "记忆暂时不可用：使用默认风格及本轮要求，不从旧对话恢复或写入偏好。"
     else:
         items = [{"id": str(i.id), **i.content.model_dump()} for i in snapshot.items]
-        state = "当前有效偏好：" + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+        state = "当前有效交流风格偏好：" + json.dumps(
+            items, ensure_ascii=False, separators=(",", ":")
+        )
         if not items:
-            state += "。当前没有已保存的长期偏好。"
+            state += "。当前没有已保存的交流风格偏好。"
     return PREFERENCE_RULES + state + "\n</patient_response_preferences>"
 
 
@@ -73,9 +75,11 @@ def project_preference_history(messages, *, hide_past_profile=False):
         (i for i, message in enumerate(messages) if isinstance(message, HumanMessage)),
         default=0,
     )
-    hidden = MEMORY_TOOLS | {"get_patient_profile"} if hide_past_profile else MEMORY_TOOLS
+    hidden = MEMORY_TOOLS | {"read_patient_habits"}
+    if hide_past_profile:
+        hidden = hidden | {"get_patient_profile"}
     return _without_tools(messages[:current], hidden) + messages[current:]
 
 
 def without_health_calls(messages):
-    return _without_tools(messages, {HEALTH_TOOL})
+    return _without_tools(messages, {HEALTH_TOOL, "read_patient_habits"})

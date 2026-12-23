@@ -149,21 +149,29 @@ class HealthMemoryService:
         try:
             session = self._session(ctx)
             session.visible.clear()
-            if not recall_allowed(ctx.query):
+            # 由 Agent 判断无主题的回问。只在本地查本人习惯和目标，不把泛问发给向量服务。
+            habits = getattr(ctx, "habits_requested", False)
+            if not habits and not recall_allowed(ctx.query):
                 return ""
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
-                topics = topics_for(ctx.query)
-                structured = await self.repository.relevant(session.scope, topics) if topics else []
-                try:
-                    # P2 不得耗尽 P1 的剩余预算。
-                    async with asyncio.timeout(
-                        min(budget / 2, ctx.settings.patient_embedding_timeout_seconds)
-                    ):
-                        semantic = await self._semantic(ctx, session)
-                except Exception:
-                    logger.warning("patient semantic recall unavailable")
+                if habits:
+                    structured = await self.repository.habits(session.scope)
                     semantic = []
+                else:
+                    topics = topics_for(ctx.query)
+                    structured = (
+                        await self.repository.relevant(session.scope, topics) if topics else []
+                    )
+                    try:
+                        # P2 不得耗尽 P1 的剩余预算。
+                        async with asyncio.timeout(
+                            min(budget / 2, ctx.settings.patient_embedding_timeout_seconds)
+                        ):
+                            semantic = await self._semantic(ctx, session)
+                    except Exception:
+                        logger.warning("patient semantic recall unavailable")
+                        semantic = []
                 if _scope(ctx) != session.scope:
                     raise PreferenceError("memory_owner_mismatch")
                 rows = _rank(structured, semantic)

@@ -504,35 +504,58 @@ class _FakeEmitter:
         self.events.append((event, payload))
 
 
-def test_analysis_prompt_keeps_clinical_boundaries():
-    from meta_agent.flows.consultation_room.analysis import _build_prompt
+def test_patient_info_prompt_keeps_clinical_boundaries():
+    from meta_agent.flows.consultation_room.patient_info import _build_prompt
 
-    prompt = _build_prompt("脑卒中恢复期", "患者诉行走不稳", "分析一下最近的变化")
+    prompt = _build_prompt(
+        {"medicalHistory": "脑卒中恢复期"},
+        {"age": 60},
+        [{"summary": "患者诉行走不稳"}],
+        "查看问诊记录",
+    )
     assert "脑卒中恢复期" in prompt
     assert "患者诉行走不稳" in prompt
     assert "不给出诊断结论" in prompt
 
 
-def test_analysis_subtask_emits_draft(monkeypatch):
+def test_patient_info_subtask_reads_only_bound_patient(monkeypatch):
+    import meta_agent.flows.consultation_room.patient_info as patient_info
     import meta_agent.flows.consultation_room.subtasks as subtasks
+    from tests.test_consultation_sessions import clinical_scope
 
-    async def fake_run_analysis(ctx, query, model):
-        return "评估分析（草稿·待医生确认）"
+    async def login(client, settings):
+        return "synthetic-token"
 
-    monkeypatch.setattr(subtasks, "run_analysis", fake_run_analysis)
+    async def get(client, url, *, token, params, step, label):
+        if url == patient_info.TEMPLATE_CONTENT_URL:
+            assert params == {"userId": "9"}
+            data = {"age": 60}
+        else:
+            assert params == {"Phone": "13000000002"}
+            data = {
+                patient_info.MEDICAL_INFO_URL: {"complaint": "合成主诉"},
+                patient_info.USER_ROLE_URL: {"UserId": "9"},
+                patient_info.ONLINE_CONSULTATION_RECORDS_URL: [{"summary": "合成就诊"}],
+            }[url]
+        return SimpleNamespace(text=json.dumps({"data": data}))
+
+    monkeypatch.setattr(patient_info, "_login", login)
+    monkeypatch.setattr(patient_info, "_get", get)
     emitter = _FakeEmitter()
-    ctx = SimpleNamespace(
-        query="分析一下",
-        record=SimpleNamespace(run_id="run_analysis", metrics={}, goal_statuses={}),
-        emitter=emitter,
-    )
-    application = SimpleNamespace(agent_runtime=SimpleNamespace(model=object()))
+    ctx = _task_flow_ctx("查看问诊记录")
+    ctx.scope = clinical_scope("clinical.analysis")
+    ctx.business_inputs = ctx.scope.resource_grant.lookup_inputs()
+    ctx.emitter = emitter
+    model = _FakeModel("患者信息查询结果")
+    application = SimpleNamespace(agent_runtime=SimpleNamespace(model=model))
 
-    asyncio.run(subtasks._analysis(ctx, "评估分析", "", application))
+    asyncio.run(subtasks.route(ctx, "患者信息查询", "", application))
 
+    assert all(item in model.prompt for item in ("合成主诉", "60", "合成就诊"))
     assert emitter.events[0][0] == "answer_part"
-    assert "草稿" in emitter.events[0][1]["text"]
-    assert ctx.record.goal_statuses["consultation_room:评估分析"] == "succeeded"
+    assert emitter.events[0][1]["text"] == "患者信息查询结果"
+    assert ctx.record.goal_statuses["consultation_room:患者信息查询"] == "succeeded"
+    assert ctx.record.metrics["patient_info_queried"]
 
 
 def test_summary_subtask_emits_draft_without_writing_clinical_data():

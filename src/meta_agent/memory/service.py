@@ -137,6 +137,7 @@ class PatientMemoryService:
         )
 
     async def model_context(self, ctx):
+        ctx.preference_snapshot = None
         if not memory_enabled(ctx):
             ctx.preference_owner = None
             return ""
@@ -151,6 +152,7 @@ class PatientMemoryService:
             if ctx.preference_owner is not None and ctx.preference_owner != owner:
                 raise PreferenceError("memory_owner_mismatch")
             ctx.preference_owner = owner
+            ctx.preference_snapshot = snapshot
             return render_preferences(snapshot)
         except Exception:
             ctx.preference_unavailable = True

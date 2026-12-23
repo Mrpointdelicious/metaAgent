@@ -2,12 +2,12 @@
 创建日期：2026-10-10
 文件功能：pos 包含连续「问诊房间」时的独立问诊流程。
 
-进入后先用一个 LLM 任务分类器把本轮话术归入 9 个任务类别，
+进入后先用一个 LLM 任务分类器把本轮话术归入 10 个任务类别，
 再用 classifier.parse_classification 稳健解析出 category / reason，最后按 category
 路由到 subtasks 里的对应子流程。分类结果不直接下发，只用于选择子流程。
 
 基础问答/指令使用受限 Agent；临床分支执行原有业务适配器。
-结束问诊返回前端确认事件；评估分析尚未启用，明确返回 unsupported。
+结束问诊返回前端确认事件；患者信息查询读取并整理病历与就诊记录，不解读、不下诊断结论。
 """
 
 from __future__ import annotations

@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 
 import httpx
@@ -20,6 +21,7 @@ from meta_agent.contracts import DomainError
 from meta_agent.domains.routing import route_from_inputs
 from meta_agent.flows.consultation_room.client import ConsultationClient
 from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.orchestration.resources import ResourceGrant
 from tests.helpers.runtime import answers, runtime
 from tests.helpers.settings import AppTestSettings
 from tests.test_single_agent import ScriptedModel
@@ -47,6 +49,29 @@ def activate(container, messages):
 
 def category(name="基础问答"):
     return json.dumps({"category": name, "reason": "合成分类"}, ensure_ascii=False)
+
+
+def clinical_scope(*capabilities):
+    grant = ResourceGrant(
+        tenant_id="tenant",
+        user="doctor",
+        role="clinician",
+        client_id="primary",
+        consultation_id="test-visit",
+        patient_ref="test-patient",
+        patient_phone="13000000002",
+        requester_phone="13000000001",
+        capabilities=capabilities,
+        expires_at=int(time.time()) + 300,
+    )
+    return TrustedScope(
+        "tenant",
+        "doctor",
+        role="clinician",
+        agent_kind="consultation_room",
+        consultation_id=grant.consultation_id,
+        resource_grant=grant,
+    )
 
 
 def request(query, pos="大厅", cid="", *, rid=None, scope=None, **inputs):
@@ -311,7 +336,7 @@ def test_clinical_http_shares_tool_budget_and_cancellation():
     "task_category,model_outputs,event_name",
     [
         ("病历填写", ["姓名：合成患者\n主诉：合成主诉"], "medical_record_fill"),
-        ("邀请医生", ["推荐合成医生。"], "doctor_recommendation"),
+        ("邀请医生", ["邀请医生", "推荐合成医生。"], "doctor_recommendation"),
         ("医嘱填写", ["主诉：合成主诉\n诊断：合成诊断\n处理：合成建议"], "medical_advice_fill"),
         (
             "处方配置",
@@ -337,6 +362,7 @@ def test_real_clinical_handlers_emit_frontend_events_with_synthetic_http(
         from meta_agent.flows.consultation_room import invite_doctor as invite
         from meta_agent.flows.consultation_room import medical_record as mr
         from meta_agent.flows.consultation_room import prescription as prescription
+        from meta_agent.orchestration.capabilities import CLINICAL_TASKS
 
         async with runtime(max_tool_calls=15) as (container, backend):
             activate(container, [category(task_category), *model_outputs])
@@ -386,6 +412,7 @@ def test_real_clinical_handlers_emit_frontend_events_with_synthetic_http(
                     request(
                         "本轮请求",
                         "问诊房间",
+                        scope=clinical_scope(CLINICAL_TASKS[task_category]),
                         patientphone="13000000002",
                         requesterphone="13000000001",
                     )
@@ -402,6 +429,46 @@ def test_real_clinical_handlers_emit_frontend_events_with_synthetic_http(
                 assert run.context.memory.get_variable("prescription_ids") == [71]
             if task_category == "量表测评":
                 assert run.context.memory.get_variable("scale_ids") == [72]
+
+    asyncio.run(check())
+
+
+def test_doctor_selection_only_accepts_candidates_from_this_consultation():
+    from meta_agent.flows.consultation_room.invite_doctor import run_invite_doctor
+    from tests.helpers.integration import context
+
+    async def check():
+        async with runtime() as (container, _):
+            ctx = context(container, "选第二个", scope=clinical_scope("clinical.invite"))
+            ctx.memory.set_variable("doctor_ids", [9, 11])
+            ctx.memory.set_variable("doctor_names", ["医生甲", "医生乙"])
+            model = activate(container, ["选择邀请[11]", "选择邀请[999]", "选择邀请全部[9]"])
+            event = json.loads(await run_invite_doctor(ctx, model))
+            assert event["event"] == "doctor_selection"
+            assert event["payload"]["selected_doctor_ids"] == [11]
+            for _invalid in ("未推荐的医生", "全选遗漏医生"):
+                with pytest.raises(DomainError) as exc:
+                    await run_invite_doctor(ctx, model)
+                assert exc.value.code == "doctor_selection_not_recommended"
+
+    asyncio.run(check())
+
+
+def test_realtime_analysis_empty_event_and_short_symptom():
+    from meta_agent.flows.ai_realtime_analysis import run_analysis
+    from tests.helpers.integration import context
+
+    async def check():
+        async with runtime() as (container, _):
+            ctx = context(container, scope=clinical_scope("clinical.analysis"))
+            model = activate(container, ["NO_MEANINGFUL_CONTENT", "合成分析"])
+            filler = json.dumps({"from": "医生1", "message": "嗯。"})
+            expected = {"event": "analysis_record", "display_text": "", "payload": {}}
+            assert json.loads(await run_analysis(ctx, filler, model)) == expected
+            assert not model.seen
+            assert json.loads(await run_analysis(ctx, "闲聊", model)) == expected
+            result = json.loads(await run_analysis(ctx, "发绀", model))
+            assert "合成分析" in result["display_text"]
 
     asyncio.run(check())
 

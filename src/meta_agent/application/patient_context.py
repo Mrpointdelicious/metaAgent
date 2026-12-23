@@ -45,6 +45,23 @@ def patient_basic_allowed(ctx: RunContext) -> bool:
     )
 
 
+def patient_salutation_allowed(ctx: RunContext) -> bool:
+    """姓名仅用于当前获准的本人档案。已缓存的档案仍按本轮身份判断。"""
+    scope = ctx.scope
+    return (
+        patient_basic_allowed(ctx)
+        and scope.patient_entry
+        and (
+            scope.verified_patient_self
+            or (
+                not scope.identity_context_token
+                and scope.allow_unsigned_patient_identity
+                and not ctx.settings.patient_identity_require_token
+            )
+        )
+    )
+
+
 async def _restore(ctx: RunContext, current: float) -> PatientBasic | None:
     state = ctx.memory.get_variable(PATIENT_BASIC_KEY)
     if not isinstance(state, dict) or state.get("scope_hash") != ctx.scope.scope_hash:
@@ -55,6 +72,9 @@ async def _restore(ctx: RunContext, current: float) -> PatientBasic | None:
     if not cached.can_retry(now=current):
         if cached.fetched_at > 0 and cached.retry_at - cached.fetched_at <= NEGATIVE_RETRY_SECONDS:
             return cached
+        return None
+    if patient_salutation_allowed(ctx) and not state.get("salutation_requested"):
+        # 旧档案接口从未返回姓名。升级后首次读取需回源一次。
         return None
     if not cached.evidence_id or not cached.is_fresh(
         now=current, ttl_seconds=ctx.settings.patient_basic_ttl_seconds
@@ -67,7 +87,11 @@ async def _restore(ctx: RunContext, current: float) -> PatientBasic | None:
     basic = from_profile_tool(evidence.payload)
     if basic.status != "loaded" or (basic.patient_ref and basic.patient_ref != cached.patient_ref):
         return None
-    return replace(cached, facts=basic.facts, salutation=basic.salutation)
+    return replace(
+        cached,
+        facts=basic.facts,
+        salutation=basic.salutation if patient_salutation_allowed(ctx) else "",
+    )
 
 
 async def ensure_patient_basic(
@@ -137,6 +161,7 @@ def remember_patient_basic(
     stamped = replace(
         basic,
         patient_ref=ctx.scope.patient_ref,
+        salutation=basic.salutation if patient_salutation_allowed(ctx) else "",
         fetched_at=current,
         retry_at=current + NEGATIVE_RETRY_SECONDS if basic.status == "unavailable" else 0.0,
     )
@@ -144,6 +169,8 @@ def remember_patient_basic(
         state = stamped.to_state()
         state.pop("facts")
         state["scope_hash"] = ctx.scope.scope_hash
+        if patient_salutation_allowed(ctx):
+            state["salutation_requested"] = True
         ctx.memory.set_variable(PATIENT_BASIC_KEY, state)
     ctx.patient_basic = stamped
     _record(ctx, stamped.status, stamped, current)

@@ -287,7 +287,7 @@ def from_profile_tool(
 
 
 def _profile_salutation(profile: Mapping[str, Any], sex: str) -> str:
-    """仅取档案明确提供的姓氏或中文姓名，不使用登录名或昵称。"""
+    """仅取档案明确提供的姓氏、中文姓名或拉丁字母缩写，不使用登录名或昵称。"""
     if not sex:
         return ""
     for key in ("sex", "gender", "patient_sex"):
@@ -300,6 +300,19 @@ def _profile_salutation(profile: Mapping[str, Any], sex: str) -> str:
     if not isinstance(value, str):
         return ""
     value = value.strip()
+    suffix = "先生" if sex == "男" else "女士"
+    if value.isascii() and value.isalpha():
+        # 仅接受姓名栏的短缩写。登录名、昵称、数字和占位值均不可作为姓氏。
+        if value.casefold() in {"na", "null", "none", "test", "user", "xx", "xxx"}:
+            return ""
+        if surname:
+            if len(value) != 1 or (
+                name and not str(name).strip().casefold().startswith(value.casefold())
+            ):
+                return ""
+        elif not 2 <= len(value) <= 3:
+            return ""
+        return value[0].upper() + suffix
     if not 1 <= len(value) <= 4 or not all(
         unicodedata.name(c, "").startswith("CJK UNIFIED IDEOGRAPH-") for c in value
     ):
@@ -314,7 +327,7 @@ def _profile_salutation(profile: Mapping[str, Any], sex: str) -> str:
         if len(value) <= size:
             return ""
         value = value[:size]
-    return value + ("先生" if sex == "男" else "女士")
+    return value + suffix
 
 
 def _facts_from_mapping(

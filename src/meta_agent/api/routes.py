@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from meta_agent.adapters.chat_content import history_save_failure
 from meta_agent.adapters.dify import DifyEventAdapter
 from meta_agent.api.schemas import (
     ChatRequest,
@@ -34,7 +35,7 @@ from meta_agent.domains.routing import (
     route_from_inputs,
 )
 from meta_agent.events.dify import DifyEventAdapter as SettledDifyAdapter
-from meta_agent.events.dify import history_text, settled_events
+from meta_agent.events.dify import dispatched_action_ids, history_text, settled_events
 from meta_agent.events.stream import NativeEventAdapter
 from meta_agent.orchestration.capabilities import bind_access_scope
 from meta_agent.orchestration.identity import trusted_scope_from_inputs
@@ -43,9 +44,29 @@ from meta_agent.orchestration.resources import verify_resource
 router = APIRouter()
 
 
+def _access_inputs(payload: RunAccessRequest, request: Request) -> dict[str, Any]:
+    inputs = dict(payload.inputs)
+    client = request.state.client
+    settings = request.app.state.container.settings
+    # 兼容现场的免签前端。服务端固定租户和数据范围，角色只认入口 identity。
+    # 带凭证、后台和专用临床接入沿用各自的校验流程。
+    if (
+        client.name in {"primary", "secondary"}
+        and not settings.patient_identity_require_token
+        and not inputs.get("identity_context_token")
+        and not inputs.get("resource_context_token")
+    ):
+        supplied = inputs.pop("role", None)
+        if supplied not in (None, "", "patient") and not inputs.get("identity"):
+            raise HTTPException(422, "请使用入口身份字段确认角色。")
+        for key in ("tenant_id", "tenantId", "data_scope", "current_business_id"):
+            inputs.pop(key, None)
+    return inputs
+
+
 async def scope_for(payload: RunAccessRequest, request: Request):
     try:
-        inputs = dict(payload.inputs)
+        inputs = _access_inputs(payload, request)
         client = request.state.client
         settings = request.app.state.container.settings
         # 与合并前 main 口径一致：不强制 role/identity，由 trusted_scope_from_inputs
@@ -141,7 +162,7 @@ def snapshot(record: RunRecord, reused: bool = True) -> dict[str, Any]:
     }
 
 
-async def start_chat(payload: NativeChatRequest, request: Request):
+async def start_chat(payload: NativeChatRequest, request: Request, *, structured: bool = False):
     container = request.app.state.container
     if len(payload.query) > container.settings.max_query_length:
         raise HTTPException(422, "query 超过本轮长度限制")
@@ -157,12 +178,18 @@ async def start_chat(payload: NativeChatRequest, request: Request):
                 scope,
                 conversation,
                 payload.request_id,
-                raw_inputs=dict(payload.inputs),
+                raw_inputs=_access_inputs(payload, request),
                 client=getattr(getattr(request, "state", None), "client", None),
                 protocol="dify" if isinstance(payload, DifyChatRequest) else "native",
                 observer=observer,
                 response_mode=payload.response_mode if observer else "none",
-                response_format="legacy" if isinstance(payload, DifyChatRequest) else "native",
+                response_format=(
+                    "structured"
+                    if structured
+                    else "legacy"
+                    if isinstance(payload, DifyChatRequest)
+                    else "native"
+                ),
             )
         )
     except DomainError as exc:
@@ -225,18 +252,33 @@ async def chat(payload: ChatRequest, request: Request):
 @router.post("/v1/chat-messages", dependencies=[Depends(require_service_identity)])
 @router.post("/compat/dify/v1/chat-messages", dependencies=[Depends(require_service_identity)])
 async def dify_chat(payload: DifyChatRequest, request: Request):
-    run, scope = await start_chat(payload, request)
-    adapter = SettledDifyAdapter()
+    settings = request.app.state.container.settings
+    # 只有 primary / secondary 且不在诊室内时切新输出；5 个 app 级独立令牌
+    # 与问诊房间内链路一律沿用旧格式，不受总闸影响。
+    client = request.state.client
+    structured = (
+        settings.chat_structured_response_enabled
+        and client.name in {"primary", "secondary"}
+        and client.flow not in CLINICAL_BRANCHES
+        and not is_consultation_position(payload.inputs.get("pos", ""))
+    )
+    headers = _format_headers(structured)
+    run, scope = await start_chat(payload, request, structured=structured)
+    adapter = SettledDifyAdapter(
+        structured=structured, views=run.emitter.answer_views, settings=settings
+    )
     if run.reused:
         return JSONResponse(
             adapter.message(run.record, reused=True),
+            headers=headers,
             status_code=202 if run.record.confirmed_status == "running" else 200,
         )
     if payload.response_mode == "streaming":
         return StreamingResponse(
-            stream_dify(run, request),
+            stream_dify(run, request, structured=structured),
             media_type="text/event-stream",
             headers={
+                **headers,
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
                 "X-Run-ID": run.record.run_id,
@@ -253,15 +295,27 @@ async def dify_chat(payload: DifyChatRequest, request: Request):
         raise
     body = adapter.message(run.record)
     commands = [e.payload["command_code"] for e in run.record.events if e.type == "action_ready"]
-    if commands and not run.record.interruption:
+    if (
+        commands
+        and not structured
+        and not run.record.interruption
+        and not history_save_failure(run.record)
+    ):
         body["answer"] = "".join(commands) + body["answer"]
     if run.emitter.trace:
         frame_origin(request, *settled_events(run.record)[0].values())
-    return JSONResponse(body)
+    return JSONResponse(body, headers=headers)
 
 
-async def stream_dify(run: ApplicationRun, request: Request):
-    adapter = DifyEventAdapter(run.record)
+def _format_headers(structured: bool) -> dict[str, str]:
+    return {"X-Chat-Response-Format": "structured"} if structured else {}
+
+
+async def stream_dify(run: ApplicationRun, request: Request, *, structured: bool = False):
+    settings = request.app.state.container.settings
+    adapter = DifyEventAdapter(
+        run.record, structured=structured, views=run.emitter.answer_views, settings=settings
+    )
     application = request.app.state.container.application
     incremental = (
         bool(application.agent_runtime) or run.record.metrics.get("branch") == "consultation_room"
@@ -294,24 +348,37 @@ async def stream_dify(run: ApplicationRun, request: Request):
             if incremental:
                 frame = adapter.encode(event)
                 if frame:
-                    frame_origin(request, event)
+                    if structured and event.type == "completed":
+                        frame_origin(request, event, *settled_events(run.record)[0].values())
+                    else:
+                        frame_origin(request, event)
                     yield frame
-                await run.emitter.mark_dispatched(event)
+                    await run.emitter.mark_dispatched(
+                        event, dispatched_action_ids=adapter.dispatched_action_ids
+                    )
         if not incremental:
-            settled = SettledDifyAdapter()
-            for frame in settled.frames(run.record):
-                if run.emitter.trace and frame["event"] == "message":
+            settled = SettledDifyAdapter(
+                structured=structured, views=run.emitter.answer_views, settings=settings
+            )
+            for frame in settled.iter_frames(run.record):
+                if run.emitter.trace:
                     frame_origin(request, *settled_events(run.record)[0].values())
                 yield settled.encode(frame)
+                if structured:
+                    await run.emitter.mark_dispatched(
+                        dispatched_action_ids=dispatched_action_ids(frame)
+                    )
     finally:
         if not exhausted:
 
             async def terminate():
                 run.emitter.stop_delivery()
-                await request.app.state.container.application.cancel(
-                    run.record.scope_key, run.record.run_id
-                )
-                await run.emitter.disconnect()
+                try:
+                    await request.app.state.container.application.cancel(
+                        run.record.scope_key, run.record.run_id
+                    )
+                finally:
+                    await run.emitter.disconnect()
 
             await asyncio.shield(terminate())
 
@@ -336,10 +403,12 @@ async def stream(run: ApplicationRun, request: Request):
             # A generator disconnect cancels the same application run, including child tools.
             async def terminate():
                 run.emitter.stop_delivery()
-                await request.app.state.container.application.cancel(
-                    run.record.scope_key, run.record.run_id
-                )
-                await run.emitter.disconnect()
+                try:
+                    await request.app.state.container.application.cancel(
+                        run.record.scope_key, run.record.run_id
+                    )
+                finally:
+                    await run.emitter.disconnect()
 
             await asyncio.shield(terminate())
 
