@@ -26,10 +26,10 @@
 
 | 阶段 | PostgreSQL 表 | 行为 |
 | --- | --- | --- |
-| P1 | [memory.patient_health_memory](src/meta_agent/memory/health.sql) | Agent 通过 LangMem 直接保存或更正本人原句，不做二次确认。按主题、患者和授权范围读取 |
+| P1 | [memory.patient_health_memory](src/meta_agent/memory/health.sql) | Agent 通过 LangMem 直接保存或更正本轮本人自述摘要，不做二次确认。按主题、患者和授权范围读取 |
 | P2 | [memory.agent_memory_embedding](src/meta_agent/memory/vector.sql) | 仅对有效自述建立索引，语义与主题结果合并去重、回源校验，最多注入 3 条 |
 
-普通患者聊天中，Agent 根据[本轮判断提示](src/meta_agent/prompts/templates/memory_health_guidance/1.0.0.md)和[工具说明](src/meta_agent/prompts/templates/memory_health_tool/1.0.0.md)逐项选择自述、主题和操作。系统核对本轮原文、敏感数据、患者范围和更新版本。家属、疑问、拒存等含义由 Agent 判定，不额外调用模型。模型可能误判，发布前可设置 `META_AGENT_LIVE_MEMORY_EVAL=1`，运行 `pytest tests/integration/test_memory_semantics_live.py`。该测试会把合成用例发给配置的模型，只查看工具选择和参数，不执行工具。
+普通患者聊天中，Agent 根据[本轮判断提示](src/meta_agent/prompts/templates/memory_health_guidance/1.0.0.md)和[工具说明](src/meta_agent/prompts/templates/memory_health_tool/1.0.0.md)逐项选择自述、主题和操作。允许 Agent 去除口语重复并总结，保留否定、时间和数量等限定。服务端检查敏感数据、患者范围及更新版本，关联本轮 run_id，不再要求摘要逐字匹配。家属、疑问、拒存等含义由 Agent 判定，不额外调用模型。模型可能误判，发布前可设置 `META_AGENT_LIVE_MEMORY_EVAL=1`，运行 `pytest tests/integration/test_memory_semantics_live.py`。该测试会把合成用例发给配置的模型，只查看工具选择和参数，不执行工具。
 
 同批不同事项独立处理。某个记忆工具拒绝写入后，本轮后续调用会隐藏该工具，并阻止改写参数后重试。Agent 用 `[[memory_result]]` 标记需要反馈的位置，服务端校验调用 ID、参数摘要和真实写入回执后再给一次简短确认，不复述内容。
 

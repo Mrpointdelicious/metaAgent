@@ -1,6 +1,6 @@
 """
 创建日期：2026-12-17
-文件功能：限定健康记忆工具的参数，核验本轮患者原话和按需召回意图。
+文件功能：限定健康记忆工具的参数，处理本人自述摘要和按需召回。
 """
 
 import re
@@ -252,51 +252,8 @@ def contains_private_data(raw: str) -> bool:
     )
 
 
-def _source(query: str, statement: str, kind: str) -> str:
-    """按标点核对连续原文，不把模型改写、拼接、截断的小数或跨句内容写入数据库。"""
-    end_marks = "。！!；;."
-    separators = end_marks + "？?\n\r"
-    start = 0
-    for index, char in enumerate(query):
-        if char not in separators:
-            continue
-        if char == "." and query[index + 1 : index + 2].isdecimal():
-            continue
-        sentence = query[start : index + 1].strip()
-        start = index + 1
-        if sentence and (source := _excerpt(sentence, statement, kind)):
-            return source
-    if source := _excerpt(query[start:].strip(), statement, kind):
-        return source
-    raise PreferenceError("patient_statement_required")
-
-
-def _excerpt(sentence: str, statement: str, kind: str) -> str | None:
-    # 允许省略独立前导语、保存请求和句末标点。数字、时态、否定和口语重复须逐字保留。
-    if not sentence or sentence.endswith(("?", "？")):
-        return None
-    body = sentence.rstrip("。！!；;.")
-    value = statement.strip().rstrip("。！!；;.")
-    if len(value) < 2:
-        return None
-    offset = body.find(value)
-    if offset < 0 or (offset and not body[:offset].rstrip().endswith(("，", ",", "：", ":"))):
-        return None
-    rest = body[offset + len(value) :].strip()
-    if rest:
-        if not rest.startswith(("，", ",")):
-            return None
-        # 医疗自述不在逗号处截取，避免删除“现在已没有”等必要限定。
-        if kind in _CLINICAL and rest[1:].strip() not in ("请记住", "记一下", "帮我记一下"):
-            return None
-    suffix = sentence[len(body) :]
-    if kind == "routine" and len(value + suffix) <= 240:
-        return value + suffix
-    return value + suffix if statement.strip() == value + suffix else value
-
-
 def patient_statement(ctx, args: HealthArgs) -> HealthItem:
-    """语义由 Agent 逐项判定。服务端只接受结构一致、可定位到本轮原文的自述。"""
+    """Agent 总结本轮本人自述，服务端核对数据边界并关联来源轮次。"""
     content = args.content
     if content.basis == "declined":
         raise PreferenceError("patient_declined_memory")
@@ -309,7 +266,9 @@ def patient_statement(ctx, args: HealthArgs) -> HealthItem:
             raise PreferenceError("statement_kind_mismatch")
     elif content.topic in _CLINICAL:
         raise PreferenceError("statement_kind_mismatch")
-    statement = _source(ctx.query, content.statement, content.kind)
+    statement = content.statement.strip()
+    if len(statement) < 2 or contains_private_data(statement):
+        raise PreferenceError("invalid_memory_arguments")
     days = _REVIEW_DAYS.get(content.kind)
     review_at = utcnow() + timedelta(days=days) if days else None
     return HealthItem(content.kind, content.topic, statement, ctx.record.run_id, review_at)

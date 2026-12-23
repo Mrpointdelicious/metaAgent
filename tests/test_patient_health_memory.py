@@ -83,19 +83,18 @@ async def talk(c, query, rid, *actions, scope=S):
     return model
 
 
-def test_spoken_routine_retains_source_and_deduplicates_model_variants():
+def test_spoken_routine_saves_agent_summary_and_deduplicates_same_summary():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
-            original = "我平常喜欢早上出去散散步，大概30分钟左右。"
-            query = "嗯，" + original + "嗯，以后呢，你就把这个记一下吧。"
-            shorter = original.rstrip("。")
-            first = await talk(c, query, "spoken", save(shorter))
+            query = "嗯，我平时喜欢散散步，嗯，早上的早上的时候大概30多分钟吧，半小时左右。"
+            summary = "我平时喜欢早上散步约半小时。"
+            first = await talk(c, query, "spoken", save(summary))
             hint = load_template("memory_health_guidance").text.strip()
             assert hint in first.seen[0][0].content
             assert hint not in first.seen[-1][0].content
             assert receipt(first)["code"] == "saved"
-            assert original in first.seen[-1][0].content
-            same = await talk(c, query, "spoken-again", save(original))
+            assert summary in first.seen[-1][0].content
+            same = await talk(c, query, "spoken-again", save(summary))
             assert receipt(same)["code"] == "unchanged"
             assert receipt(same)["memory_id"] == receipt(first)["memory_id"]
             assert receipt(same)["version"] == 1
@@ -332,7 +331,7 @@ def test_live_semantic_recall_once_per_turn_and_failure_fallback():
             emb._client = mock
             written = await talk(c, "请记住，" + HABIT + "。", "write", save(HABIT))
             assert receipt(written)["status"] == "success"
-            assert HABIT + "。" in calls  # 保留本轮原句，模型省略的句末标点不改变向量输入。
+            assert HABIT in calls  # 与持久化的摘要相同，不从本轮问题补回标点。
             calls.clear()
             assert not topics_for(PARAPHRASE)
             model = await talk(c, PARAPHRASE, "semantic", tool_call(TOOL_NAME, preference()))

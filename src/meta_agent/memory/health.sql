@@ -1,4 +1,4 @@
--- 仅保存经患者授权的本人原话。回复偏好、会话历史和归档不参与本表。
+-- 保存患者本人的自述或其摘要。回复偏好、会话历史和归档不参与本表。
 CREATE SCHEMA IF NOT EXISTS memory;
 
 CREATE TABLE IF NOT EXISTS memory.patient_health_memory (
