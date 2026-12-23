@@ -7,13 +7,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, get_args
 
-from meta_agent.roles.prompts import (
-    CLINICIAN_SYSTEM_PROMPT,
-    OPERATOR_SYSTEM_PROMPT,
-    STUDENT_SYSTEM_PROMPT,
-    SYSTEM_PROMPT,
-)
-
 Role = Literal["patient", "clinician", "student", "operator"]
 USER_ROLES = get_args(Role)
 
@@ -22,7 +15,6 @@ USER_ROLES = get_args(Role)
 class RoleAgentProfile:
     role: Role
     agent_id: str
-    prompt: str
     flows: frozenset[str]
     capabilities: frozenset[str]
     memory: Literal["patient_preferences", "session"]
@@ -79,7 +71,6 @@ ROLE_AGENTS = RoleAgentRegistry(
     RoleAgentProfile(
         "patient",
         "patient_rehab",
-        SYSTEM_PROMPT,
         WITH_ROOM,
         COMMON
         | HOSPITAL
@@ -99,7 +90,6 @@ ROLE_AGENTS = RoleAgentRegistry(
     RoleAgentProfile(
         "clinician",
         "clinician_workspace",
-        CLINICIAN_SYSTEM_PROMPT,
         WITH_ROOM | frozenset(FIXED_CLINICAL_CAPABILITIES),
         COMMON | HOSPITAL | FRONT_DESK | CLINICAL,
         "session",
@@ -109,7 +99,6 @@ ROLE_AGENTS = RoleAgentRegistry(
     RoleAgentProfile(
         "student",
         "student_tutor",
-        STUDENT_SYSTEM_PROMPT,
         DEFAULT,
         COMMON,
         "session",
@@ -119,7 +108,6 @@ ROLE_AGENTS = RoleAgentRegistry(
     RoleAgentProfile(
         "operator",
         "hospital_ops",
-        OPERATOR_SYSTEM_PROMPT,
         DEFAULT,
         COMMON | HOSPITAL,
         "session",

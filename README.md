@@ -31,6 +31,10 @@
 | P1 | [memory.patient_health_memory](src/meta_agent/memory/health.sql) | Agent 通过 LangMem 直接保存或更正本人原句，不做二次确认。按主题、患者和授权范围读取 |
 | P2 | [memory.agent_memory_embedding](src/meta_agent/memory/vector.sql) | 仅对有效自述建立索引，语义与主题结果合并去重、回源校验，最多注入 3 条 |
 
+普通患者聊天中，Agent 根据[本轮判断提示](src/meta_agent/prompts/templates/memory_health_guidance/1.0.0.md)和[工具说明](src/meta_agent/prompts/templates/memory_health_tool/1.0.0.md)逐项选择自述、主题和操作。系统核对本轮原文、敏感数据、患者范围和更新版本。家属、疑问、拒存等含义由 Agent 判定，不额外调用模型。模型可能误判，发布前可设置 `META_AGENT_LIVE_MEMORY_EVAL=1`，运行 `pytest tests/integration/test_memory_semantics_live.py`。该测试会把合成用例发给配置的模型，只查看工具选择和参数，不执行工具。
+
+同批不同事项独立处理。某个记忆工具拒绝写入后，本轮后续调用会隐藏该工具，并阻止改写参数后重试。Agent 用 `[[memory_result]]` 标记需要反馈的位置，服务端按调用 ID、参数摘要和真实写入回执逐项生成保存结果。已存在的条目显示为未更改。
+
 症状和用药分别在记录 7 天和 30 天后停止召回。到期不自动删除。目标、习惯、病史、过敏持续保留至停用或删除。删除由中台负责，源表物理删除时向量级联清理。现有问答和医疗证据留存策略不变。问诊、其他角色、子智能体、报告、M1 聊天历史和 M2 归档均不作为长期记忆来源。
 
 1. 沿用 M1 的 PostgreSQL 连接。只启用 P1 时保留空的 `META_AGENT__PATIENT_EMBEDDING_URL`。
@@ -168,6 +172,39 @@ uv run python main.py
 `template`/`llm_select` 使用原来的事实回答模块。
 
 `main.py` 使用兼容 Windows PostgreSQL 驱动的 Selector 循环。直接使用 Uvicorn CLI 且在 Windows 接 PostgreSQL 时，添加 `--loop meta_agent.infrastructure.event_loop:loop_factory`。Linux 容器使用默认事件循环。
+
+### Agent 提示词版本
+
+患者、医生、学生、运营和问诊室基础问答分别选版。默认使用
+`src/meta_agent/prompts/templates/<名称>/1.0.0.md`，文件随应用发布。
+
+```dotenv
+META_AGENT__PATIENT_PROMPT_VERSION=1.0.0
+META_AGENT__CLINICIAN_PROMPT_VERSION=1.0.0
+META_AGENT__STUDENT_PROMPT_VERSION=1.0.0
+META_AGENT__OPERATOR_PROMPT_VERSION=1.0.0
+META_AGENT__BASIC_COMMAND_PROMPT_VERSION=1.0.0
+```
+
+要比较两版患者提示词，保留旧文件，复制 `patient/1.0.0.md` 为 `patient/1.1.0.md`，
+在副本里修改文案并一起打包。保持模型参数、可用工具和初始记忆一致，只切换
+`META_AGENT__PATIENT_PROMPT_VERSION` 后重启进程或重建容器。
+版本号只接受三段数字。模板缺失、为空、非 UTF-8 或标记错误时启动失败。
+旧配置 `META_AGENT__AGENT_SYSTEM_PROMPT` 仍可整体覆盖患者主提示词，归档版本为 `inline`。
+切换到非默认患者版本前请清空该配置。
+
+模板可写 `{{#preferences}}启用偏好时的文字{{else}}默认文字{{/preferences}}`。
+只在普通患者聊天且满足原有偏好访问条件时使用前一段。分支不能嵌套。
+患者档案、记忆、用户输入和客户端附加文字均不参与模板解析。
+一轮 Agent 中的各次模型调用复用所选版本。患者进入问诊室基础问答时使用
+`basic_command`，医生在 `clinician` 后追加 `basic_command`。独立 `ai_*` 流程保留原有提示词。
+患者记忆相关提示词放在同一目录下的 `memory_*` 子目录，固定随代码版本发布。
+
+开启 M2 后，`context.built` 通过 `prompt_key`、`prompt_version` 和 `prompt_template_hash`
+标识模板，另用 `profile_version` 记录角色版本。`prompt_bundle_hash` 包含模板及其静态分支、
+子任务和客户端附加文字，排除用户消息、时间、档案与动态记忆。
+核对实际输入可用 `model.input.context_ref` 关联，原有 `prompt_hash` 包含动态输入。
+旧归档中缺少 `prompt_key` 的 `prompt_version` 代表角色版本。无需执行数据库迁移。
 
 ## 接口（Dify chat-messages 兼容）
 

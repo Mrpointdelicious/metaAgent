@@ -32,6 +32,8 @@ def _save(repo, scope, item=GOAL, previous=None):
         id=previous.id if previous else None,
         content={
             "kind": item.kind,
+            "topic": item.topic,
+            "basis": "self_correction" if previous else "self_report",
             "statement": item.statement,
             "expected_version": previous.version if previous else None,
         },

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from meta_agent.archive.scrub import Scrubber
 from meta_agent.contracts import fingerprint, utcnow
+from meta_agent.prompts.registry import PromptBundle
 
 logger = logging.getLogger(__name__)
 _clock = uuid4().hex
@@ -223,7 +224,16 @@ class RunTrace:
             self.gap(type(exc).__name__)
             return False
 
-    def capture(self, event_type, *, _state="full", _reason=None, **data):
+    def capture(
+        self,
+        event_type,
+        *,
+        _state="full",
+        _reason=None,
+        _prompt_bundle=None,
+        _prompt_preferences=False,
+        **data,
+    ):
         if self.sealed:
             return None
         self.seq += 1
@@ -232,6 +242,9 @@ class RunTrace:
             scrub = self.scrub
             scrub.omitted = []
             safe = scrub.clean(data)
+            if event_type == "context.built" and isinstance(_prompt_bundle, PromptBundle):
+                # 只在脱敏后计算封闭的静态标识，避免登录名片段误遮版本或散列。
+                safe.update(_prompt_bundle.metadata(preferences=_prompt_preferences))
             if event_type == "model.input":
                 safe["prompt_hash"] = fingerprint([safe.get("system_prompt"), safe.get("messages")])
                 safe["tool_schema_hash"] = fingerprint(safe.get("tools", []))

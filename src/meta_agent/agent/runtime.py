@@ -45,10 +45,10 @@ from meta_agent.domains.scene_instruction import (
 from meta_agent.memory.acknowledgement import verified_answer
 from meta_agent.memory.context import without_health_calls
 from meta_agent.memory.health import asks_about_own_habits
-from meta_agent.memory.health_service import routine_guidance
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
+from meta_agent.prompts.registry import PromptTemplate, load_template, select_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ class RoleContextMiddleware(AgentMiddleware):
         if request.tool_call["name"] in MEMORY_TOOLS:
             if self.memory_service is None or not tool_allowed(ctx, request.tool_call["name"]):
                 return tool_result(request, "memory_not_available")
-            return await self.memory_service.wrap_tool_call(request, handler)
+            return await self.memory_service.run_once(request, handler)
         if (
             ctx.settings.knowledge_sources
             and request.tool is not None
@@ -109,12 +109,11 @@ class RoleContextMiddleware(AgentMiddleware):
         if route.scene:
             # A preview can never satisfy an explicit request to execute an action.
             tools = [tool for tool in tools if tool.name != "resolve_scene_instruction"]
-        private_blocks = []
         with span("context", "agent_context"):
-            base_prompt, messages = await model_context(
-                ctx, request.messages, self.memory_service, private_blocks=private_blocks
-            )
-        prompt = base_prompt + f"\n当前时间：{utcnow().isoformat()}。"
+            built = await model_context(ctx, request.messages, self.memory_service)
+        messages = built.history
+        private_blocks = built.private_blocks
+        prompt = built.prompt + f"\n当前时间：{utcnow().isoformat()}。"
         # “我的习惯是什么”也会命中通用知识问句。已注入本人自述时避免重复引导检索。
         if (
             any(block.startswith("\n<patient_health_memory>") for block in private_blocks)
@@ -185,15 +184,22 @@ class RoleContextMiddleware(AgentMiddleware):
                 "回答位置、就近推荐、导航类问题时以此为参考。"
             )
         # 功能令牌的专属边界追加在通用约束之后：只能收窄能力，不能覆盖安全规则。
-        client = getattr(ctx, "client", None)
-        if client is not None and getattr(client, "prompt_suffix", ""):
-            prompt += "\n" + client.prompt_suffix
+        if built.bundle.suffix:
+            prompt += "\n" + built.bundle.suffix
         if self.memory_service is None or ctx.preference_unavailable:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
         if self.memory_service is None or ctx.health_memory_unavailable:
             tools = [tool for tool in tools if tool.name != HEALTH_TOOL]
-        if any(tool.name == HEALTH_TOOL for tool in tools):
-            prompt += routine_guidance(ctx)
+        if ctx.memory_rejections:
+            tools = [tool for tool in tools if tool.name not in ctx.memory_rejections]
+        if ctx.llm_budget.calls == 1 and any(tool.name == HEALTH_TOOL for tool in tools):
+            prompt += "\n" + load_template("memory_health_guidance").text
+        if (
+            ctx.memory_receipts
+            or ctx.memory_rejections
+            or any(t.name in MEMORY_TOOLS for t in tools)
+        ):
+            prompt += "\n" + load_template("memory_receipt").text
         model_input = {
             "prompt": prompt,
             "messages": messages_to_dict(messages),
@@ -253,7 +259,9 @@ class RoleContextMiddleware(AgentMiddleware):
                 ),
                 token_budget=ctx.settings.model_context_tokens,
                 estimated_tokens=token_estimate,
-                prompt_version=ctx.record.metrics.get("profile_version"),
+                profile_version=profile.version,
+                _prompt_bundle=built.bundle,
+                _prompt_preferences=built.preferences,
                 source_blocks=[
                     {"kind": "system", "included": True},
                     {"kind": "dynamic_memory", "included": bool(private_blocks)},
@@ -366,7 +374,7 @@ class SingleAgentRuntime:
         *,
         goal_id: str,
         emit_answer: bool,
-        system_prompt: str,
+        system_prompt: PromptTemplate,
     ) -> str | None:
         """运行一个子代理（工具子集 + 独立系统提示词），返回最终答复文本。"""
         return await self._run(
@@ -387,7 +395,7 @@ class SingleAgentRuntime:
         goal_id: str,
         emit_answer: bool,
         enrich_profile: bool,
-        system_prompt: str | None,
+        system_prompt: PromptTemplate | None,
         scene_fallback: bool = False,
     ) -> str | None:
         """单 Agent 循环核心，主代理与子代理共用，仅 graph / goal_id / 提示词 / 档案装填不同。
@@ -408,8 +416,13 @@ class SingleAgentRuntime:
             },
         )
         try:
-            previous_prompt = ctx.system_prompt
-            ctx.system_prompt = system_prompt
+            previous_prompt = ctx.prompt_bundle
+            ctx.prompt_bundle = select_prompt(
+                ctx.settings,
+                ctx.profile.role,
+                system_prompt,
+                suffix=getattr(ctx.client, "prompt_suffix", ""),
+            )
             try:
                 with span("context", "fresh_history"):
                     messages = await fresh_history(
@@ -436,7 +449,7 @@ class SingleAgentRuntime:
                         context=ctx,
                     )
             finally:
-                ctx.system_prompt = previous_prompt
+                ctx.prompt_bundle = previous_prompt
                 ctx.patient_basic_scope = ""
             history = result["messages"]
             final = next(
@@ -532,6 +545,9 @@ class SingleAgentRuntime:
             return answer
         finally:
             CURRENT_RUN.reset(token)
+            ctx.memory_receipts.clear()
+            ctx.memory_attempts.clear()
+            ctx.memory_rejections.clear()
             if ctx.health_session is not None:
                 await ctx.health_session.close()
                 ctx.health_session = None

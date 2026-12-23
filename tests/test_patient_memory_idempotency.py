@@ -27,14 +27,18 @@ def test_repeated_statement_keeps_receipt_version_and_embedding_until_corrected(
             monkeypatch.setattr(c.patient_memory.health.embedding, "_encode", encoder)
             old, new = "我每天午休二十三分钟。", "我每天午休二十七分钟。"
             query = "请记住，" + old
-            first = receipt(await talk(c, query, "first", save(old)))
+            first = receipt(await talk(c, query, "first", save(old, topic="sleep")))
             assert first["code"] == "saved" and first["change"] == "created"
             assert first["version"] == 1
             assert any(old in call.args[0] for call in encoder.await_args_list)
             encoder.reset_mock()
 
             for i, action in enumerate(
-                [save(old), save(old, previous=first), save(old[:-1], previous=first)]
+                [
+                    save(old, topic="sleep"),
+                    save(old, previous=first, topic="sleep"),
+                    save(old[:-1], previous=first, topic="sleep"),
+                ]
             ):
                 repeated = receipt(await talk(c, query, f"retry-{i}", action))
                 assert repeated == dict(
@@ -43,7 +47,9 @@ def test_repeated_statement_keeps_receipt_version_and_embedding_until_corrected(
             # 本轮问题可独立生成查询向量，但已入库的相同原句不应重复编码。
             assert all(set(call.args[0]) == {query} for call in encoder.await_args_list)
 
-            changed = receipt(await talk(c, "更正一下，" + new, "edit", save(new, previous=first)))
+            changed = receipt(
+                await talk(c, "更正一下，" + new, "edit", save(new, previous=first, topic="sleep"))
+            )
             assert changed == dict(first, version=2, previous_version=1, change="updated")
             assert any(new in call.args[0] for call in encoder.await_args_list)
             recalled = await talk(c, "我平常午休多长时间？", "read")
@@ -62,12 +68,14 @@ def test_unchanged_receipt_can_repair_missing_vector(monkeypatch):
             encoder = AsyncMock(side_effect=TimeoutError)
             monkeypatch.setattr(health.embedding, "_encode", encoder)
             text = "我平时吃低盐饮食"
-            first = receipt(await talk(c, text, "fail", save(text)))
+            first = receipt(await talk(c, text, "fail", save(text, topic="diet")))
             assert first["code"] == "saved" and encoder.await_count == 1
             encoder.reset_mock(side_effect=True)
             encoder.return_value = [[1, 0]]
             for rid in ("retry", "indexed"):
-                repeated = receipt(await talk(c, text, rid, save(text, previous=first)))
+                repeated = receipt(
+                    await talk(c, text, rid, save(text, previous=first, topic="diet"))
+                )
                 assert repeated["code"] == "unchanged" and repeated["version"] == 1
             encoder.assert_awaited_once_with([text])
 

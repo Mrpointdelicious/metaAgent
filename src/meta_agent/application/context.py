@@ -23,6 +23,7 @@ from meta_agent.medical_tools.contracts import ToolContext
 from meta_agent.medical_tools.gateway import MedicalToolGateway
 from meta_agent.medical_tools.registry import require_enabled
 from meta_agent.orchestration.identity import TrustedScope
+from meta_agent.prompts.registry import PromptBundle
 from meta_agent.roles import ROLE_AGENTS, RoleAgentProfile
 
 if TYPE_CHECKING:
@@ -62,8 +63,8 @@ class RunContext:
     # 分支流程可在调用 agent 前设置，用于对最终回答做后处理（如剥离 reasoning 标记）。
     # 签名：processor(answer: str, ctx: RunContext) -> str | Awaitable[str]。
     answer_post_processor: Any = None
-    # 子代理（如基础问答与指令）在本轮使用的系统提示词覆盖；None 时用 settings 或默认。
-    system_prompt: str | None = None
+    # 一轮 Agent 的静态提示词快照，工具调用前后复用，不进 checkpoint 或公共指标。
+    prompt_bundle: PromptBundle | None = field(default=None, repr=False)
     # 请求级诊断快照（仅日志用，不进入 checkpoint/证据/审计）：原始 query 与脱敏输入。
     # 由 service.start() 填充，_complete() 在请求结束时打一条 request_summary。
     diagnostic_query: str = ""
@@ -88,6 +89,10 @@ class RunContext:
     preference_unavailable: bool = False
     health_session: "HealthSession | None" = field(default=None, repr=False)
     health_memory_unavailable: bool = False
+    # 仅当前 Agent 调用可用，记录调用摘要和服务端回执，拒绝后下一轮模型不再暴露该工具。
+    memory_receipts: dict[str, tuple[str, str, str]] = field(default_factory=dict, repr=False)
+    memory_attempts: set[str] = field(default_factory=set, repr=False)
+    memory_rejections: dict[str, int] = field(default_factory=dict, repr=False)
     # Whitelisted arguments for the authenticated fixed flow, held for this run only.
     flow_inputs: dict[str, Any] = field(default_factory=dict, repr=False)
     # Fallback clinical lookup inputs used only when disable_capability_policy=True.

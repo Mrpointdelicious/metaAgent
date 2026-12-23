@@ -25,6 +25,7 @@ from meta_agent.memory.health import topics_for
 from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, memory_enabled
 from meta_agent.memory.service import build_health_tool
 from meta_agent.orchestration.capabilities import bind_access_scope, denial
+from meta_agent.prompts.registry import load_template
 from meta_agent.tools.demo import demo_response
 from tests.helpers.identity import patient_scope
 from tests.helpers.integration import context
@@ -47,12 +48,23 @@ HABIT = "我平时只能在晚饭后锻炼"
 PARAPHRASE = "我想恢复体能，怎么安排时间才容易坚持？"
 
 
-def save(statement, kind="routine", previous=None):
-    args = {"content": {"kind": kind, "statement": statement}}
+def save(statement, kind="routine", previous=None, *, topic=None, eligible=True, call_id="call-1"):
+    # 这里模拟 Agent 发出的结构化调用。topic 由测试明确指定，不由被测代码推断。
+    if topic is None:
+        topic = "activity" if kind in ("goal", "routine") else kind
+    basis = "self_correction" if previous else "self_report"
+    args = {
+        "content": {
+            "kind": kind,
+            "statement": statement,
+            "topic": topic,
+            "basis": basis if eligible else "ineligible",
+        }
+    }
     if previous:
         args.update(id=previous["memory_id"], action="update")
         args["content"]["expected_version"] = previous["version"]
-    return tool_call(HEALTH_TOOL, args)
+    return tool_call(HEALTH_TOOL, args, call_id=call_id)
 
 
 def receipt(model):
@@ -76,9 +88,9 @@ def test_spoken_routine_retains_source_and_deduplicates_model_variants():
         async with runtime(patient_memory_enabled=True) as (c, _):
             original = "我平常喜欢早上出去散散步，大概30分钟左右。"
             query = "嗯，" + original + "嗯，以后呢，你就把这个记一下吧。"
-            shorter = "我平常喜欢早上出去散步，大概30分钟左右"
+            shorter = original.rstrip("。")
             first = await talk(c, query, "spoken", save(shorter))
-            hint = "本轮有患者本人明确陈述的日常习惯"
+            hint = load_template("memory_health_guidance").text.strip()
             assert hint in first.seen[0][0].content
             assert hint not in first.seen[-1][0].content
             assert receipt(first)["code"] == "saved"
@@ -95,7 +107,8 @@ def test_spoken_routine_retains_source_and_deduplicates_model_variants():
                 ("我今天早起了一次。", "我平常运动吗？", natural + "不要记。")
             ):
                 denied = await talk(c, other, f"denied-{i}")
-                assert hint not in denied.seen[0][0].content
+                assert hint in denied.seen[0][0].content
+                assert len(denied.seen) == 1
             unbound = await talk(c, natural, "unbound", scope=SCOPE)
             assert hint not in unbound.seen[0][0].content
 
@@ -220,7 +233,9 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
             assert result["status"] == "success" and result["version"] == 1
             assert first in saved.seen[-1][0].content
             ambiguous = "我还对花生过敏"
-            more = await talk(c, ambiguous, "add", save(ambiguous, "allergy", result))
+            more = await talk(
+                c, ambiguous, "add", save(ambiguous, "allergy", result, eligible=False)
+            )
             assert receipt(more)["status"] == "error"
             assert "confirmation_required" not in str(saved.seen)
             repeat = receipt(await talk(c, first, "b", save(first, "allergy")))
@@ -279,9 +294,9 @@ def test_rejected_tool_arguments_do_not_write_even_if_model_calls_tool():
         async with runtime(patient_memory_enabled=True) as (c, _):
             for i, (query, call) in enumerate(
                 [
-                    ("我没有糖尿病", save("我有糖尿病", "condition")),
-                    ("我妈妈有糖尿病", save("我妈妈有糖尿病", "condition")),
-                    ("我有糖尿病，别保存", save("我有糖尿病", "condition")),
+                    ("我没有糖尿病", save("我有糖尿病", "condition", eligible=False)),
+                    ("我妈妈有糖尿病", save("我妈妈有糖尿病", "condition", eligible=False)),
+                    ("我有糖尿病，别保存", save("我有糖尿病", "condition", eligible=False)),
                     (
                         "我有糖尿病",
                         tool_call(
@@ -407,7 +422,7 @@ def test_siliconflow_outage_is_invisible_to_agent_and_preserves_p1(caplog):
             assert {HEALTH_TOOL, TOOL_NAME}.issubset(fallback.seen_tools[0])
             assert HABIT not in str((await talk(c, PARAPHRASE, "no-semantic")).seen)
             second = "我通常晚上十点睡觉"
-            saved = await talk(c, second, "save", save(second))
+            saved = await talk(c, second, "save", save(second, topic="sleep"))
             assert receipt(saved)["status"] == "success"
             reader = await talk(c, "我平时几点睡觉？", "read")
             assert second in reader.seen[0][0].content
@@ -547,10 +562,7 @@ def test_health_history_projection_preserves_m1_and_capped_context():
                 run = await c.application.execute(request(text, str(i), scope=S, conversation="c"))
                 assert run.record.status == "succeeded"
                 history = await c.repository.conversation(run.context.scope.thread_id("c"))
-                assert (
-                    history.turns[-1]["user"] == text
-                    and history.turns[-1]["assistant"] == "已记录。"
-                )
+                assert history.turns[-1]["user"] == text and text in history.turns[-1]["assistant"]
                 assert HEALTH_TOOL not in str(history.agent_messages)
             model = await talk(c, "运动习惯怎么样？", "limit")
             prompt = model.seen[0][0].content

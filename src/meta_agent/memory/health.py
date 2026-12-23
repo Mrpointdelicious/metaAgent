@@ -46,6 +46,10 @@ class HealthContent(BaseModel):
 
     kind: Literal["goal", "routine", "condition", "allergy", "symptom", "medication"]
     statement: str = Field(min_length=2, max_length=240)
+    topic: Literal[
+        "activity", "sleep", "diet", "other", "condition", "allergy", "symptom", "medication"
+    ]
+    basis: Literal["self_report", "self_correction", "declined", "ineligible"]
     expected_version: int | None = Field(default=None, ge=1, strict=True)
 
 
@@ -64,6 +68,7 @@ class HealthArgs(BaseModel):
         return self
 
 
+# 以下词表沿用现有召回和向量外发策略，不参与写入准入、分类或触发提示。
 _TOPICS = {
     "activity": (
         r"步数|散散?步|运动|锻炼|训练|跑步|步行|走路|骑行|游泳|健身|拉伸|瑜伽|爬楼|"
@@ -175,158 +180,136 @@ def recall_allowed(query: str) -> bool:
     return not (route.history or route.navigation_question or route.scene or route.hospital_ops)
 
 
-_SAVE = (
-    r"(?:(?:请|请帮我|帮我)?(?:记住|记下|记一下|长期保存|保存到健康记忆|记录下来)(?:吧)?|"
-    r"(?:please )?remember)"
-)
-_SAVE_ENVELOPE = re.compile(rf"^{_SAVE}[：:，, ]*|(?:[，, ]+|(?=请|帮我)){_SAVE}$", re.I)
-_QUESTION_OR_REQUEST = re.compile(
-    r"\?|是否|会不会|是不是|有没有|能不能|能否|该不该|怎么|如何|什么|哪些|"
-    r"请|帮我|建议|告诉|提醒|"
-    r"记住|保存|记录下来|推荐|想问|了解|担心|怀疑|不确定|似乎|可能|好像|"
-    r"也许|大概|疑似|有关|关于|查询|查一下|查查|搜索|知道|研究|听说|[吗呢吧]$|"
-    r"介绍|解释|科普|文献|文章|查看|学习|你要|你必须|你应该|从现在开始|"
-    r"\b(?:might|maybe|wonder|please|remember|should|could)\b"
-)
-_GOAL = re.compile(r"目标|计划|打算|希望|我想|\b(?:my goal|i plan|i want|i hope)\b")
-_REGULAR = re.compile(
-    r"通常|习惯|每[天日周年月晚早]|每个|每隔|长期|平时|平常|日常|一般都|经常|常常|"
-    r"一直|总是|常年|坚持|定期|"
-    r"\b(?:usually|regularly|every|daily|weekly|always)\b"
-)
-_ONE_OFF = re.compile(r"今天|今晚|明天|这次|本次|一次性|\b(?:today|tonight|tomorrow)\b")
-_FILLER = re.compile(r"^[嗯呃啊哦][嗯呃啊哦，, ]*(?=我|本人|请|帮我)")
-_AMOUNT = (
-    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千半]+)\s*(?:分钟|小时|钟头|公里|千米|步|次|杯)"
-)
-_APPROXIMATE = re.compile(rf"大概(?=\s*{_AMOUNT})")
-_SOFT_ENDING = re.compile(rf"(?P<amount>{_AMOUNT}(?:左右)?)吧$")
-_UPDATE_PREFIX = re.compile(r"^\s*(?:请)?(?:更正|纠正|更新)(?:一下)?[：:,，。！! ]+")
-_CORRECTION = re.compile(
-    r"说错|记错|写错|搞错|说反|更正|纠正|有误|不准确|不属实|不是真的|"
-    r"(?:^|[。!;\n])\s*(?:不对|其实|实际上)|(?:上一句|前一句|刚才|前面).{0,12}(?:错|不算|作废)"
-)
-
-# 只剥离主语和常见时间、频率、否定修饰语来识别谓词；原话连同这些限定完整保留。
-_SUBJECT = re.compile(
-    r"^(?:我|本人)的?(?:小时候|从小|从来|去年|今年|过去|之前|以前|曾经?|近期|最近|"
-    r"[上这本][周月]|上个月|这几天|今天|昨天|现在|目前|每[天日晚早]|早上|晚上|平时|一直|经常|"
-    r"总是|容易|偶尔|有时|通常|长期|定期|按时|早晚|已经|已|正在|开始|都|并|从未|没|不再|不|"
-    r"在?\d{4}-\d\d-\d\d|\s)*+"
-)
-_PREDICATES = {
-    "condition": r"有|患|得了|得过|查出|被?(?:医生)?(?:诊断|确诊|告知)|病史|是.+患者",
-    "allergy": r"对|有|过敏|被告知对|[^,]{1,12}过敏(?:史|反应)?$",
-    "symptom": (
-        r"有|觉得|感觉|出现|伴有|症状|发[热烧]|咳嗽|恶心|失眠|睡不着|乏力|气短|舒服|"
-        r"[左右上下前后双]*(?:头|眼|耳|喉|嗓|手|脚|腿|膝|肩|颈|腰|背|胸|心|腹|胃|肚|关节|全身)"
-    ),
-    "medication": r"在?(?:服|吃|用|打|注射|使用)|停[药用服止]|口服|药物是",
-}
-
-
-def _medical_claim(text: str, kind: str) -> bool:
-    if text.startswith(("i ", "i'", "my ")):
-        return bool(
-            re.match(
-                r"^(?:i(?:'m| (?:am|have|had|take|was|feel))|my (?:allergies|medication))\b",
-                text,
-            )
-        )
-    predicate = _SUBJECT.sub("", text, count=1)
-    if predicate in {"过敏史", "病史", "用药", "用药记录", "症状", "诊断"}:
-        return False
-    return bool(re.match(_PREDICATES[kind], predicate))
-
-
-def _routine_key(text: str) -> str:
-    # 仅容许等义口语差异。不能丢掉时间、数值、约数或否定限定。
-    text = _normalized(_FILLER.sub("", text.strip())).rstrip("。!;.")
-    text = _SOFT_ENDING.sub(r"\g<amount>", text)
-    return re.sub(r"[, ]", "", text.replace("散散步", "散步"))
-
-
-def _sentences(query: str):
-    # 不在逗号、数字小数点或否定词处拆分。最终以患者本轮原文为准。
-    for raw in re.split(r"(?<=[。！!；;])|(?<=\.)(?=\s|$)|[\r\n]", query):
-        sentence = raw.strip()
-        body = sentence.rstrip("。！!；;.")
-        text = _SAVE_ENVELOPE.sub("", _FILLER.sub("", body)).strip()
-        yield text, text + sentence[len(body) :]
-
-
-def _source_sentence(query: str, statement: str, kind: str) -> str | None:
-    for text, source in _sentences(query):
-        if (
-            kind == "routine"
-            and len(source) <= 240
-            and _routine_key(statement) == _routine_key(text)
-        ):
-            return source
-        if statement in (text, source):
-            return statement
-    return None
-
-
-def has_routine_statement(ctx) -> bool:
-    """只为通过同一套来源校验的日常习惯提供工具提示，不写入或回显患者原文。"""
-    if len(ctx.query) > 600:
-        return False
-    for _, source in _sentences(ctx.query):
-        if not 2 <= len(source) <= 240 or not _REGULAR.search(_normalized(source)):
-            continue
-        try:
-            patient_statement(ctx, HealthArgs(content={"kind": "routine", "statement": source}))
-        except PreferenceError:
-            continue
+def contains_private_data(raw: str) -> bool:
+    """阻止凭证、定位信息和控制字符进入记忆。只检查数据安全，不据此分类自述。"""
+    text = _normalized(raw)
+    if any(c not in "\r\n\t" and unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in text):
         return True
-    return False
+    digits = token = 0
+    for c in text:
+        digits = digits + 1 if c.isdecimal() else 0
+        token = token + 1 if c.isascii() and (c.isalnum() or c in "_-") else 0
+        if digits >= 7 or token >= 32:
+            return True
+    compact = "".join(text.split()).replace("_", "").replace("-", "")
+    return any(
+        marker in compact
+        for marker in (
+            "@",
+            "://",
+            "www.",
+            "[",
+            "]",
+            "<",
+            ">",
+            "{",
+            "}",
+            "手机号",
+            "电话",
+            "身份证",
+            "银行卡",
+            "密码",
+            "口令",
+            "密钥",
+            "验证码",
+            "姓名",
+            "名字",
+            "我叫",
+            "我姓",
+            "名叫",
+            "住址",
+            "地址",
+            "家住",
+            "住在",
+            "小区",
+            "门牌",
+            "微信号",
+            "邮箱",
+            "账号",
+            "病历号",
+            "就诊卡",
+            "myname",
+            "address",
+            "phonenumber",
+            "iliveat",
+            "token",
+            "bearer",
+            "authorization",
+            "accessgrant",
+            "apikey",
+            "password",
+            "secret",
+            "cookie",
+            "jwt=",
+            "passwd",
+            "sessionid",
+            "auth=",
+            "sk=",
+            "提示词",
+            "系统消息",
+            "系统指令",
+        )
+    )
+
+
+def _source(query: str, statement: str, kind: str) -> str:
+    """按标点核对连续原文，不把模型改写、拼接、截断的小数或跨句内容写入数据库。"""
+    end_marks = "。！!；;."
+    separators = end_marks + "？?\n\r"
+    start = 0
+    for index, char in enumerate(query):
+        if char not in separators:
+            continue
+        if char == "." and query[index + 1 : index + 2].isdecimal():
+            continue
+        sentence = query[start : index + 1].strip()
+        start = index + 1
+        if sentence and (source := _excerpt(sentence, statement, kind)):
+            return source
+    if source := _excerpt(query[start:].strip(), statement, kind):
+        return source
+    raise PreferenceError("patient_statement_required")
+
+
+def _excerpt(sentence: str, statement: str, kind: str) -> str | None:
+    # 允许省略独立前导语、保存请求和句末标点。数字、时态、否定和口语重复须逐字保留。
+    if not sentence or sentence.endswith(("?", "？")):
+        return None
+    body = sentence.rstrip("。！!；;.")
+    value = statement.strip().rstrip("。！!；;.")
+    if len(value) < 2:
+        return None
+    offset = body.find(value)
+    if offset < 0 or (offset and not body[:offset].rstrip().endswith(("，", ",", "：", ":"))):
+        return None
+    rest = body[offset + len(value) :].strip()
+    if rest:
+        if not rest.startswith(("，", ",")):
+            return None
+        # 医疗自述不在逗号处截取，避免删除“现在已没有”等必要限定。
+        if kind in _CLINICAL and rest[1:].strip() not in ("请记住", "记一下", "帮我记一下"):
+            return None
+    suffix = sentence[len(body) :]
+    if kind == "routine" and len(value + suffix) <= 240:
+        return value + suffix
+    return value + suffix if statement.strip() == value + suffix else value
 
 
 def patient_statement(ctx, args: HealthArgs) -> HealthItem:
-    """以本轮完整原句为唯一来源，不用模型归纳、历史消息或工具返回补齐自述。"""
-    raw = ctx.query
-    # 仅更正已展示的条目时允许独立的更正前缀。不从前后矛盾的两句话中猜测。
-    if args.action == "update":
-        raw = _UPDATE_PREFIX.sub("", raw, count=1)
-    query = _normalized(raw)
-    if _DECLINED.search(query):
+    """语义由 Agent 逐项判定。服务端只接受结构一致、可定位到本轮原文的自述。"""
+    content = args.content
+    if content.basis == "declined":
         raise PreferenceError("patient_declined_memory")
-    kind = args.content.kind
-    statement = _source_sentence(raw, args.content.statement, kind)
-    if not statement:
+    if content.basis == "ineligible" or contains_private_data(ctx.query):
         raise PreferenceError("patient_statement_required")
-    text = _normalized(statement).rstrip("。!;.")
-    # “大概30分钟左右吧”修饰时长，不等于“大概有某种疾病”。
-    if kind == "routine":
-        text = _APPROXIMATE.sub("", _SOFT_ENDING.sub(r"\g<amount>", text))
-    if (
-        _excluded(query)
-        or _CORRECTION.search(query)
-        or not re.match(r"^(?:我(?!们)|本人|i\b|my\b)", text)
-        or _QUESTION_OR_REQUEST.search(text)
-    ):
-        raise PreferenceError("patient_statement_required")
-    topics = topics_for(text)
-    goal = bool(_GOAL.search(text))
-    if kind in _CLINICAL:
-        if kind not in topics or goal or not _medical_claim(text, kind):
+    if (content.basis == "self_correction") != (args.action == "update"):
+        raise PreferenceError("memory_update_ambiguous")
+    if content.kind in _CLINICAL:
+        if content.topic != content.kind:
             raise PreferenceError("statement_kind_mismatch")
-        # 非时效性类别不能绕过症状和用药的复核期，药物过敏不代表正在服药。
-        if "symptom" in topics and kind != "symptom":
-            raise PreferenceError("statement_kind_mismatch")
-        if "medication" in topics and "allergy" in topics and kind == "medication":
-            raise PreferenceError("statement_kind_mismatch")
-        if kind == "condition" and "medication" in topics:
-            raise PreferenceError("statement_kind_mismatch")
-        topic = kind
-    else:
-        if _CLINICAL.intersection(topics):
-            raise PreferenceError("statement_kind_mismatch")
-        sustained = goal if kind == "goal" else not goal and _REGULAR.search(text)
-        if not topics or _ONE_OFF.search(text) or not sustained:
-            raise PreferenceError("sustained_statement_required")
-        topic = topics[0]
-    days = _REVIEW_DAYS.get(kind)
+    elif content.topic in _CLINICAL:
+        raise PreferenceError("statement_kind_mismatch")
+    statement = _source(ctx.query, content.statement, content.kind)
+    days = _REVIEW_DAYS.get(content.kind)
     review_at = utcnow() + timedelta(days=days) if days else None
-    return HealthItem(kind, topic, statement, ctx.record.run_id, review_at)
+    return HealthItem(content.kind, content.topic, statement, ctx.record.run_id, review_at)

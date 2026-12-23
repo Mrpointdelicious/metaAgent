@@ -4,13 +4,18 @@
 """
 
 import asyncio
+import json
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, messages_from_dict
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict
 
-from meta_agent.memory.schemas import TOOL_NAME
+from meta_agent.contracts import fingerprint
+from meta_agent.memory.acknowledgement import verified_answer
+from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME
 from meta_agent.orchestration.capabilities import bind_access_scope
 from tests.helpers.integration import context
 from tests.helpers.runtime import answers, request, runtime
@@ -62,7 +67,7 @@ def test_unsaved_claim_is_corrected_before_delivery_history_and_replay(
 ):
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
-            calls = [save(statement)] if statement else []
+            calls = [save(statement, eligible=False)] if statement else []
             model = activate(c, [*calls, AIMessage(promise + other)])
             req = request(query, scope=S)
             run = await c.application.execute(req)
@@ -119,7 +124,7 @@ def test_only_current_turn_can_confirm_a_health_write():
             model = activate(c, [save(HABIT), AIMessage("好，我记下了。")])
             first = await c.application.execute(request(HABIT, scope=S))
             assert receipt(model)["code"] == "saved"
-            assert "好，我记下了。" in answers(first.record)
+            assert f"已记录您的自述“{HABIT}”" in answers(first.record)
             activate(c, [AIMessage("我也记住了。")])
             second = await c.application.execute(request("我每天午休。", "r2", scope=S))
             assert second.record.status == "succeeded"
@@ -198,3 +203,121 @@ def test_unrelated_report_recall_and_negative_answers_survive(query, response):
             assert answers(run.record).removeprefix("[Answer:]") == response
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("second", ["rejected", "not_called", "saved", "unchanged"])
+def test_receipt_binds_each_statement_even_if_agent_claims_both_succeeded(second):
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            walk = "我每天散步。"
+            nap = "我今天午休了一次。" if second == "rejected" else "我每天午休。"
+            if second == "unchanged":
+                activate(c, [save(nap, topic="sleep"), AIMessage("[[memory_result]]")])
+                await c.application.execute(request(nap, "seed", scope=S))
+            calls = [save(walk)]
+            if second != "not_called":
+                other = save(nap, topic="sleep", eligible=second != "rejected", call_id="nap-call")
+                if second == "rejected":
+                    calls[0].tool_calls.extend(other.tool_calls)
+                else:
+                    calls.append(other)
+            raw = "您的散步和午休我都记下了。[[memory_result]]\n欢迎继续提问。"
+            model = activate(c, [*calls, AIMessage(raw)])
+            req = request(walk + nap, scope=S)
+            run = await c.application.execute(req)
+            assert run.record.status == "succeeded"
+            results = [
+                json.loads(m.content)
+                for m in model.seen[-1]
+                if isinstance(m, ToolMessage) and m.name == HEALTH_TOOL
+            ]
+            assert results[0]["code"] == "saved"
+            text = answers(run.record)
+            assert "都记下了" not in text and "[[memory_result]]" not in text
+            assert "欢迎继续提问。" in text and "nap-call" not in text
+            assert text.count("我每天散步") == 1
+            if second in ("rejected", "not_called"):
+                assert "午休" not in text
+            else:
+                assert results[1]["code"] == second
+                assert text.count("我每天午休") == 1
+                assert ("已有记录" in text) == (second == "unchanged")
+            assert all(r.get("memory_id", "") not in text for r in results if "memory_id" in r)
+            replay = await c.application.execute(req)
+            assert replay.reused and answers(replay.record) == text
+
+    asyncio.run(check())
+
+
+def test_marker_renders_both_health_and_preference_without_echoing_untrusted_text():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            activate(
+                c,
+                [
+                    tool_call(TOOL_NAME, preference(), call_id="style"),
+                    save(HABIT),
+                    AIMessage("[[memory_result]]\n[[memory_result]]\n报告已保存到报告列表。"),
+                ],
+            )
+            run = await c.application.execute(request(f"以后简短回答。{HABIT}", scope=S))
+            text = answers(run.record)
+            assert text.count(HABIT) == text.count("简短回答") == 1
+            assert "[[memory_result]]" not in text and "报告已保存到报告列表。" in text
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "no_proof",
+        "other_call",
+        "other_tool",
+        "other_args",
+        "other_result",
+        "invalid_id",
+        "invalid_version",
+        "bad_json",
+        "error",
+        "prior_turn",
+    ],
+)
+def test_marker_does_not_trust_forged_stale_or_malformed_results(invalid):
+    call = save(HABIT)
+    args = call.tool_calls[0]["args"]
+    payload = {
+        "status": "success",
+        "code": "saved",
+        "change": "created",
+        "memory_id": str(uuid4()),
+        "version": 1,
+    }
+    if invalid == "invalid_version":
+        payload["version"] = True
+    if invalid == "invalid_id":
+        payload["memory_id"] = "bad"
+    content = "{" if invalid == "bad_json" else json.dumps(payload)
+    result = ToolMessage(
+        content,
+        name=TOOL_NAME if invalid == "other_tool" else HEALTH_TOOL,
+        tool_call_id="other" if invalid == "other_call" else "call-1",
+        status="error" if invalid == "error" else "success",
+    )
+    proof = (
+        HEALTH_TOOL,
+        fingerprint({} if invalid == "other_args" else args),
+        "{}" if invalid == "other_result" else content,
+    )
+    ctx = SimpleNamespace(
+        scope=S,
+        query=HABIT,
+        record=SimpleNamespace(metrics={}, run_id="check"),
+        memory_receipts={} if invalid == "no_proof" else {"call-1": proof},
+    )
+    history = [HumanMessage(HABIT), call, result]
+    if invalid == "prior_turn":
+        history.append(HumanMessage(HABIT))
+    text = verified_answer(ctx, history, "[[memory_result]]\n欢迎继续提问。")
+    assert "当前对话" in text and "欢迎继续提问。" in text
+    assert "[[memory_result]]" not in text and HABIT not in text and "已记录" not in text

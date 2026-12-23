@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover - 仅在启用长期记忆且未安装 l
     create_manage_memory_tool = None
 
 from meta_agent.application.conversations import owner_key
-from meta_agent.contracts import DomainError
+from meta_agent.contracts import DomainError, fingerprint
 from meta_agent.memory.context import render_preferences
 from meta_agent.memory.health import HealthArgs, HealthContent
 from meta_agent.memory.health_service import HEALTH_INSTRUCTIONS, HealthMemoryService
@@ -32,17 +32,13 @@ from meta_agent.memory.schemas import (
     PreferenceError,
     memory_enabled,
 )
+from meta_agent.prompts.registry import load_template
 
 logger = logging.getLogger(__name__)
 
 HEALTH_NAMESPACE = "patient-health-v1"
 
-TOOL_INSTRUCTIONS = """仅保存当前用户明确表达的长期交流偏好：语言、篇幅、排版、语气。
-临时要求不保存。不从医疗工具、历史消息或旧记忆中提取新偏好。
-禁止保存任何医疗信息、原因、用户原话或自由文本，也不能用枚举值编码病情。
-已有同类偏好应更新。删除由系统中台管理，本工具不能删除，不能声称已删除。
-只在工具成功后确认已保存。
-"""
+TOOL_INSTRUCTIONS = load_template("memory_preference_tool").text
 
 
 class PreferenceToolStore(BaseStore):
@@ -161,6 +157,39 @@ class PatientMemoryService:
             logger.warning("patient preference read unavailable")
             return render_preferences(None)
 
+    async def run_once(self, request, handler):
+        """同批各事实独立处理。拒绝后即便模型再发隐藏工具调用，后续批次也不能执行。"""
+        ctx = request.runtime.context
+        call = request.tool_call
+        name, call_id = call["name"], call["id"]
+        args = call.get("args")
+        content = args.get("content") if isinstance(args, dict) else None
+        key = "statement" if name == HEALTH_TOOL else "key"
+        fact = content.get(key) if isinstance(content, dict) else None
+        if isinstance(fact, str):
+            fact = fact.strip().rstrip("。！!；;.")
+        attempt = fingerprint([name, fact or args])
+        call_key = fingerprint(["memory_call_id", call_id])
+        batch = ctx.llm_budget.calls
+        if (
+            name in ctx.memory_rejections
+            and ctx.memory_rejections[name] < batch
+            or attempt in ctx.memory_attempts
+            or not call_id
+            or call_key in ctx.memory_attempts
+        ):
+            ctx.memory_rejections.setdefault(name, batch)
+            return tool_result(request, "memory_retry_blocked")
+        # 预占发生在首次 await 前，避免同一批并行工具两次进入 LangMem。
+        ctx.memory_attempts.update((attempt, call_key))
+        digest = fingerprint(args)
+        result = await self.wrap_tool_call(request, handler)
+        if result.status == "success":
+            ctx.memory_receipts[call_id] = (name, digest, result.content)
+        else:
+            ctx.memory_rejections.setdefault(name, batch)
+        return result
+
     async def wrap_tool_call(self, request, handler):
         ctx = request.runtime.context
         if request.tool_call["name"] == HEALTH_TOOL:
@@ -211,7 +240,7 @@ class PatientMemoryService:
             if result is None:
                 return tool_result(request, "invalid_memory_arguments")
             # 仍尝试补齐上次失败的索引。backfill 只会编码缺失或版本、摘要失效的向量。
-            self.health.saved(ctx)
+            self.health.saved(ctx, result.record.id)
             return tool_result(
                 request,
                 "unchanged" if result.change == "unchanged" else "saved",

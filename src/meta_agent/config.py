@@ -19,6 +19,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from meta_agent.integrations.knowledge import KnowledgeSourceConfig
+from meta_agent.prompts.registry import DEFAULT_VERSION, PROMPT_KEYS, configured_template
 from meta_agent.roles import Role
 
 # 已注册的运行分支；客户端档案只能绑定到这些分支，新增分支时同步这里与 flows 注册表。
@@ -164,9 +165,13 @@ class Settings(BaseSettings):
     agent_model_timeout_seconds: float = Field(default=30, gt=0, le=120)
     agent_tool_output_tokens: int = Field(default=3000, ge=512, le=8000)
     agent_history_tokens: int = Field(default=8000, ge=1024, le=20000)
-    # 自定义 Agent 系统提示词；为空时使用内置 SYSTEM_PROMPT。
-    # 设置后整体替换内置提示词，便于不重建镜像就调整回答边界/风格。
-    agent_system_prompt: str = ""
+    patient_prompt_version: str = DEFAULT_VERSION
+    clinician_prompt_version: str = DEFAULT_VERSION
+    student_prompt_version: str = DEFAULT_VERSION
+    operator_prompt_version: str = DEFAULT_VERSION
+    basic_command_prompt_version: str = DEFAULT_VERSION
+    # 兼容旧版患者全文覆盖。切换到其他患者版本前需先清空。
+    agent_system_prompt: str = Field(default="", repr=False)
     # 普通患者长期偏好及获授权的本人自述。向量配置留空时保留主题查询。
     patient_memory_enabled: bool = False
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
@@ -394,6 +399,17 @@ class Settings(BaseSettings):
             with_file_tokens(lambda: file_values),
             file_secret_settings,
         )
+
+    @model_validator(mode="after")
+    def validate_prompt_versions(self):
+        for key in PROMPT_KEYS:
+            configured_template(self, key)
+        if self.agent_system_prompt:
+            if not self.agent_system_prompt.strip():
+                raise ValueError("AGENT_SYSTEM_PROMPT 不能只含空白")
+            if self.patient_prompt_version != DEFAULT_VERSION:
+                raise ValueError("指定非默认患者提示词版本前需要清空 AGENT_SYSTEM_PROMPT")
+        return self
 
     @field_validator("knowledge_sources")
     @classmethod

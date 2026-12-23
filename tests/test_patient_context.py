@@ -201,19 +201,20 @@ def test_model_context_injects_patient_block() -> None:
     ctx.profile = ROLE_AGENTS.for_role("patient")
     ctx.settings.agent_history_tokens = 8000
     ctx.settings.agent_system_prompt = ""
-    ctx.system_prompt = ""
+    ctx.prompt_bundle = None
     remember_patient_basic(
         ctx,
         PatientBasic(
             status="loaded", source=SOURCE_PROJECT_PROFILE, facts={"sex": "男", "age": "68"}
         ),
     )
-    prompt, history = asyncio.run(model_context(ctx, [], None))
+    built = asyncio.run(model_context(ctx, [], None))
 
-    assert "【患者基本信息" in prompt
-    assert "- 性别：男" in prompt
-    assert "- 年龄：68岁" in prompt
-    assert history == []
+    assert "【患者基本信息" in built.prompt
+    assert "- 性别：男" in built.prompt
+    assert "- 年龄：68岁" in built.prompt
+    assert built.history == []
+    assert not built.preferences
 
 
 @pytest.mark.parametrize(
@@ -362,7 +363,14 @@ def test_profile_cache_and_long_term_recall_share_prompt_but_remain_distinct_in_
         async with runtime(patient_memory_enabled=True) as (c, backend):
             scope = bound_patient(SCOPE)
             statement = "我平时只能在晚饭后锻炼"
-            args = {"content": {"kind": "routine", "statement": statement}}
+            args = {
+                "content": {
+                    "kind": "routine",
+                    "statement": statement,
+                    "topic": "activity",
+                    "basis": "self_report",
+                }
+            }
             activate(c, [tool_call(HEALTH_TOOL, args), AIMessage("已保存。")])
             first = context(c, statement, scope=scope)
             initial = trace_for(first)

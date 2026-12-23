@@ -24,7 +24,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-from meta_agent.agent.context import BASIC_COMMAND_SYSTEM_PROMPT
 from meta_agent.agent.results import collect_agent_results
 from meta_agent.agent.tools import BASIC_COMMAND_TOOLS
 from meta_agent.archive.model import answer_version, invoke_traced_model
@@ -32,6 +31,7 @@ from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import DomainError
 from meta_agent.flows.default.post_process import post_process
 from meta_agent.orchestration.capabilities import CLINICAL_TASKS, require_for_run
+from meta_agent.prompts.registry import configured_template
 
 from .analysis import run_analysis
 from .invite_doctor import run_invite_doctor
@@ -60,9 +60,10 @@ async def _basic_or_command(
         raise DomainError(
             "sub_agent_unavailable", "基础问答与指令子代理暂不可用。", outcome="unavailable"
         )
+    template = configured_template(ctx.settings, "basic_command")
     graph = runtime.sub_agent(
         tool_names=BASIC_COMMAND_TOOLS,
-        system_prompt=BASIC_COMMAND_SYSTEM_PROMPT,
+        system_prompt=template.text,
         name="basic_command",
     )
     answer = await runtime.execute_sub(
@@ -70,7 +71,7 @@ async def _basic_or_command(
         graph,
         goal_id="consultation_room:基础问答与指令",
         emit_answer=False,
-        system_prompt=BASIC_COMMAND_SYSTEM_PROMPT,
+        system_prompt=template,
     )
     collected = await collect_agent_results(ctx)
     result = post_process(ctx, answer, collected, include_timestamp=False)
