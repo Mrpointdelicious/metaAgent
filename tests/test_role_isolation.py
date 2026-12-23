@@ -44,7 +44,7 @@ from tests.test_consultation_sessions import activate, category
 @pytest.mark.parametrize(
     ("role", "agent", "prompt", "permitted", "forbidden"),
     [
-        ("patient", "patient_rehab", "康复科老医生", "search_doctors", "get_patient_profile"),
+        ("patient", "patient_rehab", "智能助手康康", "search_doctors", "get_patient_profile"),
         (
             "clinician",
             "clinician_workspace",
@@ -78,7 +78,7 @@ def test_each_role_runs_its_own_profile(role, agent, prompt, permitted, forbidde
             assert run.record.metrics["branch"] == "default"
             assert prompt in model.seen[0]
             if role != "patient":
-                assert "康复科老医生" not in model.seen[0]
+                assert "智能助手康康" not in model.seen[0]
             tools = {tool.name for tool in available_tools(run.context, build_tools())}
             assert forbidden not in tools and (not permitted or permitted in tools)
             assert not backend.calls and not run.record.action_delivery
