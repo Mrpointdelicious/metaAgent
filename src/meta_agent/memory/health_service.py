@@ -12,7 +12,13 @@ from uuid import UUID
 
 from meta_agent.archive.trace import capture, protect
 from meta_agent.contracts import fingerprint
-from meta_agent.memory.health import HealthScope, patient_statement, recall_allowed, topics_for
+from meta_agent.memory.health import (
+    HealthScope,
+    has_routine_statement,
+    patient_statement,
+    recall_allowed,
+    topics_for,
+)
 from meta_agent.memory.schemas import HEALTH_TOOL, PreferenceError, memory_enabled
 from meta_agent.orchestration.identity import owner_key
 
@@ -30,6 +36,22 @@ _PRIVATE = re.compile(
     r"验证码|密码|身份证|手机号|\d{11,}|[\w.-]+@[\w.-]+",
     re.I,
 )
+
+
+def routine_guidance(ctx) -> str:
+    if (
+        ctx.llm_budget.calls != 1
+        or not memory_enabled(ctx, HEALTH_TOOL)
+        or _PRIVATE.search(ctx.query)
+        or not has_routine_statement(ctx)
+    ):
+        return ""
+    return (
+        "\n本轮有患者本人明确陈述的日常习惯。即使没有说“记住”，也请优先调用 "
+        "manage_patient_health_memory（kind=routine），无需询问是否保存。"
+        "逐字复制本轮习惯原句，包括重复词、约数、否定、时间和句末语气词，勿整理或改写。"
+        "如调用被拒，不要重复提交、猜测故障原因或要求患者重说。"
+    )
 
 
 @dataclass

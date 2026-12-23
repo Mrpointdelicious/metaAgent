@@ -246,13 +246,17 @@ def _routine_key(text: str) -> str:
     return re.sub(r"[, ]", "", text.replace("散散步", "散步"))
 
 
-def _source_sentence(query: str, statement: str, kind: str) -> str | None:
+def _sentences(query: str):
     # 不在逗号、数字小数点或否定词处拆分。最终以患者本轮原文为准。
     for raw in re.split(r"(?<=[。！!；;])|(?<=\.)(?=\s|$)|[\r\n]", query):
         sentence = raw.strip()
         body = sentence.rstrip("。！!；;.")
         text = _SAVE_ENVELOPE.sub("", _FILLER.sub("", body)).strip()
-        source = text + sentence[len(body) :]
+        yield text, text + sentence[len(body) :]
+
+
+def _source_sentence(query: str, statement: str, kind: str) -> str | None:
+    for text, source in _sentences(query):
         if (
             kind == "routine"
             and len(source) <= 240
@@ -262,6 +266,21 @@ def _source_sentence(query: str, statement: str, kind: str) -> str | None:
         if statement in (text, source):
             return statement
     return None
+
+
+def has_routine_statement(ctx) -> bool:
+    """只为通过同一套来源校验的日常习惯提供工具提示，不写入或回显患者原文。"""
+    if len(ctx.query) > 600:
+        return False
+    for _, source in _sentences(ctx.query):
+        if not 2 <= len(source) <= 240 or not _REGULAR.search(_normalized(source)):
+            continue
+        try:
+            patient_statement(ctx, HealthArgs(content={"kind": "routine", "statement": source}))
+        except PreferenceError:
+            continue
+        return True
+    return False
 
 
 def patient_statement(ctx, args: HealthArgs) -> HealthItem:

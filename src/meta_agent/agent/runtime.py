@@ -45,6 +45,7 @@ from meta_agent.domains.scene_instruction import (
 from meta_agent.memory.acknowledgement import verified_answer
 from meta_agent.memory.context import without_health_calls
 from meta_agent.memory.health import asks_about_own_habits
+from meta_agent.memory.health_service import routine_guidance
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
@@ -191,6 +192,8 @@ class RoleContextMiddleware(AgentMiddleware):
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
         if self.memory_service is None or ctx.health_memory_unavailable:
             tools = [tool for tool in tools if tool.name != HEALTH_TOOL]
+        if any(tool.name == HEALTH_TOOL for tool in tools):
+            prompt += routine_guidance(ctx)
         model_input = {
             "prompt": prompt,
             "messages": messages_to_dict(messages),

@@ -101,6 +101,18 @@ def test_health_write_failure_does_not_confirm_save_or_expose_backend_error(monk
     asyncio.run(check())
 
 
+def test_unsaved_correction_does_not_confirm_or_repeat_the_disclaimer():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            activate(c, [AIMessage("已经帮您更正了。我记住了。您还有其他问题吗？")])
+            run = await c.application.execute(request("更正一下，我每天午休半小时。", scope=S))
+            text = answers(run.record)
+            assert "更正了" not in text and "记住了" not in text
+            assert text.count("当前对话") == 1 and "您还有其他问题吗" in text
+
+    asyncio.run(check())
+
+
 def test_only_current_turn_can_confirm_a_health_write():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):

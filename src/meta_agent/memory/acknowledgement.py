@@ -20,6 +20,7 @@ _CLAIM = re.compile(
     r"(?:记住|记下|记好|记牢|记着|记上|记录|保存|存入|存好|存下|写入)|"
     r"(?:保存|记录|存储)(?:好)?了|(?:保存|记录|写入)(?:成功|完成)|"
     r"(?:已(?:经)?|成功)(?:帮您|为您)?(?:改好|设置好|更新好)了|"
+    r"(?:已(?:经)?|成功)(?:帮您|为您)?(?:更正|更新)了|"
     r"(?:已(?:经)?|成功)(?:帮您|为您)?(?:更新|修改|设置)(?:了)?(?:您的)?(?:记忆|偏好|习惯)|"
     r"\bi(?:'ve| have| will|'ll) (?:saved|recorded|remembered|remember|save)\b",
     re.I,
@@ -77,7 +78,10 @@ def verified_answer(ctx, history, answer: str) -> str:
     receipts = dict(_current_receipts(history))
 
     # 将保存状态表述限定为有依据的类别，避免偏好成功时为健康自述背书，反之亦然。
+    corrected = False
+
     def check(match):
+        nonlocal corrected
         sentence = match.group()
         plain = sentence.replace("**", "")
         claim = _CLAIM.search(plain)
@@ -89,6 +93,10 @@ def verified_answer(ctx, history, answer: str) -> str:
         if "记" not in claim.group() and _OTHER.search(sentence) and not _STYLE.search(sentence):
             return sentence
         if "好了" in claim.group() and not _STYLE.search(ctx.query + sentence):
+            return sentence
+        if claim.group().endswith(("更正了", "更新了")) and not (
+            _STYLE.search(ctx.query + sentence) or topics_for(ctx.query + sentence)
+        ):
             return sentence
         if topics_for(sentence):
             tool = HEALTH_TOOL
@@ -103,6 +111,9 @@ def verified_answer(ctx, history, answer: str) -> str:
             return sentence
         if outcome == "unchanged":
             return "这条信息已有记录，本次没有更改。"
+        if corrected:
+            return ""
+        corrected = True
         if re.search(r"[a-zA-Z]", claim.group()):
             return "I can use that in this conversation."
         return "这条信息我会在当前对话中参考，尚未确认长期保存。"

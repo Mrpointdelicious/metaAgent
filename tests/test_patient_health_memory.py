@@ -78,12 +78,26 @@ def test_spoken_routine_retains_source_and_deduplicates_model_variants():
             query = "嗯，" + original + "嗯，以后呢，你就把这个记一下吧。"
             shorter = "我平常喜欢早上出去散步，大概30分钟左右"
             first = await talk(c, query, "spoken", save(shorter))
+            hint = "本轮有患者本人明确陈述的日常习惯"
+            assert hint in first.seen[0][0].content
+            assert hint not in first.seen[-1][0].content
             assert receipt(first)["code"] == "saved"
             assert original in first.seen[-1][0].content
             same = await talk(c, query, "spoken-again", save(original))
             assert receipt(same)["code"] == "unchanged"
             assert receipt(same)["memory_id"] == receipt(first)["memory_id"]
             assert receipt(same)["version"] == 1
+            natural = "我平常上午每天上午出去散散步，就大概30分钟左右吧。"
+            auto = await talk(c, natural, "natural")
+            assert hint in auto.seen[0][0].content
+            assert "无需询问是否保存" in auto.seen[0][0].content
+            for i, other in enumerate(
+                ("我今天早起了一次。", "我平常运动吗？", natural + "不要记。")
+            ):
+                denied = await talk(c, other, f"denied-{i}")
+                assert hint not in denied.seen[0][0].content
+            unbound = await talk(c, natural, "unbound", scope=SCOPE)
+            assert hint not in unbound.seen[0][0].content
 
     asyncio.run(check())
 
