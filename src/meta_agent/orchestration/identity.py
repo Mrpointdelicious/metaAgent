@@ -135,7 +135,6 @@ class TrustedScope:
                 self.patient_ref,
                 self.scope_fingerprint,
                 self.client_id,
-                *([["space", self.space_id]] if self.space_id else []),
                 *([self.resource_grant.scope_key()] if self.resource_grant else []),
                 *([self.policy_scope] if self.policy_scope else []),
             ],
@@ -143,6 +142,11 @@ class TrustedScope:
             separators=(",", ":"),
         )
         return sha256(material.encode()).hexdigest()
+
+    @property
+    def patient_data_scope(self) -> str:
+        """沿用 hc202 会话键，档案快照和本次新建的健康记忆另按空间隔离。"""
+        return fingerprint([self.scope_hash, self.space_id]) if self.space_id else self.scope_hash
 
     def thread_id(self, conversation_id: str) -> str:
         return thread_id_for_scope(

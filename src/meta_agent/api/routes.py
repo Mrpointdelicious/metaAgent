@@ -56,10 +56,7 @@ def _access_inputs(payload: RunAccessRequest, request: Request) -> dict[str, Any
         and not inputs.get("identity_context_token")
         and not inputs.get("resource_context_token")
     ):
-        supplied = inputs.pop("role", None)
-        if supplied not in (None, "", "patient") and not inputs.get("identity"):
-            raise HTTPException(422, "请使用入口身份字段确认角色。")
-        for key in ("tenant_id", "tenantId", "data_scope", "current_business_id"):
+        for key in ("role", "tenant_id", "tenantId", "data_scope", "current_business_id"):
             inputs.pop(key, None)
     return inputs
 

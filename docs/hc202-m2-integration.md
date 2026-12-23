@@ -10,32 +10,9 @@
 4. 在目标配置下运行 `python -m meta_agent.infrastructure.migrate`。本次只扩展既有 `public.patient_preferences` 的枚举约束，兼容“川话”和“四川话”，不改写已有行。该命令本身不会搬迁旧患者范围。
 5. 完成下方身份与数据核对后，再按同一份 Git 提交构建完整镜像。回滚时应同时考虑数据库约束和记忆范围，避免新旧容器交替写入。
 
-## 旧记忆的归属
+## 测试服务器的记忆处理
 
-旧镜像对档案快照单独区分空间。当前分支将空间纳入全局 `scope_hash`，所以同一患者的旧记录可能无法直接命中。禁止省略 `scope_key`、按手机号匹配或放开全体免签患者。
-
-- 签名入口使用已核验的患者本人身份。测试服若沿用免签入口，必须在身份解析完成后核对测试账号的新范围，并将该精确指纹列入 `META_AGENT__PATIENT_MEMORY_UNSIGNED_TEST_SCOPES`。旧镜像没有这项限制。不要把凭证、手机号或指纹提交到仓库。
-- 对每个需保留的范围，在受控环境用一致的角色、租户、接入方、患者绑定、数据范围和空间生成新旧指纹。使用旧记录的 `source_ref` 联查 M1，核对患者、属主、空间和旧范围。下列只读检查以参数化方式执行，参数分别为已核验的 owner、subject、旧 scope 和目标空间。前三项取十六进制文本。
-- 只有归属唯一、且目标范围没有同一 `kind + input_hash` 的行，才可在另行批准的停机迁移事务内调整对应健康记忆的 `scope_key`。保留 `memory_id`、原话、版本及来源，向量按原 ID 关联。缺少来源、跨空间或有冲突的行单独核对。不要重写 M1、M2 或按新身份重放工具。
-
-~~~sql
-SELECT h.kind, h.state, count(*) AS matched_rows
-FROM memory.patient_health_memory h
-JOIN chat.agent_conversation_turn t ON t.turn_id = h.source_ref
-JOIN chat.agent_conversation c ON c.thread_id = t.thread_id
-WHERE h.owner_key = decode(%s, 'hex')
-  AND h.subject_key = decode(%s, 'hex')
-  AND h.scope_key = decode(%s, 'hex')
-  AND c.owner_key = encode(h.owner_key, 'hex')
-  AND c.authorization_scope = encode(h.scope_key, 'hex')
-  AND c.space_id IS NOT DISTINCT FROM %s
-  AND c.role = 'patient' AND c.agent_kind = 'default'
-GROUP BY h.kind, h.state;
-~~~
-
-## 验收
-
-- 新会话首次问候或问称呼时检查档案称呼。模型输入、档案工具摘要及 Trace 档案投影均不包含完整姓名。
-- 记录一条合成习惯。回执通过核验后可简单回答“我记下来了。”，有其他问题时直接回答。另开会话泛问习惯，由 Agent 调用 `read_patient_habits`，只读同一授权范围内最近三条有效习惯或目标。健康自述只插入本轮私有上下文。无召回时不能断言未保存。
-- 患者不能查询他人。医生按姓名核验也必须持有当前就诊的有效授权。历史报告沿用原授权，问诊不开放患者长期记忆。
-- 对照 M1 回答、M2 运行清单与正文，确认应用运行中已封存。此前未采集的正文不能补造。流式和阻塞回复中的动作与报告以实际发送为准。
+- 保持 hc202 的患者身份解析流程。普通患者入口由 AI_WebApi 绑定，免签模式沿用服务端开关，无需逐个账号登记指纹。有身份令牌时继续验证本人。未绑定、非本人或问诊流程不提供长期健康记忆。
+- 会话与桥接别名沿用 hc202 原有键。档案缓存和新健康自述按空间隔离。旧记忆不迁移。
+- 本次切换前先停止旧写入并核实备份。仅对测试库执行一次长期记忆清空，范围为 public.patient_preferences、memory.patient_health_memory 和关联的 memory.agent_memory_embedding。不在启动脚本或常规数据库迁移中清空记忆。
+- 保留患者档案、M1 聊天历史、M2 Trace、原始证据和旧对话上下文。继续旧会话仍可能引用当时聊天的内容。切换后只做服务健康与版本核对，不产生患者测试对话。

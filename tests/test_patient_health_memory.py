@@ -128,7 +128,7 @@ def test_health_memory_uses_existing_patient_binding():
     assert build_health_tool().args["action"]["enum"] == ["create", "update"]
 
 
-def test_unsigned_exception_requires_exact_bound_scope():
+def test_unsigned_patient_uses_resolved_identity_and_server_setting():
     settings = AppTestSettings(patient_memory_enabled=True, patient_identity_require_token=False)
     scope = replace(SCOPE, identity_context_token="", allow_unsigned_patient_identity=True)
     scope = bind_access_scope(scope, settings)
@@ -140,18 +140,12 @@ def test_unsigned_exception_requires_exact_bound_scope():
         assert (denial(candidate, settings, HEALTH_TOOL) is None) is result
         return result
 
-    assert not allowed(scope)
-    settings.patient_memory_unsigned_test_scopes = frozenset({scope.scope_hash})
     assert allowed(scope)
     for change in (
         {"patient_ref": None},
-        {"patient_ref": "other"},
-        {"scope_fingerprint": "new"},
-        {"end_user_id": "other"},
-        {"client_id": "secondary"},
-        {"tenant_id": "other"},
-        {"space_id": "other"},
-        {"policy_scope": "new"},
+        {"scope_fingerprint": ""},
+        {"patient_entry": False},
+        {"allow_unsigned_patient_identity": False},
         {"identity_context_token": " "},
         {"consultation_id": "visit"},
         {"agent_kind": "ai_summary"},
@@ -173,9 +167,6 @@ def test_health_memory_via_patient_chat(settings, auth_headers, monkeypatch, sig
     inputs = {"role": "patient", "patient_identity": S.patient_identity.model_dump()}
     if signed:
         inputs["identity_context_token"] = S.identity_context_token
-    else:
-        bound = bind_access_scope(S, settings)
-        settings.patient_memory_unsigned_test_scopes = frozenset({bound.scope_hash})
     model = RecordingModel(
         messages=iter(
             [
@@ -219,7 +210,7 @@ def test_health_memory_via_patient_chat(settings, auth_headers, monkeypatch, sig
         else:
             other["space_id"] = "other"
         chat("我平时什么时候锻炼？", other)
-        assert HEALTH_TOOL not in model.seen_tools[-1]
+        assert (HEALTH_TOOL in model.seen_tools[-1]) is not signed
         assert HABIT not in model.seen[-1][0].content
 
 

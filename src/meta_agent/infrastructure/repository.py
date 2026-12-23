@@ -213,7 +213,7 @@ class Repository:
         snapshot = await self.get_raw("conversations", thread_id, "state")
         if not snapshot or snapshot["expires_at"] <= utcnow().timestamp():
             return None
-        return ConversationState.model_validate(snapshot["value"]), snapshot["last_turn_id"]
+        return ConversationState.model_validate(snapshot["value"]), snapshot.get("last_turn_id")
 
     async def conversation(self, thread_id: str) -> ConversationState:
         snapshot = await self.context_snapshot(thread_id)

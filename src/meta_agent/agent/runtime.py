@@ -474,7 +474,7 @@ class SingleAgentRuntime:
                     and ctx.scope.has_patient
                     and tool_allowed(ctx, "get_patient_profile")
                 ):
-                    ctx.patient_basic_scope = ctx.scope.scope_hash
+                    ctx.patient_basic_scope = ctx.scope.patient_data_scope
                     await ensure_patient_basic(ctx, lambda: _fetch_patient_profile(ctx))
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"

@@ -41,7 +41,7 @@ def make_ctx(*, enabled: bool = True, ttl: int = 300, timeout: float = 3.0):
     )
     return SimpleNamespace(
         scope=scope,
-        patient_basic_scope=scope.scope_hash,
+        patient_basic_scope=scope.patient_data_scope,
         repository=SimpleNamespace(evidence=AsyncMock(return_value=evidence)),
         settings=SimpleNamespace(
             patient_basic_enabled=enabled,
@@ -253,7 +253,7 @@ def test_cached_snapshot_is_bound_to_profile_access_patient_and_scope():
             replace(original, allowed_tools=frozenset()),
         ):
             ctx.scope = other
-            ctx.patient_basic_scope = other.scope_hash
+            ctx.patient_basic_scope = other.patient_data_scope
             assert patient_basic_prompt(ctx) == ""
             fetch = AsyncMock(return_value=PatientBasic(status="skipped"))
             await ensure_patient_basic(ctx, fetch, now=120)

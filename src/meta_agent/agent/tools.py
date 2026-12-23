@@ -336,7 +336,7 @@ async def _read(ctx, name, args):
         )
     )
     cached = (
-        await ctx.repository.get("cache", ctx.scope.scope_hash, key)
+        await ctx.repository.get("cache", ctx.scope.patient_data_scope, key)
         if name == "get_patient_profile" and not refresh
         else None
     )
@@ -384,7 +384,7 @@ async def _read(ctx, name, args):
     if name == "get_patient_profile" and body["status"] == "success":
         await ctx.repository.put(
             "cache",
-            ctx.scope.scope_hash,
+            ctx.scope.patient_data_scope,
             key,
             {"evidence_id": evidence.evidence_id},
             ctx.settings.cache_ttl_seconds,

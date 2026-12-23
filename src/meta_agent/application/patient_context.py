@@ -35,7 +35,7 @@ def patient_basic_allowed(ctx: RunContext) -> bool:
     excluded = getattr(client, "excluded_tools", ())
     return (
         ctx.settings.patient_basic_enabled
-        and ctx.patient_basic_scope == scope.scope_hash
+        and ctx.patient_basic_scope == scope.patient_data_scope
         and scope.has_patient
         and ordinary_patient_scope(scope)
         and ctx.record.metrics.get("branch", "default") == "default"
@@ -64,7 +64,7 @@ def patient_salutation_allowed(ctx: RunContext) -> bool:
 
 async def _restore(ctx: RunContext, current: float) -> PatientBasic | None:
     state = ctx.memory.get_variable(PATIENT_BASIC_KEY)
-    if not isinstance(state, dict) or state.get("scope_hash") != ctx.scope.scope_hash:
+    if not isinstance(state, dict) or state.get("scope_hash") != ctx.scope.patient_data_scope:
         return None
     cached = PatientBasic.from_state(state)
     if cached is None or cached.patient_ref != ctx.scope.patient_ref:
@@ -168,7 +168,7 @@ def remember_patient_basic(
     if stamped.status != "skipped":
         state = stamped.to_state()
         state.pop("facts")
-        state["scope_hash"] = ctx.scope.scope_hash
+        state["scope_hash"] = ctx.scope.patient_data_scope
         if patient_salutation_allowed(ctx):
             state["salutation_requested"] = True
         ctx.memory.set_variable(PATIENT_BASIC_KEY, state)
@@ -185,7 +185,7 @@ def patient_basic_prompt(ctx: RunContext) -> str:
         or not patient_basic_allowed(ctx)
         or basic.patient_ref != ctx.scope.patient_ref
         or (ctx.memory.get_variable(PATIENT_BASIC_KEY) or {}).get("scope_hash")
-        != ctx.scope.scope_hash
+        != ctx.scope.patient_data_scope
     ):
         return ""
     max_chars = int(getattr(ctx.settings, "patient_basic_max_chars", 700))

@@ -57,7 +57,7 @@ def _scope(ctx):
         raise PreferenceError("health_memory_not_authorized")
     scope = ctx.scope
     return HealthScope(
-        owner_key(scope), fingerprint([scope.tenant_id, scope.patient_ref]), scope.scope_hash
+        owner_key(scope), fingerprint([scope.tenant_id, scope.patient_ref]), scope.patient_data_scope
     )
 
 
