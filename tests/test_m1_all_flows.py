@@ -356,7 +356,8 @@ def test_patient_preferences_only_available_in_default_flow(monkeypatch):
             )
             assert ordinary.record.status == "succeeded"
             assert TOOL_NAME in model.seen_tools[0]
-            assert '"value":"detailed"' in model.seen[-1][0].content
+            assert "<response_style>解释详细些。</response_style>" in model.seen[-1][0].content
+            assert "<recalled_preferences>" not in model.seen[-1][0].content
 
             model = activate_with_preferences(
                 c, [AIMessage(category()), AIMessage("问诊室回答"), AIMessage("AI 问诊回答")]

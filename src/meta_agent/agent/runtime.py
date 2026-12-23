@@ -44,7 +44,6 @@ from meta_agent.domains.scene_instruction import (
 )
 from meta_agent.memory.acknowledgement import verified_answer
 from meta_agent.memory.context import without_health_calls
-from meta_agent.memory.health import asks_about_own_habits
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
@@ -97,7 +96,6 @@ class RoleContextMiddleware(AgentMiddleware):
         except DomainError as exc:
             capture("decision", origin="rule", decision_kind="budget_denied", rule_id=exc.code)
             raise
-        tools = available_tools(ctx, request.tools)
         profile = ctx.profile
         route = classify_business_query(ctx.query)
         if "patient.read" not in profile.capabilities:
@@ -106,11 +104,19 @@ class RoleContextMiddleware(AgentMiddleware):
                 history=route.history and "history.open" in profile.capabilities,
                 hospital_ops=route.hospital_ops and "hospital.metrics" in profile.capabilities,
             )
+        with span("context", "agent_context"):
+            built = await model_context(ctx, request.messages, self.memory_service)
+        # 两个记忆数据源在组装上下文时分别确认可用性，再按本轮状态选择工具。
+        tools = available_tools(ctx, request.tools)
+        if self.memory_service is None:
+            tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
+        if self.memory_service is None or self.memory_service.health is None:
+            tools = [
+                tool for tool in tools if tool.name not in {HEALTH_TOOL, "read_patient_memory"}
+            ]
         if route.scene:
             # A preview can never satisfy an explicit request to execute an action.
             tools = [tool for tool in tools if tool.name != "resolve_scene_instruction"]
-        with span("context", "agent_context"):
-            built = await model_context(ctx, request.messages, self.memory_service)
         messages = built.history
         private_blocks = built.private_blocks
         prompt = built.prompt + f"\n当前时间：{utcnow().isoformat()}。"
@@ -118,14 +124,8 @@ class RoleContextMiddleware(AgentMiddleware):
         read = ctx.memory_read
         if read is not None:
             prompt += "\n" + load_template("memory_read").text
-        if not (route.patient or route.scene or route.navigation_question) and (
-            (read is not None and read.memory_only)
-            or (
-                read is None
-                and any(block.startswith("\n<patient_health_memory>") for block in private_blocks)
-                and asks_about_own_habits(ctx.query)
-            )
-        ):
+        ordinary = not (route.patient or route.scene or route.navigation_question)
+        if ordinary and read is not None and read.memory_only:
             route = replace(route, knowledge=False)
             tools = [tool for tool in tools if tool.name != "search_knowledge"]
         knowledge_tool = next((t.name for t in tools if t.name == "search_knowledge"), None)
@@ -136,7 +136,17 @@ class RoleContextMiddleware(AgentMiddleware):
                 f"（{knowledge_tool}）{domain}按知识库内容回答，不要凭常识编造电梯、楼梯、"
                 "走廊等路线。"
             )
-        if is_knowledge_question(ctx.query) and knowledge_tool:
+        if (
+            ordinary
+            and route.knowledge
+            and knowledge_tool
+            and read is None
+            and any(tool.name == "read_patient_memory" for tool in tools)
+        ):
+            # 首次判断由 Agent 完成，避免把“我的习惯是什么”强制分派给知识库。
+            route = replace(route, knowledge=False)
+            prompt += "\n" + load_template("memory_knowledge").text
+        elif is_knowledge_question(ctx.query) and knowledge_tool:
             prompt += (
                 "\n本轮用户输入是介绍/说明/功能类问题，请先调用资料检索工具"
                 f"（{knowledge_tool}）检索知识库，不要还没检索就先反问用户或凭通用知识作答；"
@@ -191,16 +201,6 @@ class RoleContextMiddleware(AgentMiddleware):
         # 功能令牌的专属边界追加在通用约束之后：只能收窄能力，不能覆盖安全规则。
         if built.bundle.suffix:
             prompt += "\n" + built.bundle.suffix
-        if self.memory_service is None or ctx.preference_unavailable:
-            tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
-        if (
-            self.memory_service is None
-            or self.memory_service.health is None
-            or ctx.health_memory_unavailable
-        ):
-            tools = [
-                tool for tool in tools if tool.name not in {HEALTH_TOOL, "read_patient_memory"}
-            ]
         if ctx.memory_rejections:
             tools = [tool for tool in tools if tool.name not in ctx.memory_rejections]
         if ctx.llm_budget.calls == 1 and any(tool.name == HEALTH_TOOL for tool in tools):
@@ -558,6 +558,7 @@ class SingleAgentRuntime:
         finally:
             CURRENT_RUN.reset(token)
             ctx.memory_read = None
+            ctx.preference_read_hit = False
             ctx.memory_receipts.clear()
             ctx.memory_attempts.clear()
             ctx.memory_rejections.clear()

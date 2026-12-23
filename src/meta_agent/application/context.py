@@ -89,6 +89,7 @@ class RunContext:
     preference_owner: str | None = None
     preference_snapshot: Any = field(default=None, repr=False)
     memory_read: "MemoryReadArgs | None" = None
+    preference_read_hit: bool = False
     preference_unavailable: bool = False
     health_session: "HealthSession | None" = field(default=None, repr=False)
     health_memory_unavailable: bool = False

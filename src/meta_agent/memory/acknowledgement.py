@@ -120,6 +120,24 @@ def _unverified_promise(sentence):
     return False
 
 
+def _without_write_proof(ctx, *, english=False) -> str:
+    """回问被拦下时只说明本轮所查偏好是否可见，不为新写入背书。"""
+    read = getattr(ctx, "memory_read", None)
+    if (
+        read is not None
+        and read.memory_only
+        and read.category == "preferences"
+        and not read.also
+        and not ctx.memory_attempts
+        and not ctx.memory_rejections
+        and not ctx.memory_receipts
+    ):
+        if ctx.preference_read_hit:
+            return "I can see your previous preferences." if english else "您的回复偏好还在。"
+        return "I can't confirm that yet." if english else "我现在还无法确认这项偏好。"
+    return "Understood." if english else "明白了。"
+
+
 def verified_answer(ctx, history, answer: str) -> str:
     if (
         not ordinary_patient_scope(ctx.scope)
@@ -129,7 +147,7 @@ def verified_answer(ctx, history, answer: str) -> str:
 
     # 单独的占位符可以请求回执。模型自己的保存承诺不能借另一项的成功作背书。
     if _MARKER in answer and not answer.replace(_MARKER, "").strip(_PUNCTUATION):
-        return "我记下来了。" if _confirmed_save(ctx, history) else "明白了。"
+        return "我记下来了。" if _confirmed_save(ctx, history) else _without_write_proof(ctx)
 
     # 有其他业务答复时静默处理记忆，只保留正常答复。
     result = []
@@ -152,4 +170,4 @@ def verified_answer(ctx, history, answer: str) -> str:
     text = "".join(result)
     if text == answer:
         return answer
-    return text.strip() or ("Understood." if answer.isascii() else "明白了。")
+    return text.strip() or _without_write_proof(ctx, english=answer.isascii())

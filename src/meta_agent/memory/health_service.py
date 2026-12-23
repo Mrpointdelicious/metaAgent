@@ -160,7 +160,9 @@ class HealthMemoryService:
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
                 if read is not None:
-                    structured = await self.repository.by_kind(session.scope, read.kinds)
+                    structured = await self.repository.by_kind(
+                        session.scope, read.kinds, topic=read.topic
+                    )
                     semantic = []
                 else:
                     topics = topics_for(ctx.query)
@@ -187,20 +189,22 @@ class HealthMemoryService:
             return ""
         if not rows:
             return ""
-        session.visible = {row.id: row.version for row in rows}
+        # 单纯回问无需更正记录，不向模型暴露可用于更新的标识。
+        allow_correction = read is None or not read.memory_only
+        if allow_correction:
+            session.visible = {row.id: row.version for row in rows}
         items = []
         for row in rows:
             protect(row.item.statement)
-            items.append(
-                {
-                    "id": str(row.id),
-                    "version": row.version,
-                    "kind": row.item.kind,
-                    "source": "本人自述",
-                    "recorded_at": row.updated_at.isoformat(),
-                    "statement": row.item.statement,
-                }
-            )
+            item = {
+                "kind": row.item.kind,
+                "source": "本人自述",
+                "recorded_at": row.updated_at.isoformat(),
+                "statement": row.item.statement,
+            }
+            if allow_correction:
+                item.update(id=str(row.id), version=row.version)
+            items.append(item)
         capture(
             "context.memory",
             included=True,

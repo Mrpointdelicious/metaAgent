@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -51,10 +51,16 @@ ALLOWED_VALUES = {
 }
 
 
+PreferenceKey = Literal["language", "answer_length", "answer_format", "tone", "emotion"]
+LifestyleTopic = Literal["activity", "sleep", "diet", "other"]
+ClinicalTopic = Literal["condition", "allergy", "symptom", "medication"]
+PersonalCategory = Literal["preferences", "habits", "goals"]
+
+
 class Preference(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    key: Literal["language", "answer_length", "answer_format", "tone", "emotion"]
+    key: PreferenceKey
     value: Literal[
         "zh-CN",
         "en",
@@ -99,30 +105,53 @@ class MemoryReadArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    category: Literal["preferences", "habits", "goals", "health", "all"]
-    topic: Literal["condition", "allergy", "symptom", "medication"] | None = None
+    category: Literal[PersonalCategory, "health", "all"]
+    topic: Literal[PreferenceKey, "voice", LifestyleTopic, ClinicalTopic] | None = Field(
+        default=None, description="单类内按需缩小范围。voice 合查语气和音色情感"
+    )
+    also: PersonalCategory | None = Field(
+        default=None, description="明确同时问两类非医疗信息时指定第二类，不与 topic 或 all 合用"
+    )
     memory_only: bool = Field(
         default=True, strict=True, description="同轮还需要业务操作或建议时为 false"
     )
 
     @model_validator(mode="after")
     def validate_topic(self):
-        if self.topic is not None and self.category != "health":
-            raise ValueError("topic_requires_health")
+        if self.also is not None and (
+            self.category not in get_args(PersonalCategory)
+            or self.category == self.also
+            or self.topic is not None
+        ):
+            raise ValueError("invalid_memory_categories")
+        topics = {
+            "preferences": (*get_args(PreferenceKey), "voice"),
+            "habits": get_args(LifestyleTopic),
+            "goals": get_args(LifestyleTopic),
+            "health": get_args(ClinicalTopic),
+            "all": (),
+        }
+        if self.topic is not None and self.topic not in topics[self.category]:
+            raise ValueError("invalid_memory_topic")
         return self
+
+    @property
+    def preference_keys(self) -> tuple[str, ...]:
+        if self.category not in ("preferences", "all") and self.also != "preferences":
+            return ()
+        if self.topic == "voice":
+            return ("tone", "emotion")
+        return (self.topic,) if self.topic else get_args(PreferenceKey)
 
     @property
     def kinds(self) -> tuple[str, ...]:
         if self.category == "health":
-            if self.topic:
-                return (self.topic,)
-            return ("condition", "allergy", "symptom", "medication")
-        return {
-            "preferences": (),
-            "habits": ("routine",),
-            "goals": ("goal",),
-            "all": ("routine", "goal"),
-        }[self.category]
+            return (self.topic,) if self.topic else get_args(ClinicalTopic)
+        return tuple(
+            kind
+            for category, kind in (("habits", "routine"), ("goals", "goal"))
+            if self.category in (category, "all") or self.also == category
+        )
 
 
 class MemoryArgs(BaseModel):

@@ -130,7 +130,8 @@ def test_agent_updates_context_and_preserves_medical_history_evidence_and_checkp
             assert "糖尿病" not in json.dumps(
                 [i.content.model_dump() for i in items], ensure_ascii=False
             )
-            assert "detailed" in model.seen[1][0].content
+            assert "<response_style>解释详细些。</response_style>" in model.seen[1][0].content
+            assert str(items[0].id) not in model.seen[1][0].content
             assert "3句话以内" not in model.seen[1][0].content
             assert "仅是交流偏好，不是医疗事实" in model.seen[1][0].content
             result = memory_results(model.seen[1])[0]
@@ -168,7 +169,8 @@ def test_shared_account_preferences_across_conversations_and_query_scopes():
             await c.application.execute(
                 request("你好", "r2", scope=other_scope, conversation="another")
             )
-            assert '"value":"short"' in model.seen[0][0].content
+            assert "<response_style>回答简短些。</response_style>" in model.seen[0][0].content
+            assert "<recalled_preferences>" not in model.seen[0][0].content
             for scope in [
                 replace(SCOPE, end_user_id="another"),
                 replace(SCOPE, tenant_id="another"),
@@ -299,12 +301,15 @@ def test_each_model_context_read_uses_latest_store_values():
             await service.repository.apply(
                 owner_key(SCOPE), MemoryArgs.model_validate(preference()), uuid4()
             )
-            assert '"value":"short"' in await service.model_context(ctx)
+            assert "<response_style>回答简短些。</response_style>" in await service.model_context(
+                ctx
+            )
             await service.repository.apply(
                 owner_key(SCOPE), MemoryArgs.model_validate(preference("detailed")), uuid4()
             )
             text = await service.model_context(ctx)
-            assert '"value":"detailed"' in text and '"value":"short"' not in text
+            assert "<response_style>解释详细些。</response_style>" in text
+            assert "<response_style>回答简短些。" not in text
 
     asyncio.run(check())
 
@@ -367,7 +372,7 @@ def test_container_wires_memory_service_into_agent(monkeypatch):
             assert "English" in answers(run.record)
             snapshot = await c.patient_memory.repository.snapshot(owner_key(SCOPE))
             assert snapshot.items[0].content.value == "en"
-            assert '"value":"en"' in model.seen[1][0].content
+            assert "<response_style>使用英文。</response_style>" in model.seen[1][0].content
 
     asyncio.run(check())
 

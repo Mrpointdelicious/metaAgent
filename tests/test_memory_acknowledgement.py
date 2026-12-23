@@ -20,7 +20,7 @@ from meta_agent.orchestration.capabilities import bind_access_scope
 from tests.helpers.integration import context
 from tests.helpers.runtime import answers, request, runtime
 from tests.test_archive_model import payloads, trace_for
-from tests.test_patient_health_memory import HABIT, S, receipt, save
+from tests.test_patient_health_memory import HABIT, S, read_memory, receipt, save
 from tests.test_patient_memory import activate, memory_results, preference
 from tests.test_single_agent import tool_call
 
@@ -86,6 +86,51 @@ def test_unsaved_claim_is_corrected_before_delivery_history_and_replay(
             replay = await c.application.execute(req)
             assert replay.reused and answers(replay.record) == answers(run.record)
             assert len(model.seen) == len(calls) + 1
+
+    asyncio.run(check())
+
+
+def test_recall_existing_style_is_not_a_new_write_or_an_unverified_promise(monkeypatch):
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            length = tool_call(TOOL_NAME, preference())
+            length.tool_calls.extend(
+                tool_call(TOOL_NAME, preference("happy", "emotion"), "emotion").tool_calls
+            )
+            activate(c, [length, AIMessage("[[memory_result]]")])
+            first = await c.application.execute(request("以后简短一点，开心一点。", "set", scope=S))
+            assert answers(first.record).removeprefix("[Answer:]") == "我记下来了。"
+            write = AsyncMock()
+            monkeypatch.setattr(c.patient_memory.repository, "apply", write)
+            model = activate(
+                c,
+                [read_memory("preferences"), AIMessage("记住了，以后我说话简短些，语气也高兴些。")],
+            )
+            run = await c.application.execute(request("那我提的要求你们记住了吧？", "ask", scope=S))
+            assert answers(run.record).removeprefix("[Answer:]") == "您的回复偏好还在。"
+            assert run.context.memory_read is None and not run.context.preference_read_hit
+            assert run.record.metrics["voice_emotion"] == "happy"
+            assert "<recalled_preferences>" not in model.seen[0][0].content
+            prompt = model.seen[-1][0].content
+            assert '"value":"happy"' in prompt and '"value":"short"' in prompt
+            voice = activate(
+                c, [read_memory("preferences", topic="voice"), AIMessage("您希望语气开心些。")]
+            )
+            run = await c.application.execute(request("我喜欢什么语气？", "voice", scope=S))
+            prompt = voice.seen[-1][0].content
+            assert '"value":"happy"' in prompt and '"value":"short"' not in prompt
+            assert "您希望语气开心些。" in answers(run.record)
+            missing = activate(
+                c, [read_memory("preferences", topic="answer_format"), AIMessage("我记住了。")]
+            )
+            run = await c.application.execute(request("我的排版要求还记得吗？", "empty", scope=S))
+            assert "<recalled_preferences>" not in missing.seen[-1][0].content
+            assert "无法确认" in answers(run.record)
+            activate(c, [read_memory("preferences"), AIMessage("[[memory_result]]")])
+            run = await c.application.execute(request("我之前的要求呢？", "bad-marker", scope=S))
+            assert_no_promise(answers(run.record))
+            assert "您的回复偏好还在。" in answers(run.record)
+            write.assert_not_awaited()
 
     asyncio.run(check())
 
