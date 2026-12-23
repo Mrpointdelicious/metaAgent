@@ -52,6 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Chat-Response-Format", "X-Run-ID"],
     )
     if resolved_settings.chat_archive_enabled:
         application.add_middleware(TransportMiddleware)

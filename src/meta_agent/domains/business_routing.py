@@ -104,10 +104,25 @@ _SCALE_TIME = re.compile(
 # 智能步道/旅途是 IReTour，不是下肢机器人 IReGo；别名必须点名到 iretour 工具。
 _TOUR = re.compile(r"iretour|多功能智能康复步道|智能步道|步道机器人|步道|旅途", re.I)
 
+# 本院/产品/设备/场景锚点：介绍类问题一旦带上这些词，就仍走资料检索，
+# 因为楼层布局、按钮功能、设备用法等答案必须以当前医院发布资料为准，不能用通用知识编造。
+# 不含任何锚点的「介绍X / X是什么 / X在哪」才是通用常识（外部地理、高校、通识科普），
+# 允许直接用通用知识回答，不再强制检索本院资料库。
+_LOCAL_KNOWLEDGE_ANCHOR = re.compile(
+    r"楼|层|大厅|入口|房间|区域|评估室|训练室|诊室|科室|中心|电梯|楼梯|走廊|卫生间|前台|挂号处|"
+    r"按钮|界面|菜单|页面|个人中心|左上角|摄像头|投屏|视角|屏幕|场景|视角|"
+    r"设备|仪器|机器人|步道|旅途|元宇宙|头盔|手柄|"
+    r"挂号|医生|门诊|住院|本院|咱们医院|这家医院|贵院|康复|问诊|院区|医院|"
+    r"健康|运动|锻炼|体能|饮食|用药|治疗|症状|疾病|训练|睡眠",
+    re.I,
+)
+
 
 @dataclass(frozen=True)
 class BusinessRoute:
     knowledge: bool = False
+    # 通用常识类知识问题（外部地理/高校/通识）：可直接用通用知识回答，不强制检索本院资料。
+    general_knowledge: bool = False
     navigation_question: bool = False
     scene: bool = False
     history: bool = False
@@ -136,6 +151,12 @@ class BusinessRoute:
         if self.navigation_question:
             hints.append(
                 "用户在问路而非要求移动；检索product资料（场景库）说明路线，不编造电梯、楼梯或点位。"
+            )
+        elif self.general_knowledge:
+            hints.append(
+                "本轮是通用常识问题（外部地理、高校、通识等），与本院布局/设备/服务无关："
+                "可直接用通用知识简洁回答，不必检索本院资料库；资料库没有相关信息也不算缺失，"
+                "回答完即可，不要反问用户身体是否舒服，也不要把话题拐到康复或就诊上。"
             )
         elif self.knowledge:
             hints.append("介绍、说明、是什么、怎么用等问题先检索知识资料；依据原文和真实来源回答。")
@@ -202,6 +223,7 @@ def classify_business_query(query: str) -> BusinessRoute:
     flags = dict.fromkeys(
         (
             "knowledge",
+            "general_knowledge",
             "navigation_question",
             "scene",
             "history",
@@ -285,4 +307,18 @@ def classify_business_query(query: str) -> BusinessRoute:
         # 整句没有任何业务关键词，只是「查」「好」这类承接词：标记为省略追问，
         # 让模型沿用上一轮对象，而不是当成闲聊或重新问一遍。
         flags["followup"] = True
+    # 通用常识判定：是介绍/是什么/在哪类知识问题，但整句不含本院空间/界面/设备/服务锚点，
+    # 且不掺杂患者、运营、导航、历史、场景动作。这类问题可直接用通用知识作答，
+    # 不再强制检索本院资料库（外部地理、高校、通识科普等）。
+    if (
+        flags["knowledge"]
+        and not flags["navigation_question"]
+        and not flags["patient"]
+        and not flags["hospital_ops"]
+        and not flags["history"]
+        and not flags["scene"]
+        and not flags["uncertain"]
+        and not _LOCAL_KNOWLEDGE_ANCHOR.search(text)
+    ):
+        flags["general_knowledge"] = True
     return BusinessRoute(**flags)

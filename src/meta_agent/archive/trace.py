@@ -237,6 +237,9 @@ class RunTrace:
         if self.sealed:
             return None
         self.seq += 1
+        # 需要采集的内容投影失败时保留占位事件，不能把本轮封存为完整。
+        if _state == "unavailable":
+            self.gap(_reason or "projection_unavailable")
         try:
             op = _parent.get() if _trace.get() is self else None
             scrub = self.scrub

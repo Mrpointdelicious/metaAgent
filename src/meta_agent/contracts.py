@@ -465,6 +465,19 @@ class ConversationState(StrictModel):
         self.variables.pop(key, None)
 
 
+class ReportLinks(StrictModel):
+    display_url: str | None = None
+    page_url: str | None = None
+
+
+class AnswerView(StrictModel):
+    """当前运行的展示数据，历史仍由 M1 负责投影与授权。"""
+
+    text: str
+    report_links: dict[str, ReportLinks] = Field(default_factory=dict)
+    open_history_task_id: str | None = None
+
+
 class HistoryTurn(StrictModel):
     turn_id: str
     seq: int = Field(default=0, ge=0)

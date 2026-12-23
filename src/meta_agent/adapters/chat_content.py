@@ -5,9 +5,11 @@
 
 import json
 import re
-from urllib.parse import unquote
+from datetime import datetime
+from urllib.parse import unquote, urlsplit
 
 from meta_agent.adapters.text import model_text
+from meta_agent.contracts import OutboundEvent, ReportLinks, RunRecord
 
 _TIMESTAMP = re.compile(r"^\[timestamp=(\d{1,20}(?:\.\d{1,9})?)\]")
 _IMAGE = re.compile(r"!\[([^\]\r\n]*)\]\([^\r\n)]*\)?")
@@ -19,6 +21,7 @@ _LEGACY_COMMAND = re.compile(
     r"^(?:\[(?:[Cc]web|web)\][^\[\s]*|\[(?:Telepor|ScenePoint|ClickPoint|GamePoint):\]\d+)"
 )
 
+_SCENE_CODE = re.compile(r"\[(?:Telepor|ScenePoint|ClickPoint|GamePoint):\][0-9]+")
 _SECRET_NAME = (
     r"access[_-]?grant|(?:identity_context|resource_context|access|refresh|auth|id)[_-]?token|"
     r"web[_-]?yun[_-]?token|maxkbauth|token|authorization|api[_-]?(?:key|token)|password|signature|sig|"
@@ -156,3 +159,71 @@ def display_summary(raw, branch, report_refs=()):
     if report_refs:
         fields["report_artifacts"] = list(report_refs)[:10]
     return fields
+
+
+def _safe_page_url(value: str | None) -> str | None:
+    if not value or _URL_SECRET.search(unquote(value)) or strip_signed_report_urls(value) != value:
+        return None
+    if value.startswith("//") or re.search(r"[\[\]\\\s]", value):
+        return None
+    if not value.startswith("/"):
+        try:
+            parts = urlsplit(value)
+            if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username:
+                return None
+        except ValueError:
+            return None
+    return value
+
+
+def open_history_url(record: RunRecord, task_id: str | None) -> str:
+    """跳转的唯一可信来源是本轮成功的打开历史工具。"""
+    result = record.results.get(task_id) if task_id else None
+    if result is None or result.status != "succeeded":
+        return ""
+    fields = result.outputs
+    if fields.get("tool_name") != "open_chat_history":
+        return ""
+    web = fields.get("web_url")
+    if not isinstance(web, str) or not _safe_page_url(web):
+        return ""
+    command = fields.get("command") or fields.get("legacy_web")
+    if command and command != "[web]" + web:
+        return ""
+    return web
+
+
+def normalize_artifact_item(payload: dict, links: ReportLinks | None, settings) -> dict:
+    from meta_agent.tools.ai_webapi import normalize_artifact_url
+
+    item = dict(payload)
+    if isinstance(item.get("expires_at"), datetime):
+        item["expires_at"] = item["expires_at"].isoformat()
+    display_url = (links and links.display_url) or normalize_artifact_url(settings, item["url"])
+    if display_url and display_url != item["url"]:
+        item["display_url"] = display_url
+    if links and (page_url := _safe_page_url(links.page_url)):
+        item["page_url"] = page_url
+    return item
+
+
+def scene_action(event: OutboundEvent) -> dict | None:
+    payload = event.payload
+    if event.type != "action_ready" or not _SCENE_CODE.fullmatch(payload["command_code"]):
+        return None
+    return {
+        "type": "scene_command",
+        **{key: payload[key] for key in ("action_id", "command_order", "command_code")},
+    }
+
+
+def history_save_failure(record: RunRecord) -> OutboundEvent | None:
+    """聊天事务未确认提交时，全局错误优先于任一已经完成的业务目标。"""
+    return next(
+        (
+            e
+            for e in reversed(record.events)
+            if e.type == "task_failed" and e.payload.get("code") == "chat_history_save_failed"
+        ),
+        None,
+    )

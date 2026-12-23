@@ -21,6 +21,7 @@ class RoleAgentProfile:
     fallback: Literal["legacy", "institution_query", "unavailable"]
     unavailable: str
     version: str = "1"
+    tools: frozenset[str] = frozenset()
 
 
 class RoleAgentRegistry:
@@ -55,6 +56,65 @@ COMMON = frozenset({"knowledge.search", "answer.compose"})
 HOSPITAL = frozenset({"hospital.directory", "hospital.metrics"})
 PARTICIPANT = frozenset({"clinical.basic", "clinical.invite", "clinical.end"})
 FRONT_DESK = frozenset({"history.open", "scene.preview", "scene.act"})
+# 角色工具白名单：每个角色在模型侧只能看到这些工具。
+# 与能力门（capabilities.py，可被 disable_capability_policy 关闭）相互独立，
+# 这是不可被开关绕过的硬隔离层。
+_PATIENT_DATA_TOOLS = frozenset(
+    {
+        "get_patient_profile",
+        "get_patient_consultation",
+        "get_patient_rehab",
+        "get_iretour_patient_context",
+        "get_iretour_patient_history",
+        "get_iretour_session_analysis",
+        "get_iretour_longitudinal_analysis",
+        "generate_iretour_single_session_report",
+        "generate_iretour_longitudinal_report",
+        "get_irecog_patient_context",
+        "get_irecog_patient_history",
+        "get_irecog_session_analysis",
+        "get_irecog_longitudinal_analysis",
+        "generate_irecog_single_session_report",
+        "generate_irecog_longitudinal_report",
+        "get_assessment_patient_context",
+        "get_assessment_patient_history",
+        "get_assessment_result_analysis",
+        "get_assessment_longitudinal_analysis",
+        "generate_assessment_single_report",
+        "generate_assessment_longitudinal_report",
+        "get_irego_patient_history",
+        "get_irego_session_analysis",
+        "get_irego_longitudinal_analysis",
+        "generate_irego_single_session_report",
+        "generate_irego_longitudinal_report",
+    }
+)
+_COMMON_TOOLS = frozenset(
+    {
+        "search_knowledge",
+        "resolve_scene_instruction",
+        "navigate_scene",
+        "open_chat_history",
+    }
+)
+_HOSPITAL_TOOLS = frozenset({"query_hospital_directory", "query_hospital_operations"})
+_MEMORY_TOOLS = frozenset({"manage_patient_preference", "manage_patient_health_memory"})
+
+# 患者：本人数据 + 公共 + 医院 + 记忆 + 找医生。严禁 search_patient_by_name（按姓名查他人）。
+PATIENT_TOOLS = (
+    _PATIENT_DATA_TOOLS
+    | _COMMON_TOOLS
+    | _HOSPITAL_TOOLS
+    | _MEMORY_TOOLS
+    | {"search_doctors", "read_patient_memory"}
+)
+# 医生：患者数据全集 + 公共 + 医院 + 按姓名查患者；无个人偏好/健康记忆工具。
+CLINICIAN_TOOLS = _PATIENT_DATA_TOOLS | _COMMON_TOOLS | _HOSPITAL_TOOLS | {"search_patient_by_name"}
+# 学生：仅资料检索。
+STUDENT_TOOLS = frozenset({"search_knowledge"})
+
+OPERATOR_TOOLS = _HOSPITAL_TOOLS | {"search_knowledge"}
+
 CLINICAL = (
     PARTICIPANT
     | {
@@ -86,15 +146,17 @@ ROLE_AGENTS = RoleAgentRegistry(
         "patient_preferences",
         "legacy",
         "当前患者康复助手暂不可用。",
+        tools=PATIENT_TOOLS,
     ),
     RoleAgentProfile(
         "clinician",
         "clinician_workspace",
         WITH_ROOM | frozenset(FIXED_CLINICAL_CAPABILITIES),
-        COMMON | HOSPITAL | FRONT_DESK | CLINICAL,
+        COMMON | HOSPITAL | FRONT_DESK | CLINICAL | {"patient.read", "patient.search"},
         "session",
         "unavailable",
         "当前医生问诊助手暂不可用。",
+        tools=CLINICIAN_TOOLS,
     ),
     RoleAgentProfile(
         "student",
@@ -104,6 +166,7 @@ ROLE_AGENTS = RoleAgentRegistry(
         "session",
         "unavailable",
         "已识别为学生，当前环境未启用学习助手，暂时不能提供学习辅导。",
+        tools=STUDENT_TOOLS,
     ),
     RoleAgentProfile(
         "operator",
@@ -113,5 +176,6 @@ ROLE_AGENTS = RoleAgentRegistry(
         "session",
         "institution_query",
         "当前机构分析助手暂不可用。",
+        tools=OPERATOR_TOOLS,
     ),
 )

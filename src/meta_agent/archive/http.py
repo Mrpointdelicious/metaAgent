@@ -62,6 +62,26 @@ def accepted_evidence(
     """Only invoked by a domain after validating the envelope, scope and record."""
     if not active():
         return
+    payload = evidence.payload
+    if evidence.tool_name == "get_patient_profile":
+        # 原始响应仍归原证据保存，M2 只接收档案白名单中的字段。
+        from meta_agent.domains.patient_basic import from_profile_tool
+
+        try:
+            projected = from_profile_tool(payload)
+        except Exception:
+            return capture(
+                "evidence.accepted",
+                evidence_id=evidence.evidence_id,
+                endpoint=evidence.tool_name,
+                _state="unavailable",
+                _reason="profile_projection_failed",
+            )
+        payload = {
+            "status": payload.get("status"),
+            "data": {"profile": projected.facts},
+        }
+        scoped = True
     return capture(
         "evidence.accepted",
         evidence_id=evidence.evidence_id,
@@ -71,7 +91,7 @@ def accepted_evidence(
         if cache_hit
         else (call_ids() if backend_call_ids is None else backend_call_ids),
         cache_hit=cache_hit,
-        payload=evidence.payload,
+        payload=payload,
         business_status=evidence.payload.get("status"),
         _state="scoped" if scoped else "full",
         _reason="authorized_projection" if scoped else None,

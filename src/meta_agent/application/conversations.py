@@ -155,7 +155,7 @@ class ConversationSelector(OnlineHistory):
             alias_key = ""
             if source_app:
                 alias_key = fingerprint(
-                    [source_app, caller_id, kind, context, scope.scope_hash, scope.space_id]
+                    [source_app, caller_id, kind, context, scope.scope_hash]
                 )
                 alias = await self.history.alias(owner, alias_key)
                 binding = await self.get(scope, alias) if alias else None

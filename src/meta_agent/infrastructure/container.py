@@ -177,20 +177,31 @@ async def create_container(settings: Settings) -> ServiceContainer:
         agent_runtime = None
         model = None
         if settings.orchestration_mode == "agent":
-            agent_model = create_planner_model(
-                settings.model_copy(
-                    update={
-                        "planner_model": settings.agent_model or settings.planner_model,
-                        "planner_timeout_seconds": settings.agent_model_timeout_seconds,
-                        "planner_max_retries": 0,
-                    }
-                )
-            )
+            from meta_agent.roles import USER_ROLES
+
+            default_model = settings.agent_model or settings.planner_model
+            models = {}
+            role_models = {}
+            for role in USER_ROLES:
+                model_name = getattr(settings, f"{role}_agent_model", "") or default_model
+                if model_name not in models:
+                    models[model_name] = create_planner_model(
+                        settings.model_copy(
+                            update={
+                                "planner_model": model_name,
+                                "planner_timeout_seconds": settings.agent_model_timeout_seconds,
+                                "planner_max_retries": 0,
+                            }
+                        )
+                    )
+                role_models[role] = models[model_name]
+            agent_model = role_models["patient"]
             agent_runtime = SingleAgentRuntime(
                 agent_model,
                 checkpointer=checkpointer,
                 store=store,
                 memory_service=patient_memory,
+                role_models=role_models,
             )
         elif settings.answer_mode == "llm_select":
             model = create_planner_model(

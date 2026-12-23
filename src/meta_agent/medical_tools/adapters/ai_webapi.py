@@ -2,8 +2,8 @@
 创建日期：2026-11-17
 文件功能：将稳定工具请求映射到 AI_WebApi，保留已有患者 v2 身份与数据范围。
 
-注意：患者身份装填（scope.patient_payload）与封套校验仍由 `RunContext.call` 负责，
-这里只做「工具名 → 传输」的映射，避免同一份 payload 被注入两次。
+注意：患者本人身份用 `scope.patient_payload`，医生按当前就诊授权用
+`clinician_patient_payload`；这里统一装填目标患者并校验回包，避免遗漏隔离校验。
 """
 
 from meta_agent.archive.trace import capture
@@ -15,7 +15,11 @@ from meta_agent.medical_tools.contracts import (
 )
 from meta_agent.medical_tools.errors import ToolError
 from meta_agent.medical_tools.registry import DIRECTORY_ENDPOINT, PATIENT_ENDPOINTS
-from meta_agent.orchestration.identity import validate_patient_envelope
+from meta_agent.orchestration.identity import (
+    clinician_patient_payload,
+    validate_clinician_patient_envelope,
+    validate_patient_envelope,
+)
 
 
 class AIWebApiAdapter:
@@ -39,7 +43,10 @@ class AIWebApiAdapter:
             return ToolResult(tool_name=request.name, payload={"directory": entries})
         payload = request.payload()
         if context and request.name in PATIENT_ENDPOINTS:
-            payload = context.scope.patient_payload(payload, context.conversation_id)
+            if context.scope.role == "clinician":
+                payload = clinician_patient_payload(context.scope, payload, context.conversation_id)
+            else:
+                payload = context.scope.patient_payload(payload, context.conversation_id)
             capture(
                 "gateway.binding",
                 endpoint=request.name,
@@ -52,12 +59,15 @@ class AIWebApiAdapter:
         if grant and request.name == "query_hospital_operations":
             body = scoped_hospital_response(body, grant, payload)
         if context and request.name in PATIENT_ENDPOINTS:
-            validate_patient_envelope(
-                context.scope,
-                request.name,
-                body,
-                binding=request.name == "resolve_patient_identity",
-            )
+            if context.scope.role == "clinician":
+                validate_clinician_patient_envelope(context.scope, request.name, body)
+            else:
+                validate_patient_envelope(
+                    context.scope,
+                    request.name,
+                    body,
+                    binding=request.name == "resolve_patient_identity",
+                )
             capture("gateway.verified", endpoint=request.name, scope_matches=True)
         return ToolResult(tool_name=request.name, payload=body)
 

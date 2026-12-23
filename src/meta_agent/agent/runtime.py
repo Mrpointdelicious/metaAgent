@@ -39,6 +39,7 @@ from meta_agent.domains.business_routing import BusinessRoute, classify_business
 from meta_agent.domains.chat_history import is_chat_history_query
 from meta_agent.domains.patient_basic import from_profile_tool
 from meta_agent.domains.scene_instruction import (
+    is_general_knowledge_question,
     is_knowledge_question,
     is_navigation_question,
 )
@@ -49,6 +50,7 @@ from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
 from meta_agent.prompts.registry import PromptTemplate, load_template, select_prompt
+from meta_agent.roles import ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +128,7 @@ class RoleContextMiddleware(AgentMiddleware):
                 and asks_about_own_habits(ctx.query)
             )
         ):
-            route = replace(route, knowledge=False)
+            route = replace(route, knowledge=False, general_knowledge=False)
             tools = [tool for tool in tools if tool.name != "search_knowledge"]
         knowledge_tool = next((t.name for t in tools if t.name == "search_knowledge"), None)
         if is_navigation_question(ctx.query) and knowledge_tool:
@@ -137,13 +139,23 @@ class RoleContextMiddleware(AgentMiddleware):
                 "走廊等路线。"
             )
         if is_knowledge_question(ctx.query) and knowledge_tool:
-            prompt += (
-                "\n本轮用户输入是介绍/说明/功能类问题，请先调用资料检索工具"
-                f"（{knowledge_tool}）检索知识库，不要还没检索就先反问用户或凭通用知识作答；"
-                "检索后再判断信息是否足够。"
-                "涉及楼层、科室、布局、场景、医院环境介绍时，必须选 product 领域"
-                "（场景库 scene_kb），不要选 help。"
-            )
+            # 通用常识（外部地理/高校/通识科普）没有本院锚点，允许直接用通用知识回答，
+            # 不再强制检索本院资料库；其余介绍/说明/功能类问题仍走原来的检索约束。
+            if is_general_knowledge_question(ctx.query):
+                prompt += (
+                    "\n本轮用户输入是通用常识问题（如外部地理、高校、通识科普），"
+                    "与本院布局、设备、服务无关：可直接用通用知识简洁回答，"
+                    "不必检索本院资料库，资料库没有相关信息也不算缺失。"
+                    "回答完即可，不要反问用户身体是否舒服，也不要把话题拐到康复或就诊上。"
+                )
+            else:
+                prompt += (
+                    "\n本轮用户输入是介绍/说明/功能类问题，请先调用资料检索工具"
+                    f"（{knowledge_tool}）检索知识库，不要还没检索就先反问用户或凭通用知识作答；"
+                    "检索后再判断信息是否足够。"
+                    "涉及楼层、科室、布局、场景、医院环境介绍时，必须选 product 领域"
+                    "（场景库 scene_kb），不要选 help。"
+                )
         if is_chat_history_query(ctx.query) and any(t.name == "open_chat_history" for t in tools):
             prompt += (
                 "\n本轮用户输入是打开/查看历史对话记录，请调用打开历史对话记录工具"
@@ -331,23 +343,44 @@ class RoleContextMiddleware(AgentMiddleware):
 
 
 class SingleAgentRuntime:
-    def __init__(self, model: Any, *, checkpointer=None, store=None, memory_service=None):
+    def __init__(
+        self,
+        model: Any,
+        *,
+        checkpointer=None,
+        store=None,
+        memory_service=None,
+        role_models: dict[str, Any] | None = None,
+    ):
         self.model = model
         self._checkpointer = checkpointer
         self._store = store
         self.memory_service = memory_service
+        self.role_models = dict(role_models or {})
+        self.role_graphs: dict[str, Any] = {}
+        for role, role_model in self.role_models.items():
+            profile = ROLE_AGENTS.for_role(role)
+            self.role_graphs[role] = self._build_agent(
+                build_tools(profile.tools),
+                "按服务端选定的角色方案作答。",
+                f"meta_agent_{role}",
+                model=role_model,
+                include_memory=profile.memory == "patient_preferences",
+            )
         self.graph = self._build_agent(
             build_tools(), "按服务端选定的角色方案作答。", "meta_agent_single"
         )
 
-    def _build_agent(self, tools, system_prompt: str, name: str, *, include_memory=True):
+    def _build_agent(
+        self, tools, system_prompt: str, name: str, *, include_memory=True, model=None
+    ):
         memory_service = self.memory_service if include_memory else None
         if memory_service is not None:
             tools = [*tools, build_memory_tool()]
             if memory_service.health is not None:
                 tools.append(build_health_tool())
         return create_agent(
-            model=self.model,
+            model=self.model if model is None else model,
             tools=tools,
             system_prompt=system_prompt,
             middleware=[RoleContextMiddleware(memory_service)],
@@ -368,10 +401,10 @@ class SingleAgentRuntime:
         )
 
     async def execute(self, ctx, *, emit_answer: bool = True) -> str | None:
-        """运行主单 Agent 循环（全工具集 + 内置系统提示词），返回最终答复文本。"""
+        """按可信角色选择主 Agent；未配置独立模型时仍使用同一套角色权限。"""
         return await self._run(
             ctx,
-            self.graph,
+            self.role_graphs.get(ctx.profile.role, self.graph),
             goal_id="agent",
             emit_answer=emit_answer,
             enrich_profile=True,
@@ -446,7 +479,7 @@ class SingleAgentRuntime:
                     and ctx.scope.has_patient
                     and tool_allowed(ctx, "get_patient_profile")
                 ):
-                    ctx.patient_basic_scope = ctx.scope.scope_hash
+                    ctx.patient_basic_scope = ctx.scope.patient_data_scope
                     await ensure_patient_basic(ctx, lambda: _fetch_patient_profile(ctx))
                 messages.append(HumanMessage(content=ctx.query))
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"

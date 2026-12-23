@@ -537,10 +537,17 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
     # 使用已配置模型提取检索词，覆盖当前问诊私有变量。
     last_disease = ctx.memory.get_variable("disease") or ""
     disease_result = await extract_disease(
-        ctx, model, medical_text, conversation, query, last_disease
+        ctx,
+        model,
+        medical_text,
+        conversation,
+        query,
+        last_disease,
+        previous_source=ctx.memory.get_variable("disease_source") or "",
     )
     disease = disease_result.get("disease", "")
     ctx.memory.set_variable("disease", disease)
+    ctx.memory.set_variable("disease_source", disease_result.get("source", ""))
 
     # 量表列表接口（与处方共用 GetPrescriptionListNew，keyword=disease）。
     list_resp = await _get(

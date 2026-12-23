@@ -135,7 +135,6 @@ class TrustedScope:
                 self.patient_ref,
                 self.scope_fingerprint,
                 self.client_id,
-                *([["space", self.space_id]] if self.space_id else []),
                 *([self.resource_grant.scope_key()] if self.resource_grant else []),
                 *([self.policy_scope] if self.policy_scope else []),
             ],
@@ -146,10 +145,8 @@ class TrustedScope:
 
     @property
     def patient_data_scope(self) -> str:
-        """健康记忆沿用 hc202 的分空间键，不改变既有会话的 scope_hash。"""
-        if not self.space_id:
-            return self.scope_hash
-        return fingerprint([replace(self, space_id="").scope_hash, self.space_id])
+        """沿用 hc202 会话键，档案快照和本次新建的健康记忆另按空间隔离。"""
+        return fingerprint([self.scope_hash, self.space_id]) if self.space_id else self.scope_hash
 
     def thread_id(self, conversation_id: str) -> str:
         return thread_id_for_scope(
@@ -349,6 +346,75 @@ def trusted_scope_from_inputs(
         position=str(inputs.get("pos") or "").strip(),
         consultation_id=consultation,
     )
+
+
+def can_read_patient(scope: TrustedScope) -> bool:
+    """医生只能读取已授权就诊对应的患者，姓名检索不授予访问权。"""
+    if scope.role == "patient":
+        return scope.has_patient
+    grant = scope.resource_grant
+    return bool(
+        scope.role == "clinician"
+        and grant
+        and grant.valid_for(scope)
+        and "clinical.analysis" in grant.capabilities
+        and grant.patient_ref
+        and grant.lookup_inputs().get("patientphone")
+    )
+
+
+def clinician_patient_payload(scope: TrustedScope, arguments: dict, conversation_id: str) -> dict:
+    if scope.role != "clinician" or not can_read_patient(scope):
+        raise DomainError("patient_required", "当前就诊未授权读取患者信息。", outcome="unavailable")
+    return {
+        **arguments,
+        "system_context": {
+            "user": scope.end_user_id,
+            "conversation_id": conversation_id,
+            "patient_identity": {
+                "type": "login_name",
+                "value": scope.resource_grant.patient_phone.get_secret_value(),
+            },
+            "current_business_id": scope.current_business_id,
+        },
+        "data_scope": scope.data_scope,
+    }
+
+
+def validate_clinician_patient_envelope(scope: TrustedScope, endpoint: str, body: dict):
+    """医生查报告时，只接受当前就诊授权确认的同一名患者。"""
+    if body.get("tool_name") != endpoint or body.get("contract_version") != "2.0.0":
+        raise DomainError("invalid_contract", "患者工具名称或契约版本不匹配。")
+    if body.get("status") not in {"success", "partial", "available", "unavailable", "failed"}:
+        raise DomainError("invalid_contract", "患者工具返回了未知状态。")
+    query = body.get("query_scope")
+    if (
+        not isinstance(query, dict)
+        or query.get("effective") != scope.data_scope
+        or not isinstance(query.get("scope_fingerprint"), str)
+        or not query["scope_fingerprint"]
+    ):
+        raise DomainError("patient_scope_mismatch", "患者工具未确认当前查询范围。")
+    grant = scope.resource_grant
+    if not can_read_patient(scope):
+        raise DomainError(
+            "patient_required",
+            "医生需要先从已授权就诊进入，才能查询患者资料。",
+            outcome="unavailable",
+        )
+    data = body.get("data")
+    refs = []
+    if isinstance(data, dict):
+        refs.append(data.get("patient_ref"))
+        session = data.get("session")
+        if isinstance(session, dict):
+            refs.append(session.get("patient_ref"))
+    if (body.get("status") in {"success", "partial", "available"} and not any(refs)) or any(
+        ref is not None and ref != grant.patient_ref for ref in refs
+    ):
+        raise DomainError(
+            "patient_scope_changed", "返回资料不属于当前授权患者。", outcome="unavailable"
+        )
 
 
 def owner_key(scope):

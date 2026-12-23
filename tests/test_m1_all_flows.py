@@ -282,7 +282,7 @@ def test_consultation_room_saves_every_task_as_a_read_only_turn(flow_settings, m
     simulated = {
         "病历填写": ("run_medical_record", "medical_record_fill"),
         "邀请医生": ("run_invite_doctor", "doctor_recommendation"),
-        "评估分析": ("run_analysis", "analysis_record"),
+        "患者信息查询": ("run_patient_info", None),
         "处方配置": ("run_prescription", "prescription_recommendation"),
         "量表测评": ("run_scale_assessment", "prescription_recommendation"),
         "医嘱填写": ("run_medical_order", "medical_advice_fill"),
@@ -294,14 +294,16 @@ def test_consultation_room_saves_every_task_as_a_read_only_turn(flow_settings, m
         outputs.append(category(task))
         if task in simulated:
             handler, event = simulated[task]
-            response = json.dumps(
-                {
-                    "event": event,
-                    "display_text": f"[Answer:]{task}完成",
-                    "payload": {"data": "private-event-detail"},
-                },
-                ensure_ascii=False,
-            )
+            response = f"{task}完成"
+            if event:
+                response = json.dumps(
+                    {
+                        "event": event,
+                        "display_text": f"[Answer:]{task}完成",
+                        "payload": {"data": "private-event-detail"},
+                    },
+                    ensure_ascii=False,
+                )
             monkeypatch.setattr(subtasks, handler, AsyncMock(return_value=response))
         elif task != "结束问诊":
             outputs.append(f"{task}完成")

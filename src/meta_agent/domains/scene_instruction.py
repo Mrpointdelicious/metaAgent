@@ -191,6 +191,11 @@ def is_knowledge_question(query):
     return classify_business_query(query).knowledge
 
 
+def is_general_knowledge_question(query):
+    """通用常识（外部地理/高校/通识），可直接用通用知识作答，不强制检索本院资料。"""
+    return classify_business_query(query).general_knowledge
+
+
 def is_mixed_command_query(query):
     route = classify_business_query(query)
     return route.scene and (route.knowledge or route.patient or route.history)

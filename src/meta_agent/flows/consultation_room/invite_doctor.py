@@ -2,7 +2,8 @@
 创建日期：2026-10-14
 文件功能：邀请医生子流程。
 
-流程（与 Dify 原工作流一致）：
+先区分推荐与选择。选择时只接受当前问诊已推荐的医生 ID，返回待确认事件。
+推荐流程：
   1. POST Login/Login（复用 medical_record._login）→ parse_token 提取 token；
   2. GET /api/users/all（Bearer token + inviterPhone=requestphone）→ 在线医生列表 body；
   3. GET SysUserInfo/GetUserMedicalInfomationNew（Bearer token + Phone=patientphone）
@@ -23,8 +24,8 @@ from meta_agent.archive.trace import active, capture, protect
 from meta_agent.contracts import DomainError
 
 from .client import ConsultationClient
-from .medical_record import MEDICAL_INFO_URL, _extract_content, _get, _login, _phone
-from .prompts import DOCTOR_RECOMMEND_PROMPT
+from .medical_record import MEDICAL_INFO_URL, _extract_content, _get, _login, _phone, _to_text
+from .prompts import DOCTOR_INTENT_PROMPT, DOCTOR_RECOMMEND_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +153,32 @@ def parse_doctor_recommendation(arg1: Any, arg2: Any) -> dict[str, Any]:
     }
 
 
+def parse_doctor_selection(text: str) -> dict[str, str]:
+    """只接受医生选择协议中的正整数 ID，拒绝夹杂其他文本或无效 ID 的结果。"""
+    intent, _, payload = text.strip().partition("[")
+    chosen_ids: list[int] = []
+    if intent in {"选择邀请", "选择邀请全部"} and payload.endswith("]"):
+        parts = [part.strip() for part in payload[:-1].split(",")]
+        if all(part.isascii() and part.isdecimal() and len(part) <= 20 for part in parts):
+            chosen_ids = list(dict.fromkeys(map(int, parts)))
+            if 0 in chosen_ids:
+                chosen_ids = []
+
+    if not chosen_ids:
+        display = "[Answer:]没有可选择的医生，请重试。"
+    elif intent == "选择邀请全部":
+        display = "[Answer:]已选择全部医生，请确认。"
+    else:
+        display = f"[Answer:]已选择{len(chosen_ids)}位医生，请确认。"
+
+    event = {
+        "event": "doctor_selection",
+        "display_text": display,
+        "payload": {"selected_doctor_ids": chosen_ids},
+    }
+    return {"result": json.dumps(event, ensure_ascii=False)}
+
+
 # --------------------------------------------------------------------------- #
 # 结果封装与编排
 # --------------------------------------------------------------------------- #
@@ -173,8 +200,79 @@ def _build_prompt(doctor_list: str, disease: str) -> str:
     )
 
 
+def _build_intent_prompt(query: str, names_text: str, ids_text: str) -> str:
+    return (
+        DOCTOR_INTENT_PROMPT.replace("{{#sys.query#}}", query)
+        .replace("{{#conversation.doctor_names#}}", names_text)
+        .replace("{{#conversation.doctor_ids#}}", ids_text)
+    )
+
+
 async def run_invite_doctor(ctx: RunContext, model: Any) -> str:
-    """执行邀请医生完整链路，返回最终 result JSON 字符串。"""
+    """执行邀请医生完整链路：先做意图识别，路由到「选择邀请」或「推荐医生」分支。"""
+    if model is None:
+        raise DomainError(
+            "invite_doctor_model_unavailable", "医生推荐模型暂不可用。", outcome="unavailable"
+        )
+
+    raw_ids = ctx.memory.get_variable("doctor_ids") or []
+    names_text = _to_text(ctx.memory.get_variable("doctor_names") or [])
+    ids_text = _to_text(raw_ids)
+    intent_prompt = _build_intent_prompt(ctx.query, names_text, ids_text)
+
+    await ctx.llm_budget.take()
+    intent_resp = await invoke_traced_model(
+        model,
+        "consultation.invite.intent",
+        intent_prompt,
+        archive_prompt=_build_intent_prompt(ctx.query, "[restricted]", ids_text),
+        config={
+            "tags": ["consultation_room", "invite_doctor", "intent"],
+            "metadata": {"component": "consultation_room_invite_doctor_intent"},
+        },
+    )
+    intent_text = _extract_content(intent_resp).strip()
+    intent = "recommend" if intent_text == "邀请医生" else "select"
+    ctx.record.metrics["invite_doctor_intent"] = intent
+    capture(
+        "decision",
+        origin="model",
+        decision_kind="invite_doctor_intent",
+        selected=[intent],
+    )
+
+    if intent == "recommend":
+        # 新一轮推荐失败时，不能继续确认旧列表中的医生。
+        ctx.memory.set_variable("doctor_ids", [])
+        ctx.memory.set_variable("doctor_names", [])
+        return await _run_recommendation(ctx, model)
+
+    result = parse_doctor_selection(intent_text)["result"]
+    selected = json.loads(result)["payload"]["selected_doctor_ids"]
+    candidates = {str(value) for value in raw_ids} if isinstance(raw_ids, list) else set()
+    chosen = {str(value) for value in selected}
+    if (
+        not chosen
+        or not chosen <= candidates
+        or (intent_text.startswith("选择邀请全部") and chosen != candidates)
+    ):
+        raise DomainError(
+            "doctor_selection_not_recommended",
+            "请从本次问诊已推荐的医生中选择。",
+            outcome="clarification",
+        )
+    capture(
+        "decision",
+        origin="model",
+        decision_kind="doctor_selection",
+        candidate_count=len(candidates),
+        selected=selected,
+    )
+    return result
+
+
+async def _run_recommendation(ctx: RunContext, model: Any) -> str:
+    """推荐医生链路：登录 → 取在线医生/患者病症 → 有医生走 LLM 推荐，无医生下发固定事件。"""
     client = ConsultationClient(ctx, "clinical.invite")
 
     token = await _login(client, ctx.settings)
@@ -243,10 +341,6 @@ async def run_invite_doctor(ctx: RunContext, model: Any) -> str:
 
     # 有在线医生才走 LLM 推荐；无医生时 arg2 为空，parse_doctor_recommendation 走兜底文案。
     if doctors:
-        if model is None:
-            raise DomainError(
-                "invite_doctor_model_unavailable", "医生推荐模型暂不可用。", outcome="unavailable"
-            )
         prompt = _build_prompt(json.dumps(doctors, ensure_ascii=False), disease)
         safe_prompt = None
         if active():
@@ -273,6 +367,7 @@ async def run_invite_doctor(ctx: RunContext, model: Any) -> str:
         llm_text = ""
 
     final = parse_doctor_recommendation(doctors_resp.text, llm_text)
+
     capture(
         "decision",
         origin="model" if doctors else "fallback",

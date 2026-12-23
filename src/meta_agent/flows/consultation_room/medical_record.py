@@ -46,6 +46,9 @@ USER_ROLE_URL = "http://192.168.8.71:8085/webyun/api/SysUserInfo/GetUserIdAndRol
 TEMPLATE_CONTENT_URL = (
     "http://192.168.8.71:8085/webyun/api/SysMedical/GetMedicalRecordTemplateContent"
 )
+ONLINE_CONSULTATION_RECORDS_URL = (
+    "http://192.168.8.71:8085/webyun/api/SysMedical/GetOnlineConsultationRecords"
+)
 TIMEOUT = 15  # 秒
 
 
@@ -145,7 +148,7 @@ def parse_medical_data(body: Any) -> dict[str, Any]:
     except Exception:
         return {"data": {}}
 
-    data = level1.get("data", {})
+    data = level1.get("data", {}) if isinstance(level1, dict) else {}
     return {"data": data}
 
 
@@ -156,8 +159,8 @@ def parse_user_role(arg1: Any) -> dict[str, str]:
     inner = data.get("data") if isinstance(data, dict) else None
     inner = inner if isinstance(inner, dict) else {}
     return {
-        "UserId": str(inner.get("UserId", "")),
-        "TenantId": str(inner.get("TenantId", "")),
+        "UserId": str(inner.get("UserId") or ""),
+        "TenantId": str(inner.get("TenantId") or ""),
     }
 
 

@@ -9,7 +9,13 @@ import logging
 from typing import Any, Protocol
 
 from meta_agent.archive.trace import RunTrace, span
-from meta_agent.contracts import EventType, OutboundEvent, RunRecord, utcnow
+from meta_agent.contracts import (
+    AnswerView,
+    EventType,
+    OutboundEvent,
+    RunRecord,
+    utcnow,
+)
 from meta_agent.infrastructure.repository import Repository
 
 logger = logging.getLogger(__name__)
@@ -35,6 +41,7 @@ class EventEmitter:
         self.lock = asyncio.Lock()
         self.closed = False
         self.terminal_error: OutboundEvent | None = None
+        self.answer_views: dict[str, AnswerView] = {}
 
     def _event(self, kind, payload, seq, *, task_id=None, goal_id=None):
         return OutboundEvent(
@@ -91,7 +98,7 @@ class EventEmitter:
         return saved.completed
 
     async def unconfirmed(self, message: str) -> None:
-        # 仅通知本次传输，不把未经确认的运行写成成功或生成第二份完成事件。
+        """仅通知本次传输，不把未经确认的运行写成成功或生成第二份完成事件。"""
         if self.trace:
             self.trace.gap("terminal_unconfirmed")
         self.record.status = "running"
@@ -110,6 +117,7 @@ class EventEmitter:
         *,
         task_id: str | None = None,
         goal_id: str | None = None,
+        answer_view: AnswerView | None = None,
     ) -> OutboundEvent:
         if kind == "completed":
             return await self.finalize_once(payload)
@@ -121,6 +129,9 @@ class EventEmitter:
             )
             if kind == "action_ready":
                 self.record.action_delivery[payload["action_id"]] = "delivery_unknown"
+            if answer_view is not None:
+                # 展示视图只在本次交付时可用，不能给重试或历史消息恢复跳转与制品。
+                self.answer_views[event.event_id] = answer_view.model_copy(deep=True)
             self.record.events.append(event)
             timing = self.record.metrics.setdefault("event_ready_ms", {})
             timing.setdefault(
@@ -148,22 +159,48 @@ class EventEmitter:
             await self.queue.put(event)
         return event
 
-    async def mark_dispatched(self, event: OutboundEvent) -> None:
-        if event.type != "action_ready":
+    async def mark_dispatched(
+        self,
+        event: OutboundEvent | None = None,
+        *,
+        dispatched_action_ids: list[str] | None = None,
+    ) -> None:
+        # Native 仍按原事件确认，Dify 按实际发送的 message 内容确认。
+        if dispatched_action_ids is None:
+            if event is None or event.type != "action_ready":
+                return
+            dispatched_action_ids = [event.payload["action_id"]]
+        if not dispatched_action_ids:
             return
         async with self.lock:
-            action_id = event.payload["action_id"]
-            if self.closed or self.record.action_delivery.get(action_id) != "delivery_unknown":
+            if self.closed:
                 return
-            self.record.action_delivery[action_id] = "dispatched"
-            if self.trace:
-                self.trace.delivery(action_id, "dispatched", "dispatched")
-            self.record.metrics.setdefault("action_transport_ms", {})[action_id] = (
-                utcnow() - event.created_at
-            ).total_seconds() * 1000
-            await self._save_delivery()
+            changed = False
+            for action_id in dispatched_action_ids:
+                if self.record.action_delivery.get(action_id) != "delivery_unknown":
+                    continue
+                self.record.action_delivery[action_id] = "dispatched"
+                changed = True
+                if self.trace:
+                    self.trace.delivery(
+                        action_id,
+                        "dispatched",
+                        "dispatched",
+                        event.event_id if event and event.type == "action_ready" else None,
+                    )
+                if (
+                    event
+                    and event.type == "action_ready"
+                    and event.payload["action_id"] == action_id
+                ):
+                    self.record.metrics.setdefault("action_transport_ms", {})[action_id] = (
+                        utcnow() - event.created_at
+                    ).total_seconds() * 1000
+            if changed:
+                await self._save_delivery()
 
     async def _save_delivery(self) -> None:
+        """迟到的传输回执只更新动作字段，不覆盖完成事件或刷新 TTL。"""
         try:
             await self.repository.save_delivery(self.record)
         except Exception as exc:
@@ -178,7 +215,7 @@ class EventEmitter:
             await self.queue.put(None)
 
     def stop_delivery(self) -> None:
-        """消费者已经离开，释放可能阻塞在满队列上的生产者。"""
+        """消费者已离开，释放可能阻塞在满队列上的生产者。"""
         self.closed = True
         while not self.queue.empty():
             self.queue.get_nowait()
