@@ -166,8 +166,8 @@ class InMemoryHealthRepository:
     async def relevant(self, scope, topics: tuple[str, ...], limit=12) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if r.item.topic in topics][:limit]
 
-    async def habits(self, scope: HealthScope) -> list[HealthRecord]:
-        return [r for r in self._eligible(scope) if r.item.kind in {"routine", "goal"}][:3]
+    async def by_kind(self, scope: HealthScope, kinds: tuple[str, ...]) -> list[HealthRecord]:
+        return [r for r in self._eligible(scope) if r.item.kind in kinds][:3]
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:
         return _unchanged(rows, self._eligible(scope))
@@ -349,11 +349,11 @@ class PostgresHealthRepository:
             (*_keys(scope), list(topics), limit),
         )
 
-    async def habits(self, scope: HealthScope) -> list[HealthRecord]:
+    async def by_kind(self, scope: HealthScope, kinds: tuple[str, ...]) -> list[HealthRecord]:
         return await self._read(
             f"SELECT {_FIELDS} FROM memory.patient_health_memory h "
-            f"WHERE {_VALID} AND h.kind IN ('routine', 'goal')" + _ORDER,
-            (*_keys(scope), 3),
+            f"WHERE {_VALID} AND h.kind=ANY(%s)" + _ORDER,
+            (*_keys(scope), list(kinds), 3),
         )
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:

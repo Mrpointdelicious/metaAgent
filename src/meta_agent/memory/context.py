@@ -75,11 +75,11 @@ def project_preference_history(messages, *, hide_past_profile=False):
         (i for i, message in enumerate(messages) if isinstance(message, HumanMessage)),
         default=0,
     )
-    hidden = MEMORY_TOOLS | {"read_patient_habits"}
+    hidden = MEMORY_TOOLS | {"read_patient_habits", "read_patient_memory"}
     if hide_past_profile:
         hidden = hidden | {"get_patient_profile"}
     return _without_tools(messages[:current], hidden) + messages[current:]
 
 
 def without_health_calls(messages):
-    return _without_tools(messages, {HEALTH_TOOL, "read_patient_habits"})
+    return _without_tools(messages, {HEALTH_TOOL, "read_patient_habits", "read_patient_memory"})

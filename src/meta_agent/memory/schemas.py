@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from meta_agent.domains.routing import is_consultation_position
 from meta_agent.roles import ROLE_AGENTS
@@ -94,6 +94,37 @@ class Preference(BaseModel):
         return self
 
 
+class MemoryReadArgs(BaseModel):
+    """只提供读取范围。患者、租户、空间和读取内容由本轮可信上下文决定。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: Literal["preferences", "habits", "goals", "health", "all"]
+    topic: Literal["condition", "allergy", "symptom", "medication"] | None = None
+    memory_only: bool = Field(
+        default=True, strict=True, description="同轮还需要业务操作或建议时为 false"
+    )
+
+    @model_validator(mode="after")
+    def validate_topic(self):
+        if self.topic is not None and self.category != "health":
+            raise ValueError("topic_requires_health")
+        return self
+
+    @property
+    def kinds(self) -> tuple[str, ...]:
+        if self.category == "health":
+            if self.topic:
+                return (self.topic,)
+            return ("condition", "allergy", "symptom", "medication")
+        return {
+            "preferences": (),
+            "habits": ("routine",),
+            "goals": ("goal",),
+            "all": ("routine", "goal"),
+        }[self.category]
+
+
 class MemoryArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -141,6 +172,7 @@ def ordinary_patient_scope(scope) -> bool:
     """仅普通患者会话可使用长期记忆。临床绑定不能通过改写一个分支字段绕过。"""
     return (
         scope.role == "patient"
+        and scope.patient_entry
         and scope.agent_kind == "default"
         and scope.client_flow in ("", "default")
         and not scope.consultation_context

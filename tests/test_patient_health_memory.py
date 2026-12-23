@@ -67,6 +67,10 @@ def save(statement, kind="routine", previous=None, *, topic=None, eligible=True,
     return tool_call(HEALTH_TOOL, args, call_id=call_id)
 
 
+def read_memory(category, **kwargs):
+    return tool_call("read_patient_memory", {"category": category, **kwargs})
+
+
 def receipt(model):
     return next(
         json.loads(m.content)
@@ -529,7 +533,7 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
                 model = await talk(c, PARAPHRASE, "pg-read", scope=scope)
                 assert HABIT in model.seen[0][0].content
                 recall = await talk(
-                    c, "我有哪些习惯？", "pg-habits", tool_call("read_patient_habits"), scope=scope
+                    c, "我有哪些习惯？", "pg-habits", read_memory("habits"), scope=scope
                 )
                 assert HABIT in recall.seen[-1][0].content
                 await conn.execute(
@@ -606,23 +610,64 @@ def test_agent_can_request_only_own_habits_in_fresh_conversation_without_embeddi
             private = "我对花生过敏。"
             await talk(c, private, "allergy-source", save(private, "allergy"))
             for i, query in enumerate(("你知道我平时的习惯了吧？", "你知道我有哪些习惯吗？")):
-                model = await talk(c, query, f"new-chat-{i}", tool_call("read_patient_habits"))
-                assert "read_patient_habits" in model.seen_tools[0]
+                model = await talk(c, query, f"new-chat-{i}", read_memory("habits"))
+                assert "read_patient_memory" in model.seen_tools[0]
                 assert fact not in model.seen[0][0].content
                 assert fact in model.seen[-1][0].content
                 assert private not in model.seen[-1][0].content
-                assert "read_patient_habits" not in model.seen_tools[-1]
+                assert "read_patient_memory" not in model.seen_tools[-1]
                 assert all(fact not in str(m.content) for m in model.seen[-1][1:])
             other = await talk(
                 c,
                 "我平时喜欢什么？",
                 "other-space",
-                tool_call("read_patient_habits"),
+                read_memory("habits"),
                 scope=replace(S, space_id="elsewhere"),
             )
             assert fact not in str(other.seen)
             unbound = await talk(c, "我有哪些习惯？", "unbound-habits", scope=SCOPE)
-            assert "read_patient_habits" not in unbound.seen_tools[0]
+            assert "read_patient_memory" not in unbound.seen_tools[0]
             assert len(c.patient_memory.health.repository._rows) == 2
+
+    asyncio.run(check())
+
+
+def test_agent_can_recall_style_and_habits_without_disclosing_medical_facts():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            await talk(c, "以后说简短点", "length", tool_call(TOOL_NAME, preference()))
+            await talk(
+                c, "请一直用温和的语气", "tone", tool_call(TOOL_NAME, preference("warm", "tone"))
+            )
+            habit = "我平时早上散步约半小时。"
+            goal = "我希望每周游泳两次。"
+            allergy = "我对花生过敏。"
+            await talk(c, habit, "walk", save(habit))
+            await talk(c, goal, "goal", save(goal, "goal"))
+            await talk(c, allergy, "allergy", save(allergy, "allergy"))
+            for category, query, expected in (
+                ("preferences", "我喜欢你怎么回答？", set()),
+                ("habits", "我的习惯呢？", {habit}),
+                ("goals", "我的目标呢？", {goal}),
+                ("all", "你知道我的喜好和回复偏好吗？", {habit, goal}),
+                ("health", "我上次提到的过敏呢？", {allergy}),
+            ):
+                args = {"topic": "allergy"} if category == "health" else {}
+                model = await talk(c, query, f"recall-{category}", read_memory(category, **args))
+                prompt = model.seen[-1][0].content
+                assert '"key":"answer_length","value":"short"' in prompt
+                assert '"key":"tone","value":"warm"' in prompt
+                assert {fact for fact in (habit, goal, allergy) if fact in prompt} == expected
+                assert "read_patient_memory" not in model.seen_tools[-1]
+                assert "search_knowledge" not in model.seen_tools[-1]
+                assert all(habit not in str(m.content) for m in model.seen[-1][1:])
+            mixed = await talk(
+                c,
+                "我的习惯怎么样，怎么改善？",
+                "with-advice",
+                read_memory("habits", memory_only=False),
+            )
+            assert "search_knowledge" in mixed.seen_tools[-1]
+            assert len(c.patient_memory.health.repository._rows) == 3
 
     asyncio.run(check())

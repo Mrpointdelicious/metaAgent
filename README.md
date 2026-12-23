@@ -24,6 +24,8 @@
 
 仅普通患者主 Agent 可用。启用 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好按账号读取，健康记忆复用 AI_WebApi 的患者本人身份绑定。默认要求身份凭据。hc202 采用服务端已启用的免签通道，仍须成功解析患者本人身份。学生、医生委托、问诊和未绑定身份不能使用。记忆由 MetaAgent 直接读写 PostgreSQL。
 
+普通患者每轮自动读取交流风格快照，包括语言、篇幅、排版、语气和音色情感。Agent 也可调用 `read_patient_memory` 选择 `preferences`、`habits`、`goals`、`health` 或 `all`。泛问喜好使用 `all`，在快照之外只取本人最近三条有效生活习惯或目标。`health` 可用 `topic` 指定病史、过敏、症状或用药。工具不接收患者编号或自由文本，结果只在下一轮模型私有上下文展示。使用工具白名单时，将原 `read_patient_habits` 改为 `read_patient_memory`，保留相应数据源权限 `manage_patient_health_memory` 和 `manage_patient_preference`。
+
 | 阶段 | PostgreSQL 表 | 行为 |
 | --- | --- | --- |
 | P1 | [memory.patient_health_memory](src/meta_agent/memory/health.sql) | Agent 通过 LangMem 直接保存或更正本轮本人自述摘要，不做二次确认。按主题、患者和授权范围读取 |

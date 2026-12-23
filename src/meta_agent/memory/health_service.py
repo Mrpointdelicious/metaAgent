@@ -57,7 +57,9 @@ def _scope(ctx):
         raise PreferenceError("health_memory_not_authorized")
     scope = ctx.scope
     return HealthScope(
-        owner_key(scope), fingerprint([scope.tenant_id, scope.patient_ref]), scope.patient_data_scope
+        owner_key(scope),
+        fingerprint([scope.tenant_id, scope.patient_ref]),
+        scope.patient_data_scope,
     )
 
 
@@ -149,14 +151,16 @@ class HealthMemoryService:
         try:
             session = self._session(ctx)
             session.visible.clear()
-            # 由 Agent 判断无主题的回问。只在本地查本人习惯和目标，不把泛问发给向量服务。
-            habits = getattr(ctx, "habits_requested", False)
-            if not habits and not recall_allowed(ctx.query):
+            # 主动回问按 Agent 指定的类别本地读取。交流风格已从独立快照注入。
+            read = getattr(ctx, "memory_read", None)
+            if read is not None and not read.kinds:
+                return ""
+            if read is None and not recall_allowed(ctx.query):
                 return ""
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
-                if habits:
-                    structured = await self.repository.habits(session.scope)
+                if read is not None:
+                    structured = await self.repository.by_kind(session.scope, read.kinds)
                     semantic = []
                 else:
                     topics = topics_for(ctx.query)

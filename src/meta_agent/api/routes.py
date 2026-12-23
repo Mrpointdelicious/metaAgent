@@ -52,6 +52,7 @@ def _access_inputs(payload: RunAccessRequest, request: Request) -> dict[str, Any
     if (
         client.name in {"primary", "secondary"}
         and not settings.patient_identity_require_token
+        and (inputs.get("identity") or inputs.get("role") in (None, "", "patient", "患者"))
         and not inputs.get("identity_context_token")
         and not inputs.get("resource_context_token")
     ):
