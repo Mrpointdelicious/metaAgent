@@ -19,7 +19,12 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from meta_agent.integrations.knowledge import KnowledgeSourceConfig
-from meta_agent.prompts.registry import DEFAULT_VERSION, PROMPT_KEYS, configured_template
+from meta_agent.prompts.registry import (
+    DEFAULT_PATIENT_VERSION,
+    DEFAULT_VERSION,
+    PROMPT_KEYS,
+    configured_template,
+)
 from meta_agent.roles import Role
 
 # 已注册的运行分支；客户端档案只能绑定到这些分支，新增分支时同步这里与 flows 注册表。
@@ -165,7 +170,8 @@ class Settings(BaseSettings):
     agent_model_timeout_seconds: float = Field(default=30, gt=0, le=120)
     agent_tool_output_tokens: int = Field(default=3000, ge=512, le=8000)
     agent_history_tokens: int = Field(default=8000, ge=1024, le=20000)
-    patient_prompt_version: str = DEFAULT_VERSION
+    patient_prompt_version: str = DEFAULT_PATIENT_VERSION
+    patient_basic_prompt_version: str = DEFAULT_VERSION
     clinician_prompt_version: str = DEFAULT_VERSION
     student_prompt_version: str = DEFAULT_VERSION
     operator_prompt_version: str = DEFAULT_VERSION
@@ -407,7 +413,7 @@ class Settings(BaseSettings):
         if self.agent_system_prompt:
             if not self.agent_system_prompt.strip():
                 raise ValueError("AGENT_SYSTEM_PROMPT 不能只含空白")
-            if self.patient_prompt_version != DEFAULT_VERSION:
+            if self.patient_prompt_version not in {DEFAULT_VERSION, DEFAULT_PATIENT_VERSION}:
                 raise ValueError("指定非默认患者提示词版本前需要清空 AGENT_SYSTEM_PROMPT")
         return self
 

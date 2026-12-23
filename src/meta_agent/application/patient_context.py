@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from meta_agent.archive.trace import capture
 from meta_agent.domains.patient_basic import PatientBasic, from_profile_tool
 from meta_agent.memory.schemas import ordinary_patient_scope
+from meta_agent.prompts.registry import configured_template
 
 if TYPE_CHECKING:
     from meta_agent.application.context import RunContext
@@ -66,7 +67,7 @@ async def _restore(ctx: RunContext, current: float) -> PatientBasic | None:
     basic = from_profile_tool(evidence.payload)
     if basic.status != "loaded" or (basic.patient_ref and basic.patient_ref != cached.patient_ref):
         return None
-    return replace(cached, facts=basic.facts)
+    return replace(cached, facts=basic.facts, salutation=basic.salutation)
 
 
 async def ensure_patient_basic(
@@ -161,7 +162,13 @@ def patient_basic_prompt(ctx: RunContext) -> str:
     ):
         return ""
     max_chars = int(getattr(ctx.settings, "patient_basic_max_chars", 700))
-    return basic.prompt_block(max_fact_chars=max_chars)
+    bundle = getattr(ctx, "prompt_bundle", None)
+    template = (
+        bundle.patient_basic if bundle else configured_template(ctx.settings, "patient_basic")
+    )
+    if template is None:
+        return ""
+    return basic.prompt_block(max_fact_chars=max_chars, template=template)
 
 
 def _record(

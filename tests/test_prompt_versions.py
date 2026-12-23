@@ -11,6 +11,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
+from meta_agent.domains.patient_basic import PatientBasic
 from meta_agent.flows.consultation_room import Flow as RoomFlow
 from meta_agent.flows.default import Flow
 from meta_agent.orchestration.identity import TrustedScope
@@ -169,6 +170,63 @@ def test_conflicting_patient_override_rejected(templates):
     (templates / "patient/1.1.0.md").write_text("候选", encoding="utf-8")
     with pytest.raises(ValidationError, match="AGENT_SYSTEM_PROMPT"):
         AppTestSettings(patient_prompt_version="1.1.0", agent_system_prompt="旧配置")
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("{facts}", "{facts}\n{facts}"),
+        ("{facts}", "{name}"),
+        ("{sex}", "{patient_ref}"),
+        ("{age}", "{sex}"),
+        ("{height_cm}", "{height_cm}{age}"),
+        ("## unavailable", "## empty"),
+        ("## empty", "## unknown"),
+        ("## loaded", "## loaded\n{{#preferences}}A{{else}}B{{/preferences}}"),
+    ],
+)
+def test_invalid_patient_basic_template_is_rejected_at_startup(templates, old, new):
+    src = load_template("patient_basic").text
+    assert old in src
+    (templates / "patient_basic/1.1.0.md").write_text(src.replace(old, new), encoding="utf-8")
+    with pytest.raises(ValidationError, match="patient_basic"):
+        AppTestSettings(patient_basic_prompt_version="1.1.0")
+
+
+def test_patient_basic_template_version_reaches_agent_and_trace(templates, monkeypatch):
+    src = load_template("patient_basic").text
+    candidate = (
+        src.replace("本次会话读取的档案数据", "档案模板试验版")
+        .replace("身高：", "高度：")
+        .replace("暂无可读取", "尚未填写")
+        .replace("未能读取到", "无法载入")
+    )
+    (templates / "patient_basic/1.1.0.md").write_text(candidate, encoding="utf-8")
+    monkeypatch.setenv("META_AGENT__PATIENT_BASIC_PROMPT_VERSION", "1.1.0")
+    selected = configured_template(AppTestSettings(), "patient_basic")
+    assert selected.version == "1.1.0"
+    assert "尚未填写" in PatientBasic().prompt_block(template=selected)
+    assert "无法载入" in PatientBasic(status="unavailable").prompt_block(template=selected)
+    # 换了身高标签之后，有限预算仍须优先保留核心过敏史整行。
+    basic = PatientBasic(facts={"height_cm": "160", "allergy_history": "未发现过敏"})
+    line = "- 过敏史：未发现过敏"
+    block = basic.prompt_block(template=selected, max_fact_chars=len(line))
+    assert line in block and "高度：" not in block
+
+    async def check():
+        async with runtime(patient_basic_prompt_version="1.1.0") as (c, _):
+            model = activate(c, [AIMessage("已答复。")])
+            ctx = context(c, "你好", scope=SCOPE)
+            trace = trace_for(ctx)
+            with trace.bind():
+                await Flow(c.application).execute(ctx)
+            assert "档案模板试验版" in model.seen[0][0].content
+            (built,) = payloads(trace, "context.built")
+            assert built["prompt_patient_basic"] == selected.metadata()
+            assert built["prompt_version"] == "1.0.1"
+            assert "档案模板试验版" not in str(built)
+
+    asyncio.run(check())
 
 
 def test_inline_copy_of_original_keeps_preference_style():

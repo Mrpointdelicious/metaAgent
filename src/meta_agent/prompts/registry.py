@@ -9,8 +9,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.resources import files
 
+from meta_agent.prompts.patient_basic import patient_basic_layout
+
 DEFAULT_VERSION = "1.0.0"
-PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command")
+DEFAULT_PATIENT_VERSION = "1.0.1"
+PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")
 MEMORY_KEYS = (
     "memory_health_tool",
     "memory_health_guidance",
@@ -76,8 +79,10 @@ class PromptTemplate:
 
 
 @lru_cache(maxsize=64)
-def load_template(key: str, version: str = DEFAULT_VERSION) -> PromptTemplate:
+def load_template(key: str, version: str | None = None) -> PromptTemplate:
     """仅在服务端选定的文件中解析偏好分支，不解释运行时插入的数据。"""
+    if version is None:
+        version = DEFAULT_PATIENT_VERSION if key == "patient" else DEFAULT_VERSION
     if key not in (*PROMPT_KEYS, *MEMORY_KEYS) or not _valid_version(version):
         raise ValueError(f"无效的提示词名称或版本：{key}@{version}")
     path = _ROOT.joinpath(key, f"{version}.md")
@@ -85,12 +90,16 @@ def load_template(key: str, version: str = DEFAULT_VERSION) -> PromptTemplate:
         source = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"无法读取提示词：{key}@{version}") from exc
-    text, preferences = _variants(source, f"{key}@{version}")
+    if key == "patient_basic":
+        patient_basic_layout(source)
+        text = preferences = source
+    else:
+        text, preferences = _variants(source, f"{key}@{version}")
     return PromptTemplate(key, version, _digest(source), text, preferences)
 
 
 def configured_template(settings, key: str) -> PromptTemplate:
-    version = getattr(settings, f"{key}_prompt_version", DEFAULT_VERSION)
+    version = getattr(settings, f"{key}_prompt_version", None)
     return load_template(key, version)
 
 
@@ -101,6 +110,7 @@ class PromptBundle:
     primary: PromptTemplate
     extra: PromptTemplate | None = None
     suffix: str = field(default="", repr=False)
+    patient_basic: PromptTemplate | None = None
 
     def render(self, *, preferences: bool) -> str:
         text = self.primary.preference_text if preferences else self.primary.text
@@ -112,6 +122,8 @@ class PromptBundle:
         metadata["prompt_variant"] = "preferences" if use_variant else "default"
         if self.extra:
             metadata["prompt_extra"] = self.extra.metadata()
+        if self.patient_basic:
+            metadata["prompt_patient_basic"] = self.patient_basic.metadata()
         # 只对静态配置做摘要。归档不新增模板、客户端附加文本或患者数据的副本。
         parts = {**metadata, "suffix": self.suffix, "body": self.render(preferences=preferences)}
         metadata["prompt_bundle_hash"] = _digest(json.dumps(parts, sort_keys=True))
@@ -125,11 +137,18 @@ def select_prompt(
     if role == "patient":
         if sub_prompt:
             return PromptBundle(sub_prompt, suffix=suffix)
+        basic = (
+            configured_template(settings, "patient_basic")
+            if getattr(settings, "patient_basic_enabled", True)
+            else None
+        )
         override = getattr(settings, "agent_system_prompt", "")
         if override:
             # 旧部署可能将迁移前的默认全文复制到了 ENV，仍保留原偏好行为。
             legacy = load_template("patient", "1.0.0")
             preferred = legacy.preference_text if override == legacy.text else override
-            inline = PromptTemplate(role, "inline", _digest(override), override, preferred)
-            return PromptBundle(inline, suffix=suffix)
+            primary = PromptTemplate(role, "inline", _digest(override), override, preferred)
+        else:
+            primary = configured_template(settings, role)
+        return PromptBundle(primary, suffix=suffix, patient_basic=basic)
     return PromptBundle(configured_template(settings, role), sub_prompt, suffix)

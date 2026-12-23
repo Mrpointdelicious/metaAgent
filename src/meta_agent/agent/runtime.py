@@ -260,7 +260,8 @@ class RoleContextMiddleware(AgentMiddleware):
                 token_budget=ctx.settings.model_context_tokens,
                 estimated_tokens=token_estimate,
                 profile_version=profile.version,
-                _prompt_bundle=built.bundle,
+                # 未授权、未加载或预算裁剪时，不把未使用的档案模板记入本次输入。
+                _prompt_bundle=built.bundle if basic else replace(built.bundle, patient_basic=None),
                 _prompt_preferences=built.preferences,
                 source_blocks=[
                     {"kind": "system", "included": True},

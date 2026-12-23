@@ -16,6 +16,37 @@ from meta_agent.domains.patient_basic import (
 )
 
 
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [
+        ({"surname": "李", "gender": "女"}, "李女士"),
+        ({"name": "欧阳明", "sex": "男"}, "欧阳先生"),
+        ({"name": "张三"}, ""),
+        ({"gender": "女", "nickname": "陈晓"}, ""),
+        ({"sex": "男", "gender": "女", "name": "张三"}, ""),
+        ({"sex": "男", "name": "张**"}, ""),
+        ({"sex": "男", "name": "张三", "surname": "王"}, ""),
+    ],
+)
+def test_profile_salutation_uses_only_clear_surname_and_sex(profile, expected):
+    basic = from_profile_tool({"profile": profile})
+    assert basic.salutation == expected
+    assert "salutation" not in basic.to_state()
+    block = basic.prompt_block()
+    if expected:
+        assert f"- 可用称呼：{expected}" in block
+    else:
+        assert "- 可用称呼：" not in block
+    assert replace(basic, status="skipped").prompt_block() == ""
+
+
+def test_patient_content_cannot_expand_template_markers():
+    value = "{facts} {sex} {{#preferences}}A{{else}}B{{/preferences}}"
+    block = PatientBasic(facts={"diagnosis": value, "sex": "女"}).prompt_block()
+    assert block.count(value) == 1
+    assert block.count("性别：女") == 1
+
+
 def test_profile_tool_maps_core_fields_and_renders_patient_prompt() -> None:
     body = {
         "tool_name": "get_patient_profile",
@@ -84,6 +115,7 @@ def test_profile_tool_excludes_private_fields() -> None:
 
     assert basic.facts == {"sex": "男", "age": "70"}
     prompt = basic.prompt_block()
+    assert "- 可用称呼：张先生" in prompt
     assert "张三" not in prompt
     assert "13800000000" not in prompt
     assert "上海" not in prompt
@@ -171,7 +203,8 @@ def test_prompt_block_contains_patient_safety_rules() -> None:
     assert "未记录" in prompt
     assert "不提及患者姓名" in prompt
     assert "不替代" in prompt
-    assert "【患者基本信息" in prompt
+    assert prompt.startswith("- 性别：女")
+    assert "会话开始时读取的档案快照" not in prompt
 
 
 def test_prompt_facts_are_capped_for_long_profiles() -> None:

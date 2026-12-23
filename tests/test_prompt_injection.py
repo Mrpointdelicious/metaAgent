@@ -39,13 +39,15 @@ def test_archived_prompt_ids_survive_overlapping_private_values():
             trace = trace_for(ctx)
             expected = select_prompt(ctx.settings, "patient").metadata()
             prefix = expected["prompt_template_hash"][:5]
-            trace.scrub.protect(prefix, "patient", "1.0.0")
+            version = expected["prompt_version"]
+            trace.scrub.protect(prefix, "patient", version)
             with trace.bind():
                 await Flow(c.application).execute(ctx)
             (built,) = payloads(trace, "context.built")
+            assert "prompt_patient_basic" not in built
             assert all(built[key] == value for key, value in expected.items())
             # 相同值出现在普通文本里时仍必须脱敏。
-            trace.capture("context.built", query=f"patient 1.0.0 {prefix}")
+            trace.capture("context.built", query=f"patient {version} {prefix}")
             assert payloads(trace, "context.built")[-1]["query"] == " ".join(["[restricted]"] * 3)
 
     asyncio.run(check())
@@ -93,7 +95,7 @@ def test_agent_prompt_fingerprints_exclude_turn_data_but_include_client_suffix(m
                     )
                     if suffix:
                         assert prompt.count(suffix) == 1
-                    _check_version(event["data"], "patient", ctx.profile.version)
+                    _check_version(event["data"], "patient", ctx.profile.version, version="1.0.1")
                 return [event["data"] for event in builds]
 
             first, followup = await run("查询病史", 20, use_tool=True)
@@ -129,6 +131,7 @@ def test_patient_inline_override_does_not_replace_other_roles_or_room(key):
                 await (RoomFlow if room else Flow)(c.application).execute(ctx)
             assert ctx.prompt_bundle is None
             (built,) = payloads(trace, "context.built")
+            assert "prompt_patient_basic" not in built
             (request,) = [x for x in payloads(trace, "model.input") if x["component"] == "agent"]
             expected = load_template(key).text
             assert request["system_prompt"] == model.seen[-1][0].content

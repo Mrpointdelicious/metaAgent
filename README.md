@@ -175,18 +175,19 @@ uv run python main.py
 
 ### Agent 提示词版本
 
-患者、医生、学生、运营和问诊室基础问答分别选版。默认使用
-`src/meta_agent/prompts/templates/<名称>/1.0.0.md`，文件随应用发布。
+患者、患者档案、医生、学生、运营和问诊室基础问答分别选版。
+模板位于 `src/meta_agent/prompts/templates/<名称>/<版本>.md`，文件随应用发布。
 
 ```dotenv
-META_AGENT__PATIENT_PROMPT_VERSION=1.0.0
+META_AGENT__PATIENT_PROMPT_VERSION=1.0.1
+META_AGENT__PATIENT_BASIC_PROMPT_VERSION=1.0.0
 META_AGENT__CLINICIAN_PROMPT_VERSION=1.0.0
 META_AGENT__STUDENT_PROMPT_VERSION=1.0.0
 META_AGENT__OPERATOR_PROMPT_VERSION=1.0.0
 META_AGENT__BASIC_COMMAND_PROMPT_VERSION=1.0.0
 ```
 
-要比较两版患者提示词，保留旧文件，复制 `patient/1.0.0.md` 为 `patient/1.1.0.md`，
+要比较两版患者提示词，保留旧文件，复制 `patient/1.0.1.md` 为 `patient/1.1.0.md`，
 在副本里修改文案并一起打包。保持模型参数、可用工具和初始记忆一致，只切换
 `META_AGENT__PATIENT_PROMPT_VERSION` 后重启进程或重建容器。
 版本号只接受三段数字。模板缺失、为空、非 UTF-8 或标记错误时启动失败。
@@ -199,6 +200,17 @@ META_AGENT__BASIC_COMMAND_PROMPT_VERSION=1.0.0
 一轮 Agent 中的各次模型调用复用所选版本。患者进入问诊室基础问答时使用
 `basic_command`，医生在 `clinician` 后追加 `basic_command`。独立 `ai_*` 流程保留原有提示词。
 患者记忆相关提示词放在同一目录下的 `memory_*` 子目录，固定随代码版本发布。
+
+普通患者的[档案提示词](src/meta_agent/prompts/templates/patient_basic/1.0.0.md)单独选版。
+`loaded` 保留一行 `{facts}`，`fields` 里每项保留原字段占位符各一次。
+`empty` 和 `unavailable` 分别用于没有可展示字段和档案读取失败。
+调整标签、单位或使用规则时无需修改 Python。字段白名单、脱敏、排序及预算由程序控制。
+档案值只填充一次。M2 仅在实际注入时通过 `prompt_patient_basic` 记录模板名称、版本和静态摘要。
+
+[患者主提示词](src/meta_agent/prompts/templates/patient/1.0.1.md)控制称呼时机。
+当档案提供明确的姓氏或中文姓名及性别时，`{salutation}` 只展示“姓氏＋先生/女士”。
+档案未提供姓名时，可结合患者在本次对话中的自我介绍和明确的性别自然称呼。信息不足或冲突时用“您”。
+已固定患者主提示词为 `1.0.0` 的部署需改用 `1.0.1` 并清空旧的全文覆盖配置才能使用新版称呼规则。
 
 开启 M2 后，`context.built` 通过 `prompt_key`、`prompt_version` 和 `prompt_template_hash`
 标识模板，另用 `profile_version` 记录角色版本。`prompt_bundle_hash` 包含模板及其静态分支、

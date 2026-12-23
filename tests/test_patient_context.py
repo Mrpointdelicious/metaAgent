@@ -210,7 +210,8 @@ def test_model_context_injects_patient_block() -> None:
     )
     built = asyncio.run(model_context(ctx, [], None))
 
-    assert "【患者基本信息" in built.prompt
+    assert "会话开始时读取的档案快照" not in built.prompt
+    assert "自报本人姓氏或姓名" in built.prompt and "大爷" not in built.prompt
     assert "- 性别：男" in built.prompt
     assert "- 年龄：68岁" in built.prompt
     assert built.history == []
@@ -299,9 +300,7 @@ def test_explicit_refresh_uses_filtered_profile_and_preserves_full_evidence():
 
             def profile(payload):
                 body = demo_response("get_patient_profile", payload)
-                body["data"]["profile"].update(
-                    age=next(ages), name="PRIVATE_NAME", extra="x" * 20000
-                )
+                body["data"]["profile"].update(age=next(ages), name="林春华", extra="x" * 20000)
                 return body
 
             backend.overrides["get_patient_profile"] = profile
@@ -309,17 +308,21 @@ def test_explicit_refresh_uses_filtered_profile_and_preserves_full_evidence():
             run = await c.application.execute(request("刷新我的档案", scope=SCOPE))
             assert "年龄：51岁" in model.seen[0][0].content
             assert "年龄：52岁" in model.seen[1][0].content
-            assert "PRIVATE_NAME" not in str(model.seen)
+            assert "林春华" not in str(model.seen)
+            assert all("- 可用称呼：林女士" in step[0].content for step in model.seen)
             assert any(isinstance(m, ToolMessage) for m in model.seen[1])
             state = run.context.memory.get_variable(PATIENT_BASIC_KEY)
             evidence = await c.repository.evidence(
                 run.context.scope.scope_hash, state["evidence_id"]
             )
-            assert evidence.payload["data"]["profile"]["name"] == "PRIVATE_NAME"
+            assert "林女士" not in str(state)
+            assert evidence.payload["data"]["profile"]["name"] == "林春华"
             assert evidence.payload["data"]["profile"]["age"] == 52
             model = activate(c, [AIMessage("已读取")])
             await c.application.execute(request("我多大？", "refresh", scope=SCOPE))
             assert "年龄：52岁" in model.seen[0][0].content
+            assert "- 可用称呼：林女士" in model.seen[0][0].content
+            assert "林春华" not in str(model.seen)
             assert not any(
                 isinstance(m, ToolMessage) and m.name == "get_patient_profile"
                 for m in model.seen[0]
@@ -335,7 +338,7 @@ def test_feature_disabled_does_not_cache_explicit_profile():
             model = activate(c, [tool_call("get_patient_profile"), AIMessage("完成")])
             run = await c.application.execute(request("查档案", scope=SCOPE))
             assert run.context.memory.get_variable(PATIENT_BASIC_KEY) is None
-            assert all("【患者基本信息" not in step[0].content for step in model.seen)
+            assert all("本次会话读取的档案数据" not in step[0].content for step in model.seen)
             assert [name for name, _ in backend.calls] == ["get_patient_profile"]
 
     asyncio.run(check())
@@ -388,10 +391,10 @@ def test_profile_cache_and_long_term_recall_share_prompt_but_remain_distinct_in_
             with trace.bind():
                 await Flow(c.application).execute(second)
             prompt = model.seen[0][0].content
-            assert prompt.count("【患者基本信息") == 1 and "年龄：65岁" in prompt
+            assert prompt.count("本次会话读取的档案数据") == 1 and "年龄：65岁" in prompt
             assert "<patient_health_memory>" in prompt and statement in prompt
             recorded = payloads(trace, "model.input")[0]["system_prompt"]
-            assert recorded.count("【患者基本信息") == 1
+            assert recorded.count("本次会话读取的档案数据") == 1
             assert "<patient_health_memory>" not in recorded and statement not in recorded
             assert any(
                 t.get("cache_layer") == "patient_basic" and t["hit"]
