@@ -42,6 +42,7 @@ from meta_agent.domains.scene_instruction import (
     is_knowledge_question,
     is_navigation_question,
 )
+from meta_agent.memory.acknowledgement import verified_answer
 from meta_agent.memory.context import without_health_calls
 from meta_agent.memory.health import asks_about_own_habits
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
@@ -474,6 +475,15 @@ class SingleAgentRuntime:
                     raise DomainError("agent_no_answer", "回答后处理结果为空，请检查后处理逻辑。")
                 answer = processed
                 answer_version("answer_post_processor", answer, goal_id=goal_id)
+            if goal_id == "agent":
+                checked = verified_answer(ctx, history, answer)
+                if checked != answer:
+                    answer = checked
+                    history = [
+                        m.model_copy(update={"content": answer}) if m is final else m
+                        for m in history
+                    ]
+                    answer_version("memory_receipt_guard", answer, goal_id=goal_id)
             if emit_answer:
                 await ctx.emitter.emit(
                     "answer_part",

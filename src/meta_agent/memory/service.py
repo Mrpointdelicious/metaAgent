@@ -75,8 +75,13 @@ class PreferenceToolStore(BaseStore):
         if op.value != expected:
             raise PreferenceError("invalid_memory_arguments")
         if self.health_item is not None:
-            self.change = await self.repository.apply(
-                self.owner, self.args, self.health_item, memory_id
+            # LangMem 参数已逐项校验。持久化采用匹配到的患者原文，不能存入模型润色的文本。
+            content = self.args.content.model_copy(update={"statement": self.health_item.statement})
+            self.change = await self.repository.apply_with_result(
+                self.owner,
+                self.args.model_copy(update={"content": content}),
+                self.health_item,
+                memory_id,
             )
         else:
             self.change = await self.repository.apply(self.owner, self.args, memory_id)
@@ -110,12 +115,16 @@ def build_health_tool(store=None):
     return tool.model_copy(update={"args_schema": HealthArgs})
 
 
-def tool_result(request, code, *, success=False, memory_id=None, version=None):
+def tool_result(request, code, *, success=False, memory_id=None, version=None, change=None):
     body = {"status": "success" if success else "error", "code": code}
     if memory_id is not None:
         body["memory_id"] = str(memory_id)
+    if change is not None:
+        body["change"] = change
     if version is not None:
         body["version"] = version
+        if change in {"updated", "unchanged"}:
+            body["previous_version"] = version - 1 if change == "updated" else version
     return ToolMessage(
         content=json.dumps(body, ensure_ascii=False),
         name=request.tool_call["name"],
@@ -198,12 +207,18 @@ class PatientMemoryService:
                 scope, item = self.health.prepare(ctx, args)
                 store = PreferenceToolStore(self.health.repository, scope, args, health_item=item)
                 await handler(request.override(tool=build_health_tool(store)))
-            row = store.change
-            if row is None:
+            result = store.change
+            if result is None:
                 return tool_result(request, "invalid_memory_arguments")
+            # 仍尝试补齐上次失败的索引。backfill 只会编码缺失或版本、摘要失效的向量。
             self.health.saved(ctx)
             return tool_result(
-                request, "saved", success=True, memory_id=row.id, version=row.version
+                request,
+                "unchanged" if result.change == "unchanged" else "saved",
+                success=True,
+                memory_id=result.record.id,
+                version=result.record.version,
+                change=result.change,
             )
         except ValidationError:
             return tool_result(request, "invalid_memory_arguments")

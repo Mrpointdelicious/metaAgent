@@ -71,6 +71,23 @@ async def talk(c, query, rid, *actions, scope=S):
     return model
 
 
+def test_spoken_routine_retains_source_and_deduplicates_model_variants():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            original = "我平常喜欢早上出去散散步，大概30分钟左右。"
+            query = "嗯，" + original + "嗯，以后呢，你就把这个记一下吧。"
+            shorter = "我平常喜欢早上出去散步，大概30分钟左右"
+            first = await talk(c, query, "spoken", save(shorter))
+            assert receipt(first)["code"] == "saved"
+            assert original in first.seen[-1][0].content
+            same = await talk(c, query, "spoken-again", save(original))
+            assert receipt(same)["code"] == "unchanged"
+            assert receipt(same)["memory_id"] == receipt(first)["memory_id"]
+            assert receipt(same)["version"] == 1
+
+    asyncio.run(check())
+
+
 def test_health_memory_uses_existing_patient_binding():
     body = demo_response("resolve_patient_identity", S.patient_payload({}))
     assert S.verified_patient_self and S.scope_hash == SCOPE.scope_hash
@@ -192,7 +209,8 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
             more = await talk(c, ambiguous, "add", save(ambiguous, "allergy", result))
             assert receipt(more)["status"] == "error"
             assert "confirmation_required" not in str(saved.seen)
-            assert receipt(await talk(c, first, "b", save(first, "allergy"))) == result
+            repeat = receipt(await talk(c, first, "b", save(first, "allergy")))
+            assert repeat == dict(result, code="unchanged", change="unchanged", previous_version=1)
             corrected = "我没有青霉素过敏史"
             second = await talk(
                 c, "更正一下，" + corrected, "c", save(corrected, "allergy", result)
@@ -294,7 +312,7 @@ def test_live_semantic_recall_once_per_turn_and_failure_fallback():
             emb._client = mock
             written = await talk(c, "请记住，" + HABIT + "。", "write", save(HABIT))
             assert receipt(written)["status"] == "success"
-            assert HABIT in calls
+            assert HABIT + "。" in calls  # 保留本轮原句，模型省略的句末标点不改变向量输入。
             calls.clear()
             assert not topics_for(PARAPHRASE)
             model = await talk(c, PARAPHRASE, "semantic", tool_call(TOOL_NAME, preference()))

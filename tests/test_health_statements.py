@@ -77,6 +77,48 @@ def test_explicit_routine_and_semantic_followup():
 
 
 @pytest.mark.parametrize(
+    ("query", "statement", "source"),
+    [
+        (
+            "嗯，我平常喜欢早上出去散散步，大概30分钟左右。嗯，以后呢，你就把这个记一下吧。",
+            "我平常喜欢早上出去散步，大概30分钟左右",
+            "我平常喜欢早上出去散散步，大概30分钟左右。",
+        ),
+        (
+            "我平常上午每天上午出去散散步，就大概30分钟左右吧。",
+            "我平常上午每天上午出去散散步，就大概30分钟左右吧。",
+            "我平常上午每天上午出去散散步，就大概30分钟左右吧。",
+        ),
+        ("呃，我一般都午休大概半小时吧。", "我一般都午休大概半小时", "我一般都午休大概半小时吧。"),
+        (
+            "我平常每周游泳大概两次，帮我记一下吧。",
+            "我平常每周游泳大概两次",
+            "我平常每周游泳大概两次。",
+        ),
+    ],
+)
+def test_spoken_habits_store_the_original_qualifiers(query, statement, source):
+    assert claim(query, "routine", statement).statement == source
+
+
+@pytest.mark.parametrize(
+    ("query", "statement"),
+    [
+        ("嗯，我平常散步大概30分钟。", "我平常散步30分钟"),
+        ("我平常散步大概30分钟。", "我平常散步大概40分钟"),
+        ("我平常不散步。", "我平常散步"),
+        ("我平常大概会散步吧。", "我平常大概会散步吧。"),
+        ("我平常散步大概30分钟。不要记。", "我平常散步大概30分钟"),
+        ("我平常散步大概30分钟吗？", "我平常散步大概30分钟"),
+        ("我大概有高血压。", "我大概有高血压"),
+    ],
+)
+def test_spoken_habits_do_not_weaken_source_checks(query, statement):
+    with pytest.raises(PreferenceError):
+        claim(query, "condition" if "高血压" in query else "routine", statement)
+
+
+@pytest.mark.parametrize(
     "refusal",
     [
         "请勿存档",

@@ -66,7 +66,7 @@ class HealthArgs(BaseModel):
 
 _TOPICS = {
     "activity": (
-        r"步数|散步|运动|锻炼|训练|跑步|步行|走路|骑行|游泳|健身|拉伸|瑜伽|爬楼|"
+        r"步数|散散?步|运动|锻炼|训练|跑步|步行|走路|骑行|游泳|健身|拉伸|瑜伽|爬楼|"
         r"走.{0,8}步|活动量|康复计划|\b(?:steps?|walk\w*|exercise|running)\b"
     ),
     "sleep": r"夜班|睡|作息|早起|熬夜|起床|午休|\b(?:sleep\w*|bedtime|night shift)\b",
@@ -176,7 +176,8 @@ def recall_allowed(query: str) -> bool:
 
 
 _SAVE = (
-    r"(?:(?:请|请帮我|帮我)?(?:记住|记下|长期保存|保存到健康记忆|记录下来)|(?:please )?remember)"
+    r"(?:(?:请|请帮我|帮我)?(?:记住|记下|记一下|长期保存|保存到健康记忆|记录下来)(?:吧)?|"
+    r"(?:please )?remember)"
 )
 _SAVE_ENVELOPE = re.compile(rf"^{_SAVE}[：:，, ]*|(?:[，, ]+|(?=请|帮我)){_SAVE}$", re.I)
 _QUESTION_OR_REQUEST = re.compile(
@@ -189,10 +190,17 @@ _QUESTION_OR_REQUEST = re.compile(
 )
 _GOAL = re.compile(r"目标|计划|打算|希望|我想|\b(?:my goal|i plan|i want|i hope)\b")
 _REGULAR = re.compile(
-    r"通常|习惯|每[天日周年月晚早]|每个|每隔|长期|平时|经常|一直|总是|常年|坚持|"
+    r"通常|习惯|每[天日周年月晚早]|每个|每隔|长期|平时|平常|日常|一般都|经常|常常|"
+    r"一直|总是|常年|坚持|定期|"
     r"\b(?:usually|regularly|every|daily|weekly|always)\b"
 )
 _ONE_OFF = re.compile(r"今天|今晚|明天|这次|本次|一次性|\b(?:today|tonight|tomorrow)\b")
+_FILLER = re.compile(r"^[嗯呃啊哦][嗯呃啊哦，, ]*(?=我|本人|请|帮我)")
+_AMOUNT = (
+    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千半]+)\s*(?:分钟|小时|钟头|公里|千米|步|次|杯)"
+)
+_APPROXIMATE = re.compile(rf"大概(?=\s*{_AMOUNT})")
+_SOFT_ENDING = re.compile(rf"(?P<amount>{_AMOUNT}(?:左右)?)吧$")
 _UPDATE_PREFIX = re.compile(r"^\s*(?:请)?(?:更正|纠正|更新)(?:一下)?[：:,，。！! ]+")
 _CORRECTION = re.compile(
     r"说错|记错|写错|搞错|说反|更正|纠正|有误|不准确|不属实|不是真的|"
@@ -231,15 +239,29 @@ def _medical_claim(text: str, kind: str) -> bool:
     return bool(re.match(_PREDICATES[kind], predicate))
 
 
-def _matches_sentence(query: str, statement: str) -> bool:
-    # 不在逗号、数字小数点或否定词处拆分。仅允许去掉独立保存请求及句末标点。
+def _routine_key(text: str) -> str:
+    # 仅容许等义口语差异。不能丢掉时间、数值、约数或否定限定。
+    text = _normalized(_FILLER.sub("", text.strip())).rstrip("。!;.")
+    text = _SOFT_ENDING.sub(r"\g<amount>", text)
+    return re.sub(r"[, ]", "", text.replace("散散步", "散步"))
+
+
+def _source_sentence(query: str, statement: str, kind: str) -> str | None:
+    # 不在逗号、数字小数点或否定词处拆分。最终以患者本轮原文为准。
     for raw in re.split(r"(?<=[。！!；;])|(?<=\.)(?=\s|$)|[\r\n]", query):
         sentence = raw.strip()
         body = sentence.rstrip("。！!；;.")
-        text = _SAVE_ENVELOPE.sub("", body).strip()
-        if statement in (text, text + sentence[len(body) :]):
-            return True
-    return False
+        text = _SAVE_ENVELOPE.sub("", _FILLER.sub("", body)).strip()
+        source = text + sentence[len(body) :]
+        if (
+            kind == "routine"
+            and len(source) <= 240
+            and _routine_key(statement) == _routine_key(text)
+        ):
+            return source
+        if statement in (text, source):
+            return statement
+    return None
 
 
 def patient_statement(ctx, args: HealthArgs) -> HealthItem:
@@ -251,12 +273,17 @@ def patient_statement(ctx, args: HealthArgs) -> HealthItem:
     query = _normalized(raw)
     if _DECLINED.search(query):
         raise PreferenceError("patient_declined_memory")
-    kind, statement = args.content.kind, args.content.statement
+    kind = args.content.kind
+    statement = _source_sentence(raw, args.content.statement, kind)
+    if not statement:
+        raise PreferenceError("patient_statement_required")
     text = _normalized(statement).rstrip("。!;.")
+    # “大概30分钟左右吧”修饰时长，不等于“大概有某种疾病”。
+    if kind == "routine":
+        text = _APPROXIMATE.sub("", _SOFT_ENDING.sub(r"\g<amount>", text))
     if (
         _excluded(query)
         or _CORRECTION.search(query)
-        or not _matches_sentence(raw, statement)
         or not re.match(r"^(?:我(?!们)|本人|i\b|my\b)", text)
         or _QUESTION_OR_REQUEST.search(text)
     ):
