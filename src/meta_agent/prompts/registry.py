@@ -13,6 +13,10 @@ from meta_agent.prompts.patient_basic import patient_basic_layout
 
 DEFAULT_VERSION = "1.0.0"
 DEFAULT_PATIENT_VERSION = "1.0.1"
+DEFAULT_TEMPLATE_VERSIONS = {
+    "patient": DEFAULT_PATIENT_VERSION,
+    "patient_report_interpretation": "1.0.1",
+}
 REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation")
 PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")
 MEMORY_KEYS = (
@@ -69,7 +73,7 @@ class PromptTemplate:
     def metadata(self) -> dict[str, str]:
         # 归档只允许固定标识和摘要，不接收调用方提供的自由文本。
         if (
-            self.key not in PROMPT_KEYS
+            self.key not in (*PROMPT_KEYS, *REPORT_KEYS)
             or (self.version != "inline" and not _valid_version(self.version))
             or len(self.template_hash) != 64
             or any(char not in "0123456789abcdef" for char in self.template_hash)
@@ -86,7 +90,7 @@ class PromptTemplate:
 def load_template(key: str, version: str | None = None) -> PromptTemplate:
     """仅在服务端选定的文件中解析偏好分支，不解释运行时插入的数据。"""
     if version is None:
-        version = DEFAULT_PATIENT_VERSION if key == "patient" else DEFAULT_VERSION
+        version = DEFAULT_TEMPLATE_VERSIONS.get(key, DEFAULT_VERSION)
     if key not in (*PROMPT_KEYS, *MEMORY_KEYS, *REPORT_KEYS) or not _valid_version(version):
         raise ValueError(f"无效的提示词名称或版本：{key}@{version}")
     path = _ROOT.joinpath(key, f"{version}.md")

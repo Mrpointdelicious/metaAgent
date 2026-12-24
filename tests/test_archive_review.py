@@ -106,6 +106,13 @@ def test_report_end_to_end(settings, auth_headers, tmp_path, mode, interpret):
         assert row["archive_state"] == "complete"
         assert row["model_call_count"] == (2 if interpret else 1)
         assert row["report_count"] == 1
+        interpretation_versions = [
+            event["data"]["prompt_version"]
+            for event in events
+            if event["type"] == "context.built"
+            and event["data"].get("prompt_key") == "patient_report_interpretation"
+        ]
+        assert interpretation_versions == (["1.0.1"] if interpret else [])
         assert client.portal.call(recover_summary, writer.store, row)
         assert "synthetic-proof-only" not in str(events)
         calls = len(backend.calls)

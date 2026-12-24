@@ -13,7 +13,7 @@ from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import TaskResult
 from meta_agent.medical_tools.registry import PATIENT_ENDPOINTS
 from meta_agent.memory.schemas import ordinary_patient_scope
-from meta_agent.prompts.registry import load_template
+from meta_agent.prompts.registry import PromptBundle, load_template
 
 logger = logging.getLogger(__name__)
 REPORT_TOOLS = frozenset(name for name in PATIENT_ENDPOINTS if name.startswith("generate_"))
@@ -75,7 +75,8 @@ async def _interpret(request, handler, task: TaskResult) -> str:
     text = await _visible_text(ctx, task)
     if not text:
         return ""
-    prompt = load_template("patient_report_interpretation").text
+    template = load_template("patient_report_interpretation")
+    prompt = template.text
     estimate = estimate_tokens(prompt) + estimate_tokens(text)
     if estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens:
         return ""
@@ -84,6 +85,7 @@ async def _interpret(request, handler, task: TaskResult) -> str:
     messages = [HumanMessage(content=text)]
     seq = capture(
         "context.built",
+        _prompt_bundle=PromptBundle(template),
         before_count=len(request.messages),
         after_count=1,
         estimated_tokens=estimate,
