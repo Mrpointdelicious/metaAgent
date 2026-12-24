@@ -138,6 +138,7 @@ class PatientMemoryService:
 
     async def model_context(self, ctx):
         ctx.preference_snapshot = None
+        ctx.preference_read_hit = False
         if not memory_enabled(ctx):
             ctx.preference_owner = None
             return ""
@@ -153,7 +154,12 @@ class PatientMemoryService:
                 raise PreferenceError("memory_owner_mismatch")
             ctx.preference_owner = owner
             ctx.preference_snapshot = snapshot
-            return render_preferences(snapshot)
+            read = getattr(ctx, "memory_read", None)
+            keys = read.preference_keys if read is not None else ()
+            recalled = tuple(item.content for item in snapshot.items if item.content.key in keys)
+            block = render_preferences(snapshot, recalled)
+            ctx.preference_read_hit = bool(recalled)
+            return block
         except Exception:
             ctx.preference_unavailable = True
             logger.warning("patient preference read unavailable")

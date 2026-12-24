@@ -166,8 +166,14 @@ class InMemoryHealthRepository:
     async def relevant(self, scope, topics: tuple[str, ...], limit=12) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if r.item.topic in topics][:limit]
 
-    async def by_kind(self, scope: HealthScope, kinds: tuple[str, ...]) -> list[HealthRecord]:
-        return [r for r in self._eligible(scope) if r.item.kind in kinds][:3]
+    async def by_kind(
+        self, scope: HealthScope, kinds: tuple[str, ...], *, topic: str | None = None
+    ) -> list[HealthRecord]:
+        return [
+            r
+            for r in self._eligible(scope)
+            if r.item.kind in kinds and (topic is None or r.item.topic == topic)
+        ][:3]
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:
         return _unchanged(rows, self._eligible(scope))
@@ -349,11 +355,18 @@ class PostgresHealthRepository:
             (*_keys(scope), list(topics), limit),
         )
 
-    async def by_kind(self, scope: HealthScope, kinds: tuple[str, ...]) -> list[HealthRecord]:
+    async def by_kind(
+        self, scope: HealthScope, kinds: tuple[str, ...], *, topic: str | None = None
+    ) -> list[HealthRecord]:
+        # 在最近三条的上限之前筛选，避免其他主题把较早的匹配项挤掉。
+        topic_filter = " AND h.topic=%s" if topic is not None else ""
+        params = (*_keys(scope), list(kinds))
+        if topic is not None:
+            params += (topic,)
         return await self._read(
             f"SELECT {_FIELDS} FROM memory.patient_health_memory h "
-            f"WHERE {_VALID} AND h.kind=ANY(%s)" + _ORDER,
-            (*_keys(scope), list(kinds), 3),
+            f"WHERE {_VALID} AND h.kind=ANY(%s)" + topic_filter + _ORDER,
+            (*params, 3),
         )
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:

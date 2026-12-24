@@ -16,13 +16,14 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from pydantic import ValidationError
 
 from meta_agent.agent.tools import tool_allowed
 from meta_agent.app import create_app
 from meta_agent.flows.default import Flow
 from meta_agent.memory.context import project_preference_history, without_health_calls
 from meta_agent.memory.health import topics_for
-from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, memory_enabled
+from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, MemoryReadArgs, memory_enabled
 from meta_agent.memory.service import build_health_tool
 from meta_agent.orchestration.capabilities import bind_access_scope, denial
 from meta_agent.prompts.registry import load_template
@@ -371,10 +372,12 @@ def test_recalled_habit_is_not_a_general_knowledge_question(monkeypatch):
             await talk(c, habit, "save", save(habit))
             query = "我每天晚饭后花半小时提升体能的生活习惯是什么？"
             assert not topics_for(query)
-            personal = await talk(c, query, "personal")
+            personal = await talk(c, query, "personal", read_memory("habits"))
             prompt = personal.seen[0][0].content
-            assert habit in prompt and "先检索知识资料" not in prompt
-            assert "search_knowledge" not in personal.seen_tools[0]
+            assert habit in prompt and load_template("memory_knowledge").text in prompt
+            assert "本轮用户输入是介绍" not in prompt
+            assert "search_knowledge" not in personal.seen_tools[-1]
+            assert habit in personal.seen[-1][0].content
             for i, question in enumerate(
                 ("如何提升体能？", "我的运动习惯是什么，怎么改善？", "我应该养成的运动习惯是什么？")
             ):
@@ -533,9 +536,17 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
                 model = await talk(c, PARAPHRASE, "pg-read", scope=scope)
                 assert HABIT in model.seen[0][0].content
                 recall = await talk(
-                    c, "我有哪些习惯？", "pg-habits", read_memory("habits"), scope=scope
+                    c,
+                    "我有哪些运动习惯？",
+                    "pg-habits",
+                    read_memory("habits", topic="activity"),
+                    scope=scope,
                 )
                 assert HABIT in recall.seen[-1][0].content
+                diet = await talk(
+                    c, "我的饮食习惯？", "pg-diet", read_memory("habits", topic="diet"), scope=scope
+                )
+                assert HABIT not in diet.seen[-1][0].content
                 await conn.execute(
                     "UPDATE memory.patient_health_memory SET state='inactive' WHERE memory_id=%s",
                     (memory_id,),
@@ -602,6 +613,35 @@ def test_health_authorization_is_independent_of_preference_whitelist():
     asyncio.run(check())
 
 
+def test_scoped_recall_keeps_the_available_source_when_the_other_is_down(monkeypatch):
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            await talk(c, HABIT, "habit", save(HABIT))
+            await talk(c, "以后说简短点", "length", tool_call(TOOL_NAME, preference()))
+            with monkeypatch.context() as patch:
+                failed = AsyncMock(side_effect=RuntimeError("private failure"))
+                patch.setattr(c.patient_memory.health.repository, "relevant", failed)
+                model = await talk(
+                    c, "聊运动时我喜欢什么回复方式？", "style", read_memory("preferences")
+                )
+                failed.assert_awaited_once()
+                assert HEALTH_TOOL not in model.seen_tools[0]
+                assert '"value":"short"' in model.seen[-1][0].content
+                assert "private failure" not in str(model.seen)
+            failed = AsyncMock(side_effect=RuntimeError("private failure"))
+            monkeypatch.setattr(c.patient_memory.repository, "snapshot", failed)
+            model = await talk(
+                c, "我的爱好和交流要求呢？", "both", read_memory("habits", also="preferences")
+            )
+            failed.assert_awaited_once()
+            assert TOOL_NAME not in model.seen_tools[0]
+            assert HABIT in model.seen[-1][0].content
+            assert "<recalled_preferences>" not in model.seen[-1][0].content
+            assert "private failure" not in str(model.seen)
+
+    asyncio.run(check())
+
+
 def test_agent_can_request_only_own_habits_in_fresh_conversation_without_embedding():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
@@ -655,12 +695,21 @@ def test_agent_can_recall_style_and_habits_without_disclosing_medical_facts():
                 args = {"topic": "allergy"} if category == "health" else {}
                 model = await talk(c, query, f"recall-{category}", read_memory(category, **args))
                 prompt = model.seen[-1][0].content
-                assert '"key":"answer_length","value":"short"' in prompt
-                assert '"key":"tone","value":"warm"' in prompt
+                explicit = category in ("preferences", "all")
+                assert "<response_style>" in prompt and "回答简短些" in prompt
+                assert ('"key":"answer_length","value":"short"' in prompt) == explicit
+                assert ('"key":"tone","value":"warm"' in prompt) == explicit
                 assert {fact for fact in (habit, goal, allergy) if fact in prompt} == expected
                 assert "read_patient_memory" not in model.seen_tools[-1]
+                assert {TOOL_NAME, HEALTH_TOOL}.isdisjoint(model.seen_tools[-1])
                 assert "search_knowledge" not in model.seen_tools[-1]
                 assert all(habit not in str(m.content) for m in model.seen[-1][1:])
+            pair = await talk(
+                c, "我的喜好和交流要求呢？", "pair", read_memory("habits", also="preferences")
+            )
+            prompt = pair.seen[-1][0].content
+            assert habit in prompt and "<recalled_preferences>" in prompt
+            assert goal not in prompt and allergy not in prompt
             mixed = await talk(
                 c,
                 "我的习惯怎么样，怎么改善？",
@@ -668,6 +717,47 @@ def test_agent_can_recall_style_and_habits_without_disclosing_medical_facts():
                 read_memory("habits", memory_only=False),
             )
             assert "search_knowledge" in mixed.seen_tools[-1]
+            assert {TOOL_NAME, HEALTH_TOOL}.issubset(mixed.seen_tools[-1])
             assert len(c.patient_memory.health.repository._rows) == 3
 
     asyncio.run(check())
+
+
+def test_recall_filters_by_topic_before_limit_and_keeps_style_private():
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            diet = "我下午习惯喝豆浆。"
+            await talk(c, diet, "diet", save(diet, topic="diet"))
+            for i, fact in enumerate(("我周末常爬山。", "我平时喜欢打球。", "我每天散步。")):
+                await talk(c, fact, f"activity-{i}", save(fact))
+            await talk(
+                c, "我打算每天喝奶。", "goal", save("我打算每天喝奶。", "goal", topic="diet")
+            )
+            recall = await talk(c, "我的喜好呢？", "recall", read_memory("habits", topic="diet"))
+            prompt = recall.seen[-1][0].content
+            assert diet in prompt and prompt.count('"kind":"routine"') == 1
+            assert '"kind":"goal"' not in prompt and "<recalled_preferences>" not in prompt
+            block = prompt.split("<patient_health_memory>")[1].split("</patient_health_memory>")[0]
+            assert '"id":' not in block and '"version":' not in block
+            assert "当前没有已保存" not in prompt
+            assert all(diet not in str(m.content) for m in recall.seen[-1][1:])
+            assert len(c.patient_memory.health.repository._rows) == 5
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"category": "all", "topic": "condition"},
+        {"category": "preferences", "topic": "diet"},
+        {"category": "habits", "topic": "medication"},
+        {"category": "health", "also": "preferences"},
+        {"category": "goals", "also": "health"},
+        {"category": "preferences", "also": "habits", "topic": "voice"},
+        {"category": "habits", "patient_id": "someone-else"},
+    ],
+)
+def test_read_scope_rejects_unrelated_topics_and_identity_overrides(args):
+    with pytest.raises(ValidationError):
+        MemoryReadArgs.model_validate(args)

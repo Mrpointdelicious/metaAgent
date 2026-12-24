@@ -24,7 +24,19 @@
 
 仅普通患者主 Agent 可用。启用 `META_AGENT__PATIENT_MEMORY_ENABLED=true` 后，回复偏好按账号读取，健康记忆复用 AI_WebApi 的患者本人身份绑定。默认要求身份凭据。hc202 采用服务端已启用的免签通道，仍须成功解析患者本人身份。学生、医生委托、问诊和未绑定身份不能使用。记忆由 MetaAgent 直接读写 PostgreSQL。
 
-普通患者每轮自动读取交流风格快照，包括语言、篇幅、排版、语气和音色情感。Agent 也可调用 `read_patient_memory` 选择 `preferences`、`habits`、`goals`、`health` 或 `all`。泛问喜好使用 `all`，在快照之外只取本人最近三条有效生活习惯或目标。`health` 可用 `topic` 指定病史、过敏、症状或用药。工具不接收患者编号或自由文本，结果只在下一轮模型私有上下文展示。使用工具白名单时，将原 `read_patient_habits` 改为 `read_patient_memory`，保留相应数据源权限 `manage_patient_health_memory` 和 `manage_patient_preference`。
+普通患者每轮读取交流风格快照。语言、篇幅、排版、语气以表达指引静默生效，音色情感沿用语音设置。日常不展示偏好清单、编号或缺失项。生活习惯和目标在影响回答或建议时参考，也可以自然承接当前话题。患者没有问到的偏好不另作汇报。
+
+Agent 根据上下文选择一次 [`read_patient_memory`](src/meta_agent/prompts/templates/memory_read_tool/1.0.0.md) 的范围。泛问喜好通常选 `habits`，上文刚讨论说话方式再追问要求时选 `preferences`。只回问用 `memory_only=true`，后续收起记忆写入工具。还要提供建议或处理业务时用 `false`。核对已有要求无需再次保存，读取命中不能证明本轮写入成功。
+
+| 想了解的内容 | `category` | 可选的 `topic` |
+| --- | --- | --- |
+| 交流要求 | `preferences` | `language`、`answer_length`、`answer_format`、`tone`、`emotion`。泛问语气用 `voice` 同查语气与音色情感 |
+| 爱好与生活习惯 | `habits` | `activity`、`sleep`、`diet`、`other` |
+| 持续目标 | `goals` | 与习惯相同 |
+| 明确回问本人健康自述 | `health` | `condition`、`allergy`、`symptom`、`medication` |
+| 明确回顾全部非医疗类别 | `all` | 不填。包含交流要求、习惯和目标 |
+
+明确问两类非医疗信息时可用 `also` 加第二类，例如 `{"category":"habits","also":"preferences"}` 不含目标。`also` 不能和 `topic`、`health`、`all` 合用。自述按类别和主题筛选后取最近三条有效记录。显式读取不调用 Embedding，结果只进入后续模型私有上下文。工具不接收患者编号或自由文本。使用工具白名单时，将原 `read_patient_habits` 改为 `read_patient_memory`，保留相应数据源权限 `manage_patient_health_memory` 和 `manage_patient_preference`。
 
 | 阶段 | PostgreSQL 表 | 行为 |
 | --- | --- | --- |

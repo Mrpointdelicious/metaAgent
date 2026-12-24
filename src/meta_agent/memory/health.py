@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from meta_agent.contracts import utcnow
 from meta_agent.domains.business_routing import classify_business_query
-from meta_agent.memory.schemas import PreferenceError
+from meta_agent.memory.schemas import ClinicalTopic, LifestyleTopic, PreferenceError
 
 
 @dataclass(frozen=True)
@@ -46,9 +46,7 @@ class HealthContent(BaseModel):
 
     kind: Literal["goal", "routine", "condition", "allergy", "symptom", "medication"]
     statement: str = Field(min_length=2, max_length=240)
-    topic: Literal[
-        "activity", "sleep", "diet", "other", "condition", "allergy", "symptom", "medication"
-    ]
+    topic: Literal[LifestyleTopic, ClinicalTopic]
     basis: Literal["self_report", "self_correction", "declined", "ineligible"]
     expected_version: int | None = Field(default=None, ge=1, strict=True)
 
@@ -157,18 +155,6 @@ def _excluded(text: str) -> bool:
 def embedding_allowed(text: str) -> bool:
     """存量自述补索引前也要执行外发检查，不能假定所有数据均由当前版本写入。"""
     return bool(text.strip()) and not _excluded(_normalized(text))
-
-
-def asks_about_own_habits(query: str) -> bool:
-    """只识别单独询问本人习惯、目标的句子，混合请求仍按原业务意图处理。"""
-    text = _normalized(query).strip()
-    return bool(
-        re.fullmatch(
-            r"(?:我|本人)[^,;。!?\n]{0,60}(?:习惯|目标)(?:是什么|有哪些|是哪(?:个|些))[?。]?",
-            text,
-        )
-        and not re.search(r"建议|如何|怎么|为什么|应该|推荐|解释|介绍|顺便|另外|同时|并且", text)
-    )
 
 
 def recall_allowed(query: str) -> bool:

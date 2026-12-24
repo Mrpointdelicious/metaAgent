@@ -71,6 +71,7 @@ from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, MemoryReadArgs,
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.orchestration.capabilities import denial, require_for_run
 from meta_agent.orchestration.identity import can_read_patient
+from meta_agent.prompts.registry import load_template
 
 logger = logging.getLogger(__name__)
 
@@ -84,12 +85,7 @@ TOOL_SPECS = {
     "resolve_scene_instruction": (EmptyArgs, "预览本轮场景指令的匹配结果，不交付动作。"),
     "open_chat_history": (EmptyArgs, "打开当前用户已授权的聊天历史页面。"),
     "query_hospital_directory": (DirectoryArgs, "为运营人员查询可信机构目录。"),
-    "read_patient_memory": (
-        MemoryReadArgs,
-        "只读当前患者本人长期记忆。按语义选 category：交流风格和语气 preferences，生活习惯 habits，"
-        "目标 goals，泛问喜好或同时问偏好和习惯 all（不含病史）。明确回问健康自述才选 health，"
-        "topic 可选 condition、allergy、symptom、medication。每轮一次，依据下次注入回答。",
-    ),
+    "read_patient_memory": (MemoryReadArgs, load_template("memory_read_tool").text),
     "search_patient_by_name": (
         PatientNameArgs,
         "医生核对本次获准就诊的患者姓名，不能据此切换目标或取得其他患者资料。",
@@ -209,15 +205,27 @@ TOOL_SPECS = {
 }
 
 
+def _memory_read_available(ctx, read: MemoryReadArgs | None = None) -> bool:
+    """沿用本人身份与工具授权。混合回问中，单个数据源故障不影响另一项。"""
+    if not memory_enabled(ctx, HEALTH_TOOL):
+        return False
+    if (read is None or read.kinds) and not ctx.health_memory_unavailable:
+        return True
+    return (
+        (read is None or bool(read.preference_keys))
+        and memory_enabled(ctx)
+        and not ctx.preference_unavailable
+    )
+
+
 def tool_allowed(ctx, name):
     allowed = getattr(getattr(ctx, "profile", None), "tools", None)
     if allowed is not None and name not in allowed:
         return False
-    if name == "read_patient_memory" and (
-        getattr(ctx, "memory_read", None) is not None
-        or not memory_enabled(ctx, HEALTH_TOOL)
-        or ctx.health_memory_unavailable
-    ):
+    read = getattr(ctx, "memory_read", None)
+    if name in MEMORY_TOOLS and read is not None and read.memory_only:
+        return False
+    if name == "read_patient_memory" and (read is not None or not _memory_read_available(ctx)):
         return False
     if name == MEMORY_TOOL_NAME and (not memory_enabled(ctx) or ctx.preference_unavailable):
         return False
@@ -398,11 +406,9 @@ async def _adapter(ctx, name, args, tid):
     if name == "read_patient_memory":
         # 工具消息仅确认读取范围，不把患者数据放入工具回执、历史或 Trace。
         read = MemoryReadArgs.model_validate(args)
-        if read.category == "preferences" and (
-            not memory_enabled(ctx) or ctx.preference_unavailable
-        ):
+        if not _memory_read_available(ctx, read):
             raise DomainError(
-                "memory_not_available", "当前无法确认交流偏好。", outcome="unavailable"
+                "memory_not_available", "当前无法确认所问内容。", outcome="unavailable"
             )
         async with ctx.tool_slot():
             if ctx.memory_read is not None:
@@ -412,7 +418,7 @@ async def _adapter(ctx, name, args, tid):
             ctx.memory_read = read
         return TaskResult(
             task_id=tid,
-            message="请参考本轮对应的交流偏好和本人自述。缺少记录时只能说明目前无法确认。",
+            message="已请求按所选范围读取。请依据本轮私有上下文回答。",
         )
     if name == "search_patient_by_name":
         async with ctx.tool_slot():

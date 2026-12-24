@@ -7,23 +7,45 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, PreferenceSnapshot
+from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS, Preference, PreferenceSnapshot
 from meta_agent.prompts.registry import load_template
 
 PREFERENCE_RULES = "\n" + load_template("memory_preference_context").text
 
 
-def render_preferences(snapshot: PreferenceSnapshot | None) -> str:
+# 日常只传达表达方式。音色情感交给 _set_voice，不把播报参数变成谈话内容。
+_STYLE = {
+    "language": {
+        "zh-CN": "使用普通话",
+        "en": "使用英文",
+        "粤语": "使用粤语",
+        "川话": "使用四川话",
+        "四川话": "使用四川话",
+    },
+    "answer_length": {"short": "回答简短些", "standard": "篇幅适中", "detailed": "解释详细些"},
+    "answer_format": {"paragraphs": "分段表达", "bullets": "分点表达", "steps": "分步骤表达"},
+    "tone": {"neutral": "语气客观中性", "warm": "语气温和"},
+}
+
+
+def render_preferences(
+    snapshot: PreferenceSnapshot | None, recalled: tuple[Preference, ...] = ()
+) -> str:
     if snapshot is None:
-        state = "记忆暂时不可用：使用默认风格及本轮要求，不从旧对话恢复或写入偏好。"
+        state = "记忆暂时不可用。按本轮要求和默认风格交流，不主动提及。"
     else:
-        items = [{"id": str(i.id), **i.content.model_dump()} for i in snapshot.items]
-        state = "当前有效交流风格偏好：" + json.dumps(
-            items, ensure_ascii=False, separators=(",", ":")
-        )
-        if not items:
-            state += "。当前没有已保存的交流风格偏好。"
-    return PREFERENCE_RULES + state + "\n</patient_response_preferences>"
+        style = [
+            _STYLE[item.content.key][item.content.value]
+            for item in snapshot.items
+            if item.content.key in _STYLE
+        ]
+        state = f"<response_style>{'，'.join(style)}。</response_style>" if style else ""
+        if recalled:
+            data = json.dumps(
+                [pref.model_dump() for pref in recalled], ensure_ascii=False, separators=(",", ":")
+            )
+            state += f"\n<recalled_preferences>{data}</recalled_preferences>"
+    return PREFERENCE_RULES + "\n" + state + "\n</patient_response_preferences>"
 
 
 def _without_tools(messages, names):
