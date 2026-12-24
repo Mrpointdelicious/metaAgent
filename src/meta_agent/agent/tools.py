@@ -59,9 +59,10 @@ from meta_agent.contracts import (
 from meta_agent.domains.chat_history import ChatHistoryAdapter
 from meta_agent.domains.doctors import DoctorAdapter
 from meta_agent.domains.hospital import HospitalAdapter
+from meta_agent.domains.irego import IReGoWorkflow
 from meta_agent.domains.knowledge import KnowledgeAdapter
 from meta_agent.domains.patient_basic import from_profile_tool
-from meta_agent.domains.rehab import analysis_record_ref, checked_report_artifact
+from meta_agent.domains.rehab import analysis_record_ref
 from meta_agent.domains.scene_instruction import SceneInstructionAdapter
 from meta_agent.integrations.knowledge import sources_for_scope
 from meta_agent.integrations.knowledge import tool_schema as knowledge_tool_schema
@@ -635,7 +636,14 @@ async def _invoke_tool(ctx, name, args):
                         "page_number", data.get("page_number", 1)
                     )
             if name.startswith("generate_") and result.status in {"succeeded", "partial"}:
-                result.outputs["artifact"] = await checked_report_artifact(ctx, report, evidence)
+                artifact = IReGoWorkflow._artifact(evidence)
+                ref = artifact.get("artifact_ref")
+                accessible = await report.check(ctx.backend, ref, artifact["url"], expired=False)
+                if not accessible:
+                    raise DomainError(
+                        "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
+                    )
+                result.outputs["artifact"] = artifact
             if result.status in {"failed", "unavailable"}:
                 result.code = "tool_" + result.status
                 result.message = body.get("patient_message") or "该项数据暂不可用。"

@@ -20,6 +20,32 @@ _PREFIX = re.compile(
 _LEGACY_COMMAND = re.compile(
     r"^(?:\[(?:[Cc]web|web)\][^\[\s]*|\[(?:Telepor|ScenePoint|ClickPoint|GamePoint):\]\d+)"
 )
+# 匿名长期共享报告链接（/api/ai/shared-reports/{ref}/content?access_grant=longterm）：
+# chatPage 读取历史记录时直接依赖 [Cweb]<url> 渲染图片，且 access_grant 只是前端
+# 判定可直连的占位值，不是运行凭据。仅放行这一精确形态，其余带凭据链接照常脱敏。
+_SHARED_REPORT = re.compile(
+    r"\[[Cc]web\](https?://[^\s\[\]<>\"']+/ai/shared-reports/"
+    r"irego_scope_v2_[a-f0-9]{64}/content(?:\?access_grant=longterm)?)"
+    r"(?=$|[\[\s<>\"'])"
+)
+_SHARED_REPORT_HOLDER = re.compile(r"\x02shared-report-\d+\x03")
+
+
+def _protect_shared_reports(text: str) -> tuple[str, list[str]]:
+    protected: list[str] = []
+
+    def keep_shared_report(match):
+        holder = f"\x02shared-report-{len(protected)}\x03"
+        protected.append(match[0])
+        return holder
+
+    return _SHARED_REPORT.sub(keep_shared_report, text), protected
+
+
+def _restore_shared_reports(text: str, protected: list[str]) -> str:
+    for index, original in enumerate(protected):
+        text = text.replace(f"\x02shared-report-{index}\x03", original)
+    return text
 
 _SCENE_CODE = re.compile(r"\[(?:Telepor|ScenePoint|ClickPoint|GamePoint):\][0-9]+")
 _SECRET_NAME = (
@@ -90,55 +116,46 @@ def sanitize_display_text(text: str) -> str:
     return _PREFIX.sub(r"\1［\2］", text)
 
 
-def extract_display_text(raw: str, *, is_consultation: bool = False) -> str:
-    """历史消息仅能提供展示文字。即使是合法 JSON 也不能恢复为可执行事件。"""
-    text = _TIMESTAMP.sub("", raw)
+def _extract_display_text(raw: str, *, is_consultation: bool = False) -> tuple[str, list[str]]:
+    """提取展示文字，返回带共享链接占位的文本与受保护原文。"""
+    text, protected = _protect_shared_reports(_TIMESTAMP.sub("", raw))
+    leading = _SHARED_REPORT_HOLDER.match(text)
+    prefix_holder = ""
+    if leading:
+        prefix_holder = leading[0]
+        text = text[leading.end() :]
     while match := _LEGACY_COMMAND.match(text):
         text = text[match.end() :]
-    text = text.removeprefix("[Answer:]")
+    # chatPage 用 /\[Cweb\]([^\s\[]+)/g 提取图片链接，靠下一个 '[' 截断；
+    # 含共享报告链接时保留 [Answer:] 作为与正文的分隔符，避免正文被吞进 URL。
+    text = prefix_holder + text
+    if protected:
+        if text.startswith("[Answer:]"):
+            holder = f"\x02shared-report-{len(protected)}\x03"
+            protected.append("[Answer:]")
+            text = holder + text[len("[Answer:]") :]
+    else:
+        text = text.removeprefix("[Answer:]")
     if is_consultation and text.lstrip().startswith("{"):
         obj = _json_object(text)
         if obj and isinstance(obj.get("display_text"), str) and "event" in obj:
             text = obj["display_text"].removeprefix("[Answer:]").rstrip("\r\n")
         elif not obj or _CLINICAL_KEYS.search(text):
-            return _CLINICAL_FALLBACK
-    return sanitize_display_text(text)
+            return _CLINICAL_FALLBACK, protected
+    return sanitize_display_text(text), protected
+
+
+def extract_display_text(raw: str, *, is_consultation: bool = False) -> str:
+    """历史消息仅能提供展示文字。即使是合法 JSON 也不能恢复为可执行事件。"""
+    text, protected = _extract_display_text(raw, is_consultation=is_consultation)
+    return _restore_shared_reports(text, protected)
 
 
 def sanitize_history_text(text: str, *, is_consultation: bool = False) -> str:
     """只读回看，不保留任何原始可执行控制标记。"""
-    return model_text(extract_display_text(text, is_consultation=is_consultation)).replace(
-        "\x00", ""
-    )
-
-
-def without_shared_reports(text: str) -> str:
-    """旧记录可能把共享图片直接放在正文中。弱身份的文字回看不得返回图片地址。"""
-    if "/ai/shared-reports/" not in text:
-        return text
-    return _LINK.sub(
-        lambda m: "" if "/ai/shared-reports/" in m[0] else m[0],
-        sanitize_history_text(text),
-    )
-
-
-def shared_report_answer(text: str, display: dict, settings) -> str:
-    """只从本轮制品元数据恢复图片，正文和用户输入不能自行生成图片指令。"""
-    from meta_agent.domains.rehab import is_shared_report_url, long_lived_report_url
-    from meta_agent.tools.ai_webapi import normalize_artifact_url
-
-    links = display.get("shared_reports")
-    if not isinstance(links, dict):
-        return text
-    images = []
-    for ref, url in links.items():
-        if is_shared_report_url(url, ref, settings=settings):
-            public_url = normalize_artifact_url(settings, long_lived_report_url(url, ref))
-            images.append("[Cweb]" + public_url)
-    if not images:
-        return text
-    # chatPage 以左方括号为图片 URL 的终止符。正文紧邻图片时也要保留分隔。
-    return "".join(images) + "[Answer:]" + text.removeprefix("[Answer:]")
+    cleaned, protected = _extract_display_text(text, is_consultation=is_consultation)
+    # 占位符在 model_text 之后还原，使系统生成的 [Cweb] 共享链接不被全角化。
+    return _restore_shared_reports(model_text(cleaned).replace("\x00", ""), protected)
 
 
 def clinical_text(text: str, branch: str) -> str:

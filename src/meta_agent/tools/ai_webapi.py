@@ -88,11 +88,10 @@ def normalize_artifact_url(settings: Settings, url: str) -> str:
     if parts.scheme not in {"http", "https"} or parts.username or parts.password:
         return url
     path = parts.path
-    report_paths = ("/ai/patients/report-artifacts/", "/ai/shared-reports/")
-    if port == 15043 and any(route in path for route in report_paths):
+    if port == 15043 and "/ai/patients/report-artifacts/" in path:
         for base in {"/aiwebapi", "/api", "/" + prefix}:
-            if any(path.startswith(base + route) for route in report_paths):
-                path = "/api" + path[len(base) :]
+            if path.startswith(base + "/ai/patients/report-artifacts/"):
+                path = "/api" + path[len(base):]
                 return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
         return url
     if not prefix or not path.startswith("/api/"):
