@@ -175,7 +175,7 @@ class Settings(BaseSettings):
     operator_agent_model: str = ""
     agent_max_model_calls: int = Field(default=8, ge=2, le=20)
     agent_model_timeout_seconds: float = Field(default=30, gt=0, le=120)
-    agent_tool_output_tokens: int = Field(default=3000, ge=512, le=8000)
+    agent_tool_output_tokens: int = Field(default=3000, ge=512, le=32768)
     agent_history_tokens: int = Field(default=8000, ge=1024, le=20000)
     patient_prompt_version: str = DEFAULT_PATIENT_VERSION
     patient_basic_prompt_version: str = DEFAULT_VERSION
