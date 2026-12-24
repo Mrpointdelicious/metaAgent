@@ -6,7 +6,13 @@
 import re
 from dataclasses import replace
 
-from meta_agent.adapters.chat_content import clinical_text, display_summary, sanitize_history_text
+from meta_agent.adapters.chat_content import (
+    clinical_text,
+    display_summary,
+    sanitize_history_text,
+    shared_report_answer,
+    without_shared_reports,
+)
 from meta_agent.application.report_history import REPORT, report_turn
 from meta_agent.archive.trace import capture, span
 from meta_agent.contracts import ConversationState, DomainError, HistoryTurn, fingerprint
@@ -128,7 +134,21 @@ class OnlineHistory:
             if before >= row["next_seq"]:
                 return binding, [], False
         turns = await self.history.turns(binding.thread, limit=limit + 1, before=before)
-        return binding, turns[:limit], len(turns) > limit
+        page = turns[:limit]
+        if not image:
+            # 仅按账号可见的兼容列表不能拿到原患者或其他空间的共享图片。
+            full_scope = self._visible(scope, row)
+            for turn in page:
+                if full_scope:
+                    turn.assistant = shared_report_answer(
+                        turn.assistant, turn.display or {}, self.settings
+                    )
+                else:
+                    turn.assistant = without_shared_reports(turn.assistant)
+                    turn.user = without_shared_reports(turn.user)
+                    if turn.display:
+                        turn.display.pop("shared_reports", None)
+        return binding, page, len(turns) > limit
 
     async def has_committed_turn(self, scope, cid, run_id):
         row = await self.history.get_for_turn(owner_key(scope), cid, run_id)
@@ -188,9 +208,16 @@ class OnlineHistory:
             if goal not in events and (goal in record.goal_statuses or not events)
         )
         answer = "\n\n".join(dict.fromkeys(texts))
-        for item in artifacts.values():
-            if item.get("url") and item["url"] not in answer:
-                answer += "\n" + item["url"]
+        from meta_agent.domains.rehab import is_shared_report_url
+
+        shared = {}
+        for ref, item in artifacts.items():
+            url = item.get("url")
+            if is_shared_report_url(url, ref, settings=self.settings):
+                # artifact_ready 已验证可达性。只保存无查询参数的图片地址，避免进入模型上下文。
+                shared[ref] = url.partition("?")[0]
+            elif url and url not in answer:
+                answer += "\n" + url
         created_at = int(record.created_at.timestamp())
         private = report_turn(ctx.query, answer, created_at)
         links = private.get("report_bindings", {})
@@ -198,6 +225,8 @@ class OnlineHistory:
             m["ref"]: m["base"] for m in REPORT.finditer(private["assistant"]) if m["ref"] in links
         }
         display = display_summary(private["assistant"], binding.agent_kind, refs)
+        if shared:
+            display["shared_reports"] = shared
         # 旧前端通过 answer 中的无签名地址定位图片。原始授权单独按轮次过期。
         for ref in display.get("report_artifacts", []):
             base = refs[ref]

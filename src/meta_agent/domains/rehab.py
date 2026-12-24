@@ -3,7 +3,9 @@
 文件功能：实现2.0.0患者工具封套、真实记录选择、事实投影与报表制品核验。
 """
 
+import re
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -11,6 +13,7 @@ from meta_agent.application.context import RunContext
 from meta_agent.archive.http import accepted_evidence, backend_calls, collect_backend_calls
 from meta_agent.archive.report import ReportTrace
 from meta_agent.archive.trace import active, capture
+from meta_agent.config import Settings
 from meta_agent.contracts import DomainError, Selector, TaskResult, TaskSpec, fingerprint, utcnow
 from meta_agent.domains.facts import FactBuilder, aware_date, pointer_part
 from meta_agent.infrastructure.repository import EvidenceEnvelope
@@ -26,6 +29,90 @@ class PatientEnvelope(BaseModel):
     meta: dict[str, Any]
     patient_message: str | None = None
     reason_codes: list[str] = []
+
+
+_REPORT_URL = re.compile(
+    r"(?P<base>https?://(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?"
+    r"/(?:api|aiwebapi)/ai/)"
+    r"(?P<route>shared-reports|patients/report-artifacts)/"
+    r"(?P<ref>irego_scope_v2_[a-f0-9]{64})/content"
+    r"(?:\?access_grant=(?P<grant>longterm|patient_artifact_v2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}))?"
+)
+
+
+def _report_match(url: str, artifact_ref: str, settings: Settings | None):
+    match = _REPORT_URL.fullmatch(url) if isinstance(url, str) else None
+    if not match or match["ref"] != artifact_ref:
+        return None
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname or parts.port == 0:
+            return None
+        if settings is not None:
+            allowed = {
+                urlsplit(settings.ai_webapi_base_url).hostname,
+                urlsplit(settings.ai_webapi_rehab_base_url).hostname,
+                urlsplit(settings.ai_webapi_hospital_base_url).hostname,
+                *settings.artifact_allowed_hosts,
+            }
+            if parts.hostname not in allowed:
+                return None
+    except ValueError:
+        return None
+    return match
+
+
+def is_shared_report_url(url: str, artifact_ref: str, *, settings: Settings | None = None) -> bool:
+    """精确匹配共享端点和同一制品引用。写入历史时还需核对工具来源及配置的主机。"""
+    match = _report_match(url, artifact_ref, settings)
+    return bool(
+        match and match["route"] == "shared-reports" and match["grant"] in {None, "longterm"}
+    )
+
+
+def long_lived_report_url(
+    image_url: str, artifact_ref: str, *, settings: Settings | None = None
+) -> str:
+    """仅用于已经核验的工具制品。longterm 是前端识图标记，不能替代原始授权。"""
+    match = _report_match(image_url, artifact_ref, settings)
+    if not match:
+        return image_url
+    if match["route"] == "shared-reports":
+        if match["grant"] is not None:
+            return image_url
+    elif not (match["grant"] or "").startswith("patient_artifact_v2."):
+        return image_url
+    return f"{match['base']}shared-reports/{artifact_ref}/content?access_grant=longterm"
+
+
+async def checked_report_artifact(
+    ctx: RunContext, report: ReportTrace, evidence: EvidenceEnvelope
+) -> dict[str, Any]:
+    """先验证本次工具返回的原始授权和图片，再为展示选择可用的共享链接。"""
+    data = evidence.payload.get("data")
+    if not isinstance(data, dict):
+        raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
+    ref, url = data.get("artifact_ref"), data.get("image_url")
+    if not isinstance(ref, str) or not ref or not isinstance(url, str) or not url:
+        report.finish("invalid_artifact")
+        raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
+    expiry = aware_date(data.get("expires_at"))
+    expired = data.get("expires_at") is not None and (expiry is None or expiry <= utcnow())
+    if not await report.check(ctx.backend, ref, url, expired):
+        raise DomainError("artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable")
+    if is_shared_report_url(url, ref, settings=ctx.settings):
+        url = long_lived_report_url(url, ref, settings=ctx.settings)
+        expiry = None
+    elif expiry is not None:
+        shared = long_lived_report_url(url, ref, settings=ctx.settings)
+        if shared != url and await ctx.backend.artifact_available(shared):
+            url, expiry = shared, None
+    return {
+        "artifact_ref": ref,
+        "url": url,
+        "expires_at": expiry.isoformat() if expiry else None,
+        "evidence_id": evidence.evidence_id,
+    }
 
 
 def object_field(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -389,24 +476,7 @@ class RehabAdapter:
         ):
             raise DomainError("record_mismatch", "工具返回了不同记录，本次结果不用于回答。")
         if report and result.status in {"succeeded", "partial"}:
-            data = object_field(evidence.payload, "data")
-            ref, url = data.get("artifact_ref"), data.get("image_url")
-            expiry = aware_date(data.get("expires_at"))
-            if not isinstance(ref, str) or not ref or not isinstance(url, str) or not url:
-                report.finish("invalid_artifact")
-                raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
-            if not await report.check(
-                ctx.backend, ref, url, expiry is not None and expiry <= utcnow()
-            ):
-                raise DomainError(
-                    "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
-                )
-            result.outputs["artifact"] = {
-                "artifact_ref": ref,
-                "url": url,
-                "expires_at": expiry.isoformat() if expiry else None,
-                "evidence_id": evidence.evidence_id,
-            }
+            result.outputs["artifact"] = await checked_report_artifact(ctx, report, evidence)
             result.message = "报告已生成。"
         if task.capability == "rehab.overview" and result.status == "succeeded":
             await ctx.repository.put(

@@ -112,6 +112,35 @@ def sanitize_history_text(text: str, *, is_consultation: bool = False) -> str:
     )
 
 
+def without_shared_reports(text: str) -> str:
+    """旧记录可能把共享图片直接放在正文中。弱身份的文字回看不得返回图片地址。"""
+    if "/ai/shared-reports/" not in text:
+        return text
+    return _LINK.sub(
+        lambda m: "" if "/ai/shared-reports/" in m[0] else m[0],
+        sanitize_history_text(text),
+    )
+
+
+def shared_report_answer(text: str, display: dict, settings) -> str:
+    """只从本轮制品元数据恢复图片，正文和用户输入不能自行生成图片指令。"""
+    from meta_agent.domains.rehab import is_shared_report_url, long_lived_report_url
+    from meta_agent.tools.ai_webapi import normalize_artifact_url
+
+    links = display.get("shared_reports")
+    if not isinstance(links, dict):
+        return text
+    images = []
+    for ref, url in links.items():
+        if is_shared_report_url(url, ref, settings=settings):
+            public_url = normalize_artifact_url(settings, long_lived_report_url(url, ref))
+            images.append("[Cweb]" + public_url)
+    if not images:
+        return text
+    # chatPage 以左方括号为图片 URL 的终止符。正文紧邻图片时也要保留分隔。
+    return "".join(images) + "[Answer:]" + text.removeprefix("[Answer:]")
+
+
 def clinical_text(text: str, branch: str) -> str:
     """仅展示临床流程允许阅读的字段，不重新交付处方、填充或跳转指令。"""
     if not text.lstrip().startswith("{"):

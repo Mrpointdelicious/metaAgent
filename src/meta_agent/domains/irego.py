@@ -20,11 +20,10 @@ from meta_agent.contracts import (
     TaskResult,
     TaskSpec,
     identifier,
-    utcnow,
 )
-from meta_agent.domains.facts import aware_date, pointer_part
+from meta_agent.domains.facts import pointer_part
 from meta_agent.domains.patient_identity import FACT_LABELS
-from meta_agent.domains.rehab import RehabAdapter
+from meta_agent.domains.rehab import RehabAdapter, checked_report_artifact
 
 ANALYSIS_ARGS = {"detail_level": "standard", "quality_detail": "summary"}
 REPORT_STATUS = {"success", "available", "partial"}
@@ -304,17 +303,8 @@ class IReGoWorkflow:
             )
             if status not in REPORT_STATUS:
                 report.finish()
-            artifact = self._artifact(report_evidence)
-            expired = (
-                artifact["expires_at"] is not None
-                and aware_date(artifact["expires_at"]) <= utcnow()
-            )
-            if not await report.check(
-                ctx.backend, artifact["artifact_ref"], artifact["url"], expired
-            ):
-                raise DomainError(
-                    "artifact_unavailable", "报告暂不可访问或已过期。", outcome="unavailable"
-                )
+                raise DomainError(f"tool_{status}", "工具无法提供该结果。")
+            artifact = await checked_report_artifact(ctx, report, report_evidence)
         except DomainError as exc:
             # 报告失败不得抹掉已经建立的基础事实。
             report.finish(exc.code)
@@ -331,22 +321,3 @@ class IReGoWorkflow:
         result.evidence_ids.append(report_evidence.evidence_id)
         result.message = "报告已生成。"
         return result
-
-    @staticmethod
-    def _artifact(evidence) -> dict[str, Any]:
-        body = evidence.payload
-        if body.get("status") not in REPORT_STATUS:
-            raise DomainError(f"tool_{body.get('status')}", "工具无法提供该结果。")
-        data = body.get("data")
-        if not isinstance(data, dict):
-            raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
-        ref, url = data.get("artifact_ref"), data.get("image_url")
-        if not isinstance(ref, str) or not ref or not isinstance(url, str) or not url:
-            raise DomainError("invalid_artifact", "报表结果缺少制品引用或地址。")
-        expiry = aware_date(data.get("expires_at"))
-        return {
-            "artifact_ref": ref,
-            "url": url,
-            "expires_at": expiry.isoformat() if expiry else None,
-            "evidence_id": evidence.evidence_id,
-        }

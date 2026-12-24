@@ -1,0 +1,7 @@
+# Overlay for the hc202 meta_agent service. Keep the base environment's identity checks.
+services:
+  meta_agent:
+    environment:
+      META_AGENT__PATIENT_HISTORY_RESTRICTED: "false"
+      META_AGENT__MODEL_CONTEXT_TOKENS: "262144"
+      META_AGENT__AGENT_TOOL_OUTPUT_TOKENS: "32768"
