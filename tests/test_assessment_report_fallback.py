@@ -1,96 +1,60 @@
-"""
-创建日期：2026-11-26
-文件功能：验证量表报告补跑的触发条件和生成流程。
-"""
+"""量表的出图意图由 Agent 选择，服务端不能从措辞补生成或重选记录。"""
 
 import asyncio
-from types import SimpleNamespace
 
-import meta_agent.agent.runtime as runtime_module
-from meta_agent.agent.runtime import SingleAgentRuntime
+import pytest
+from langchain_core.messages import AIMessage
 
-
-class _Result:
-    def __init__(self, outputs, status="succeeded"):
-        self.outputs = outputs
-        self.status = status
+from tests.helpers.runtime import answers, request, runtime
+from tests.test_patient_memory import SCOPE, activate
+from tests.test_single_agent import tool_call
 
 
-def _ctx(*, enabled=True, results=None):
-    return SimpleNamespace(
-        query="生成最新的量表报表",
-        settings=SimpleNamespace(assessment_reports_enabled=enabled),
-        record=SimpleNamespace(run_id="run_fallback_test", results=results or {}),
-    )
+@pytest.mark.parametrize(
+    "query",
+    ["帮我看看量表报告，不要生成图片", "生成最新的量表报表，算了，先不做了"],
+)
+def test_assessment_wording_without_generation_call_never_creates_a_report(query):
+    async def check():
+        async with runtime(assessment_reports_enabled=True) as (c, backend):
+            activate(c, [AIMessage("这次不生成图片。")])
+            run = await c.application.execute(request(query, scope=SCOPE))
+            assert not any("assessment" in name for name, _ in backend.calls)
+            assert "这次不生成图片。" in answers(run.record)
+            assert "[Cweb]" not in answers(run.record)
+
+    asyncio.run(check())
 
 
-def test_assessment_report_fallback_runs_when_model_stops_early(monkeypatch):
-    calls = []
-
-    async def fake_invoke_tool(ctx, name, args):
-        calls.append((name, args))
-        if name == "get_assessment_result_analysis":
-            ctx.record.results["analysis"] = _Result(
-                {"tool_name": name, "assessment_ref": "assessment_old_with_score"}
-            )
-        elif name == "generate_assessment_single_report":
-            ctx.record.results["report"] = _Result(
-                {"tool_name": name, "artifact": {"url": "http://example.invalid/report.png"}},
-                status="partial",
-            )
-        return {"status": "success"}
-
-    monkeypatch.setattr(runtime_module, "invoke_tool", fake_invoke_tool)
-    monkeypatch.setattr(runtime_module, "tool_allowed", lambda ctx, name: True)
-
-    runtime = object.__new__(SingleAgentRuntime)
-    answer = asyncio.run(runtime._ensure_assessment_report(_ctx(), "暂时生成不了报表。"))
-
-    assert answer == "暂时生成不了报表。"
-    assert calls == [
-        ("get_assessment_result_analysis", {"selector": "latest_usable"}),
-        (
-            "generate_assessment_single_report",
-            {"selector": "assessment_ref", "assessment_ref": "assessment_old_with_score"},
-        ),
-    ]
-
-
-def test_assessment_report_fallback_skips_when_artifact_exists(monkeypatch):
-    calls = []
-
-    async def fake_invoke_tool(ctx, name, args):
-        calls.append(name)
-        return {}
-
-    monkeypatch.setattr(runtime_module, "invoke_tool", fake_invoke_tool)
-    monkeypatch.setattr(runtime_module, "tool_allowed", lambda ctx, name: True)
-
-    results = {
-        "done": _Result(
-            {
-                "tool_name": "generate_assessment_single_report",
-                "artifact": {"url": "http://example.invalid/report.png"},
+@pytest.mark.parametrize("enabled", [True, False])
+def test_failed_or_disabled_assessment_does_not_retry_with_another_record(enabled):
+    async def check():
+        async with runtime(assessment_reports_enabled=enabled) as (c, backend):
+            analysis = "get_assessment_result_analysis"
+            report = "generate_assessment_single_report"
+            ref = "assessment_a_v1_selected"
+            backend.overrides[analysis] = {
+                "tool_name": analysis,
+                "contract_version": "2.0.0",
+                "request_id": "synthetic",
+                "status": "unavailable",
+                "meta": {},
+                "data": None,
             }
-        )
-    }
-    runtime = object.__new__(SingleAgentRuntime)
-    asyncio.run(runtime._ensure_assessment_report(_ctx(results=results), "已生成。"))
+            model = activate(
+                c,
+                [
+                    tool_call(
+                        report, {"assessment_ref": ref, "delivery": "generate_and_interpret"}
+                    ),
+                    AIMessage("当前无法生成这份报告。"),
+                ],
+            )
+            run = await c.application.execute(request("生成量表报告并解读", scope=SCOPE))
+            assert (report in model.seen_tools[0]) == enabled
+            calls = [args for name, args in backend.calls if name == analysis]
+            assert [args["assessment_ref"] for args in calls] == ([ref] if enabled else [])
+            assert report not in backend.started
+            assert "[Cweb]" not in answers(run.record)
 
-    assert calls == []
-
-
-def test_assessment_report_fallback_skips_when_disabled(monkeypatch):
-    calls = []
-
-    async def fake_invoke_tool(ctx, name, args):
-        calls.append(name)
-        return {}
-
-    monkeypatch.setattr(runtime_module, "invoke_tool", fake_invoke_tool)
-    monkeypatch.setattr(runtime_module, "tool_allowed", lambda ctx, name: True)
-
-    runtime = object.__new__(SingleAgentRuntime)
-    asyncio.run(runtime._ensure_assessment_report(_ctx(enabled=False), "能力未开启。"))
-
-    assert calls == []
+    asyncio.run(check())

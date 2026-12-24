@@ -25,6 +25,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
+from meta_agent.agent.report_delivery import REPORT_TOOLS, report_notice, report_task
 from meta_agent.archive.model import answer_version
 from meta_agent.domains.chat_history import build as build_chat_history_url
 from meta_agent.domains.hospital import render_hospital_markdown
@@ -34,29 +35,6 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from meta_agent.application.context import RunContext
-
-
-# 生成报表的工具：命中后把报告图片链接前置为 [Cweb]，并用品读短句覆盖 LLM 长答复。
-REPORT_TOOLS = {
-    "generate_irego_single_session_report",
-    "generate_irego_longitudinal_report",
-    "generate_iretour_single_session_report",
-    "generate_iretour_longitudinal_report",
-    "generate_irecog_single_session_report",
-    "generate_irecog_longitudinal_report",
-    "generate_assessment_single_report",
-    "generate_assessment_longitudinal_report",
-}
-
-
-def _report_message(tool: str) -> str:
-    if "assessment" in tool:
-        if "longitudinal" in tool:
-            return "连续量表趋势报告已生成，请查看下方图片。"
-        return "单次量表报告已生成，请查看下方图片。"
-    if "longitudinal" in tool:
-        return "连续训练趋势报告已生成，请查看下方图片。"
-    return "单次训练报告已生成，请查看下方图片。"
 
 
 def _public_artifact_url(ctx: RunContext, url: str) -> str:
@@ -118,39 +96,26 @@ def post_process(
                 if not has_other_results:
                     answer = raw.get("patient_message") or answer
                     rules.append("history_only")
-    # 生成报表：报告图片链接前置为 [Cweb]（工具返回啥就输出啥，不改写）；
-    # 有 [Cweb] 就必须有 [web] 页面地址（拼 user/space 生成），二者成对输出；
-    # 答复用品读短句覆盖 LLM 长答复，避免把 markdown 图片或多余话术塞进最终答复。
+    # 图和正文必须来自同一次校验通过的工具调用。联合交付时保留解读正文。
     cweb = ""
     web = ""
-    for item in collected:
-        raw = item.get("raw") or {}
-        if item.get("tool") not in REPORT_TOOLS or item.get("status") not in {
-            "succeeded",
-            "partial",
-        }:
-            continue
-        verified = next(
-            (
-                r.outputs.get("artifact")
-                for r in ctx.record.results.values()
-                if r.outputs.get("tool_name") == item.get("tool")
-                and r.status in {"succeeded", "partial"}
-            ),
-            None,
-        )
-        image_url = str((verified or {}).get("url") or "").strip()
-        if not image_url:
-            continue
-        cweb = "[Cweb]" + _public_artifact_url(ctx, image_url)
+    patient_report = (
+        report_task(ctx) if any(i.get("tool") in REPORT_TOOLS for i in collected) else None
+    )
+    if patient_report is not None:
+        cweb = "[Cweb]" + _public_artifact_url(ctx, patient_report.outputs["artifact"]["url"])
         web = _web_page_url(ctx)
-        answer = _report_message(item.get("tool"))
-        rules.append("report_notice")
-        break
+        if patient_report.outputs.get("interpretation_status"):
+            rules.append("report_interpretation")
+        else:
+            # 普通患者的短提示已由工具收尾产生。医生等原有路径仍沿用固定提示。
+            if ctx.scope.role != "patient" or not answer:
+                answer = report_notice(patient_report.outputs["tool_name"])
+            rules.append("report_notice")
     # 医院运营：用确定性表格渲染覆盖 LLM 自由答复（对齐 Dify render 代码节点）；
     # 报表图片前置为 [Cweb]、完整报告页为 [web]（有 [Cweb] 必须有 [web]），正文仍是表格。
     for item in collected:
-        if item.get("tool") != "query_hospital_operations":
+        if patient_report is not None or item.get("tool") != "query_hospital_operations":
             continue
         if item.get("status") not in {"succeeded", "partial"}:
             continue

@@ -68,6 +68,7 @@ class PatientArguments(TypedDict, total=False):
     plan_ref: str | None
     assessment_ref: str | None
     expected_source_snapshot: str | dict[str, Any] | None
+    include_report_text: bool
     page_number: int
     page_size: int
 

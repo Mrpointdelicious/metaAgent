@@ -19,8 +19,6 @@ from langchain_core.messages import AIMessage, ToolMessage
 from meta_agent.archive.trace import active, capture, current_span, protect, span
 from meta_agent.memory.schemas import MEMORY_TOOLS as MEMORY_NAMES
 
-_ASSESSMENT_RULE = "assessment_report_intent_without_artifact"
-
 
 @dataclass
 class Proposal:
@@ -357,11 +355,7 @@ def tool_trace(name, args, *, origin, call_id=None, bindings=()):
                 origin=origin,
                 selected=[name],
                 rule_id={
-                    "fallback": {
-                        "navigate_scene": "missing_scene_action",
-                        "get_assessment_result_analysis": _ASSESSMENT_RULE,
-                        "generate_assessment_single_report": _ASSESSMENT_RULE,
-                    }.get(name),
+                    "fallback": "missing_scene_action" if name == "navigate_scene" else None,
                     "prefetch": "patient_profile",
                 }.get(origin),
             )

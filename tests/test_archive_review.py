@@ -71,21 +71,29 @@ def test_offline_display_uses_final_revision_without_command_or_credentials():
 
 
 @pytest.mark.parametrize("mode", ["blocking", "streaming"])
-def test_report_end_to_end(settings, auth_headers, tmp_path, mode):
+@pytest.mark.parametrize("interpret", [False, True])
+def test_report_end_to_end(settings, auth_headers, tmp_path, mode, interpret):
     settings.chat_archive_enabled = True
     settings.patient_history_restricted = True
     with TestClient(create_app(settings)) as client:
         c = client.app.state.container
         backend = Backend()
         tool = "generate_irego_single_session_report"
-        backend.overrides[tool] = report_response
+        generated = report_response({})
+        args = {"session_ref": "synthetic-session"}
+        if interpret:
+            args["delivery"] = "generate_and_interpret"
+            generated["data"]["report_text"] = "本次训练时长为十五分钟。"
+        backend.overrides[tool] = generated
         c.application.backend = backend
         activate(
             c,
-            [tool_call(tool, {"session_ref": "synthetic-session"}), AIMessage(content="原始答复")],
+            [tool_call(tool, args), AIMessage(content="报告显示，您本次训练了十五分钟。")],
         )
         msg = payload(
-            "请把上次 IReGo 训练的报告生成图片给我", response_mode=mode, conversation_id=""
+            "请把上次 IReGo 训练的报告生成图片给我" + ("并解读" if interpret else ""),
+            response_mode=mode,
+            conversation_id="",
         )
         response = client.post("/v1/chat-messages", json=msg, headers=auth_headers)
         assert response.status_code == 200
@@ -95,7 +103,8 @@ def test_report_end_to_end(settings, auth_headers, tmp_path, mode):
         writer = c.application.archive
         key = initial["task_id"]
         row, events = client.portal.call(read, writer, key)
-        assert row["archive_state"] == "complete" and row["model_call_count"] == 2
+        assert row["archive_state"] == "complete"
+        assert row["model_call_count"] == (2 if interpret else 1)
         assert row["report_count"] == 1
         assert client.portal.call(recover_summary, writer.store, row)
         assert "synthetic-proof-only" not in str(events)
@@ -123,6 +132,7 @@ def test_report_end_to_end(settings, auth_headers, tmp_path, mode):
         assert versions == {"model.output", "answer.version", "transport.frame"}
         assert result["comparison"]["projection_kind"] == "derived"
         assert "报告" in result["comparison"]["structured"]
+        assert ("十五分钟" in result["comparison"]["structured"]) == interpret
         assert result["comparison"]["artifact_refs"] == ["artifact-synthetic"]
         stages = next(iter(result["reports"].values()))
         assert {s["stage"]: s["result"] for s in stages} == dict(

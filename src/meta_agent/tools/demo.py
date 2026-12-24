@@ -233,7 +233,13 @@ def attach_synthetic_scope(body, payload):
         data.setdefault("patient_ref", ref)
         if isinstance(data.get("session"), dict):
             data["session"].setdefault("patient_ref", ref)
-        data.setdefault("source_snapshot", fingerprint(data))
+        # 模拟出图回显分析快照，不能将制品链接的摘要当作源数据版本。
+        if payload.get("expected_source_snapshot") and body.get("tool_name", "").startswith(
+            "generate_"
+        ):
+            data.setdefault("source_snapshot", payload["expected_source_snapshot"])
+        else:
+            data.setdefault("source_snapshot", fingerprint(data))
     return body
 
 

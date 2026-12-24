@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage, messages_from_dict,
 
 from meta_agent.adapters.text import model_text
 from meta_agent.agent.context import bounded_history, fresh_history
+from meta_agent.agent.report_delivery import REPORT_TOOLS, deliver_report, report_task
 from meta_agent.agent.role_context import model_context
 from meta_agent.agent.tools import (
     CURRENT_RUN,
@@ -93,6 +94,10 @@ class RoleContextMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         ctx = request.runtime.context
+        # 成功出图后的收尾不再携带历史、患者档案、记忆或分析工具结果。
+        report = report_task(ctx)
+        if report is not None and ctx.scope.role == "patient":
+            return await deliver_report(request, handler, report)
         try:
             await ctx.llm_budget.take()
         except DomainError as exc:
@@ -212,6 +217,8 @@ class RoleContextMiddleware(AgentMiddleware):
                 "回答位置、就近推荐、导航类问题时以此为参考。"
             )
         # 功能令牌的专属边界追加在通用约束之后：只能收窄能力，不能覆盖安全规则。
+        if profile.role == "patient" and any(t.name in REPORT_TOOLS for t in tools):
+            prompt += "\n" + load_template("patient_report_delivery").text
         if built.bundle.suffix:
             prompt += "\n" + built.bundle.suffix
         if ctx.memory_rejections:
@@ -521,11 +528,7 @@ class SingleAgentRuntime:
             )
             answer = model_text(answer)
             answer_version("model_text", answer, goal_id=goal_id)
-            before_report = answer
-            answer = await self._ensure_assessment_report(ctx, answer)
-            if before_report != answer:
-                answer_version("assessment_report", answer, goal_id=goal_id)
-            if scene_fallback:
+            if scene_fallback and report_task(ctx) is None:
                 answer = await self._deliver_scene_action(ctx, answer)
                 answer_version("scene_fallback", answer, goal_id=goal_id)
             processor = ctx.answer_post_processor
@@ -572,7 +575,10 @@ class SingleAgentRuntime:
             good = any(s in {"succeeded", "partial"} for s in latest.values())
             bad = any(s not in {"succeeded", "partial"} for s in latest.values())
             ctx.record.status = "partial" if good and bad else "unavailable" if bad else "succeeded"
-            if any(s == "partial" for s in latest.values()):
+            if any(s == "partial" for s in latest.values()) or any(
+                task.outputs.get("interpretation_status") == "unavailable"
+                for task in ctx.record.results.values()
+            ):
                 ctx.record.status = "partial"
             ctx.record.goal_statuses[goal_id] = ctx.record.status
             logger.info(
@@ -603,13 +609,6 @@ class SingleAgentRuntime:
     # 模型没执行动作时常见的道歉话术，用于判断答复是否可被导航结果替换。
     _SCENE_APOLOGY = re.compile(
         "没认出来|没听懂|没识别|没带您|没给您带|无法带您|无法为您|抱歉|对不起|没找到|查不到"
-    )
-    # 量表报表意图：模型偶尔只查历史就收尾，服务端据此确定性补跑出图链路。
-    _ASSESSMENT_REPORT_QUERY = re.compile(
-        r"(?:生成|出|做|给我|来一份|看看).{0,12}(?:量表|测评).{0,8}(?:报表|报告|图片|图)"
-    )
-    _ASSESSMENT_REPORT_TOOLS = frozenset(
-        {"generate_assessment_single_report", "generate_assessment_longitudinal_report"}
     )
 
     async def _deliver_scene_action(self, ctx, answer: str) -> str:
@@ -656,87 +655,3 @@ class SingleAgentRuntime:
         if self._SCENE_APOLOGY.search(answer):
             return notice
         return answer if notice in answer else f"{answer}\n{notice}"
-
-    async def _ensure_assessment_report(self, ctx, answer: str) -> str:
-        """模型漏跑量表出图链路时，服务端确定性补跑一次。
-
-        实测同一组 inputs 下模型有时只查两次量表历史就收尾，回答“只有1条能读出
-        成绩但列表里没显示”，没有继续调用 get_assessment_result_analysis 与
-        generate_assessment_single_report。这里不依赖模型决策：只要命中量表报表
-        意图、能力已开启且尚未生成制品，就直接按“最近可读成绩”补跑分析与出图。
-        最终答复由 post_process 根据新制品覆盖为固定短句。
-        """
-        if not self._ASSESSMENT_REPORT_QUERY.search(ctx.query or ""):
-            return answer
-        if not getattr(ctx.settings, "assessment_reports_enabled", False):
-            return answer
-        if not tool_allowed(ctx, "get_assessment_result_analysis") or not tool_allowed(
-            ctx, "generate_assessment_single_report"
-        ):
-            return answer
-        for result in ctx.record.results.values():
-            if result.outputs.get("tool_name") not in self._ASSESSMENT_REPORT_TOOLS:
-                continue
-            if result.outputs.get("artifact"):
-                return answer
-            # A definitive failure for the selected record must not trigger a new selection.
-            if result.status not in {"succeeded", "partial"} and not result.retryable:
-                return answer
-        try:
-            capture(
-                "decision",
-                origin="fallback",
-                decision_kind="assessment_report",
-                rule_id="assessment_report_intent_without_artifact",
-                selected=["get_assessment_result_analysis", "generate_assessment_single_report"],
-            )
-            await _invoke_rule_tool(
-                ctx,
-                "get_assessment_result_analysis",
-                {"selector": "latest_usable"},
-                origin="fallback",
-            )
-            analysis = next(
-                (
-                    r
-                    for r in reversed(list(ctx.record.results.values()))
-                    if r.outputs.get("tool_name") == "get_assessment_result_analysis"
-                ),
-                None,
-            )
-            ref = (analysis.outputs.get("assessment_ref") if analysis else None) or (
-                analysis.outputs.get("session_ref") if analysis else None
-            )
-            if not isinstance(ref, str) or not ref:
-                return answer
-            await _invoke_rule_tool(
-                ctx,
-                "generate_assessment_single_report",
-                {"selector": "assessment_ref", "assessment_ref": ref},
-                origin="fallback",
-            )
-            generated = any(
-                r.outputs.get("tool_name") == "generate_assessment_single_report"
-                and r.status in {"succeeded", "partial"}
-                and r.outputs.get("artifact")
-                for r in ctx.record.results.values()
-            )
-            if generated:
-                logger.info(
-                    "assessment report fallback delivered",
-                    extra={
-                        "run_id": ctx.record.run_id,
-                        "event_type": "assessment_report_fallback",
-                        "fields": {"assessment_ref": ref},
-                    },
-                )
-        except (DomainError, TimeoutError) as exc:
-            logger.info(
-                "assessment report fallback skipped",
-                extra={
-                    "run_id": ctx.record.run_id,
-                    "event_type": "assessment_report_fallback_skipped",
-                    "fields": {"code": getattr(exc, "code", "tool_timeout")},
-                },
-            )
-        return answer

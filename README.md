@@ -475,6 +475,8 @@ META_AGENT__SERVICE_CLIENTS='[{"name":"summary","token":"app-...","flow":"ai_sum
 }
 ```
 
+普通患者可选择只生成报告，或同时解读报告可见的摘要文字。参见[患者报告生成与解读](docs/patient-report-interpretation.md)。
+
 - `response_mode=blocking` 返回 `{"event":"message","task_id","message_id","conversation_id","mode":"chat","answer","metadata","created_at"}`；`answer` 为最终答复（consultation_room 各子流程为 JSON 事件字符串）。
 - `response_mode=streaming` 返回 SSE：`data: {"event":"message",...}` → `data: {"event":"message_end",...}`，中间 `event: ping` 保活；失败发 `data: {"event":"error",...}`。
 - `conversation_id` 可省略，首次请求在响应中返回生成值，续聊必须复用；相同 `conversation_id`（同一患者作用域）的会话内容聚合存储。

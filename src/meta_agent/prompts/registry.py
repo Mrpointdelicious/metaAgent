@@ -13,6 +13,7 @@ from meta_agent.prompts.patient_basic import patient_basic_layout
 
 DEFAULT_VERSION = "1.0.0"
 DEFAULT_PATIENT_VERSION = "1.0.1"
+REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation")
 PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")
 MEMORY_KEYS = (
     "memory_health_tool",
@@ -86,7 +87,7 @@ def load_template(key: str, version: str | None = None) -> PromptTemplate:
     """仅在服务端选定的文件中解析偏好分支，不解释运行时插入的数据。"""
     if version is None:
         version = DEFAULT_PATIENT_VERSION if key == "patient" else DEFAULT_VERSION
-    if key not in (*PROMPT_KEYS, *MEMORY_KEYS) or not _valid_version(version):
+    if key not in (*PROMPT_KEYS, *MEMORY_KEYS, *REPORT_KEYS) or not _valid_version(version):
         raise ValueError(f"无效的提示词名称或版本：{key}@{version}")
     path = _ROOT.joinpath(key, f"{version}.md")
     try:

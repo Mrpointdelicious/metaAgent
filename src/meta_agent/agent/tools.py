@@ -12,9 +12,11 @@ from contextvars import ContextVar
 from langchain_core.tools import StructuredTool
 
 from meta_agent.agent.context import compact_result
+from meta_agent.agent.report_delivery import REPORT_TOOLS, wants_interpretation
 from meta_agent.agent.schemas import (
     AssessmentHistoryArgs,
     AssessmentReportArgs,
+    AssessmentReportTrendArgs,
     AssessmentSessionArgs,
     AssessmentTrendArgs,
     DirectoryArgs,
@@ -122,11 +124,11 @@ TOOL_SPECS = {
     ),
     "generate_iretour_single_session_report": (
         ReportArgs,
-        "仅在用户要求图片时，为已查询的IReTour session_ref生成原始报表。",
+        "用户要求生成报告时，为已查询的IReTour session_ref生成原始报表。",
     ),
     "generate_iretour_longitudinal_report": (
         TourReportTrendArgs,
-        "仅在用户要求图片时生成IReTour同项目趋势报表，至少3次。",
+        "用户要求生成报告时生成IReTour同项目趋势报表，至少3次。",
     ),
     "get_irecog_patient_context": (EmptyArgs, "查询IReCog认知测评记录覆盖范围和可读总分数量。"),
     "get_irecog_patient_history": (
@@ -143,11 +145,11 @@ TOOL_SPECS = {
     ),
     "generate_irecog_single_session_report": (
         IReCogReportArgs,
-        "仅在用户要求图片时，为已查询的IReCog session_ref生成原始报表。",
+        "用户要求生成报告时，为已查询的IReCog session_ref生成原始报表。",
     ),
     "generate_irecog_longitudinal_report": (
         IReCogReportTrendArgs,
-        "仅在用户要求图片时生成IReCog同测评趋势报表，至少2次。",
+        "用户要求生成报告时生成IReCog同测评趋势报表，至少2次。",
     ),
     "get_assessment_patient_context": (
         EmptyArgs,
@@ -168,11 +170,11 @@ TOOL_SPECS = {
     ),
     "generate_assessment_single_report": (
         AssessmentReportArgs,
-        "仅在用户要求图片时，为已查询的assessment_ref生成原始量表报表。",
+        "用户要求生成报告时，为已查询的assessment_ref生成原始量表报表。",
     ),
     "generate_assessment_longitudinal_report": (
-        AssessmentTrendArgs,
-        "仅在用户要求图片时生成同一量表趋势报表，至少2次；参数须与上一次纵向分析一致。",
+        AssessmentReportTrendArgs,
+        "用户要求生成报告时生成同一量表趋势报表，至少2次；参数须与上一次纵向分析一致。",
     ),
     "get_irego_patient_history": (
         GoHistoryArgs,
@@ -189,11 +191,11 @@ TOOL_SPECS = {
     ),
     "generate_irego_single_session_report": (
         ReportArgs,
-        "仅在用户要求图片时，为已查询的IReGo session_ref生成原始报表。",
+        "用户要求生成报告时，为已查询的IReGo session_ref生成原始报表。",
     ),
     "generate_irego_longitudinal_report": (
         GoReportTrendArgs,
-        "仅在用户要求图片时生成IReGo连续训练趋势报表，3至10次。",
+        "用户要求生成报告时生成IReGo连续训练趋势报表，3至10次。",
     ),
     "search_doctors": (EmptyArgs, "仅用于挂号、选医生、查在线医生名单。不用于按姓名查资料。"),
     "navigate_scene": (
@@ -467,6 +469,9 @@ async def _adapter(ctx, name, args, tid):
 
 async def _read_report(ctx, name, args, report):
     """Bind every report family to a fresh analysis of the same selection."""
+    # delivery 仅用于本轮交付。分析接口和数据快照均不接收展示参数。
+    interpret = wants_interpretation(ctx, args)
+    args = {k: v for k, v in args.items() if k not in {"delivery", "include_report_text"}}
     longitudinal = "longitudinal" in name
     domain = next(d for d in ("assessment", "irecog", "iretour", "irego") if d in name)
     analysis_name = (
@@ -511,10 +516,16 @@ async def _read_report(ctx, name, args, report):
     if not valid:
         report.finish(None)
         raise DomainError("invalid_contract", "分析未返回有效来源快照，无法生成报告。")
+    generation_args = {**args, "expected_source_snapshot": snapshot}
+    if interpret:
+        generation_args["include_report_text"] = True
     with backend_calls() as ids:
-        generated = await _read(ctx, name, {**args, "expected_source_snapshot": snapshot})
+        generated = await _read(ctx, name, generation_args)
     body, generation_evidence, _, _ = generated
     status = body.get("status")
+    returned_snapshot = (body.get("data") or {}).get("source_snapshot")
+    if status in {"success", "available", "partial"} and returned_snapshot not in (None, snapshot):
+        raise DomainError("record_mismatch", "报告与本次所选记录的数据版本不一致。")
     result = {"success": "ok", "available": "ok", "partial": "partial"}.get(status, "failed")
     report.stage(
         "generation",
@@ -713,6 +724,14 @@ async def _invoke_tool(ctx, name, args):
         # 内部调用先从完整的已核验响应投影，避免受模型工具输出裁剪影响。
         return body
     raw_body = body
+    if name in REPORT_TOOLS and result.outputs.get("artifact"):
+        # 授权链接和报告可见文字不放入通用工具消息或对话窗口。
+        body = {
+            "tool_name": name,
+            "status": body["status"],
+            "evidence_id": body["evidence_id"],
+            "patient_message": "报告图片已生成。",
+        }
     if (
         name == "get_patient_profile"
         and result.status in {"succeeded", "partial"}

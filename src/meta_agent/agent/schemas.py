@@ -83,11 +83,18 @@ class GoTrendArgs(TrendArgs):
     report_count: int = Field(default=4, ge=2, le=10)
 
 
-class TourReportTrendArgs(TourTrendArgs):
+class ReportDelivery(StrictModel):
+    delivery: Literal["generate", "generate_and_interpret"] = Field(
+        default="generate",
+        description="只生成图片选 generate。患者同时要求解释新图时选 generate_and_interpret。",
+    )
+
+
+class TourReportTrendArgs(TourTrendArgs, ReportDelivery):
     report_count: int = Field(default=4, ge=3, le=20)
 
 
-class GoReportTrendArgs(GoTrendArgs):
+class GoReportTrendArgs(GoTrendArgs, ReportDelivery):
     report_count: int = Field(default=4, ge=3, le=10)
 
 
@@ -114,12 +121,12 @@ class IReCogTrendArgs(StrictModel):
     end_date: str | None = Field(default=None, max_length=60)
 
 
-class IReCogReportArgs(StrictModel):
+class IReCogReportArgs(ReportDelivery):
     selector: Literal["session_ref"] = "session_ref"
     session_ref: str = Field(min_length=1, max_length=1000)
 
 
-class IReCogReportTrendArgs(IReCogTrendArgs):
+class IReCogReportTrendArgs(IReCogTrendArgs, ReportDelivery):
     report_count: int = Field(default=4, ge=2, le=20)
 
 
@@ -148,12 +155,16 @@ class AssessmentTrendArgs(StrictModel):
     scale_type: int | None = Field(default=None, ge=1, le=99)
 
 
-class AssessmentReportArgs(StrictModel):
+class AssessmentReportTrendArgs(AssessmentTrendArgs, ReportDelivery):
+    pass
+
+
+class AssessmentReportArgs(ReportDelivery):
     selector: Literal["assessment_ref"] = "assessment_ref"
     assessment_ref: str = Field(min_length=1, max_length=1000)
 
 
-class ReportArgs(StrictModel):
+class ReportArgs(ReportDelivery):
     session_ref: str = Field(min_length=1, max_length=1000)
 
 
