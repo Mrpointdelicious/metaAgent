@@ -15,6 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage, messages_from_dict,
 
 from meta_agent.adapters.text import model_text
 from meta_agent.agent.context import bounded_history, fresh_history
+from meta_agent.agent.report_context import has_report_analysis, with_report_context
 from meta_agent.agent.report_delivery import REPORT_TOOLS, deliver_report, report_task
 from meta_agent.agent.role_context import model_context
 from meta_agent.agent.tools import (
@@ -94,10 +95,10 @@ class RoleContextMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         ctx = request.runtime.context
-        # 成功出图后的收尾不再携带历史、患者档案、记忆或分析工具结果。
+        # 成功出图后只给独立解读轮补充表达上下文，不携带历史、档案和分析工具结果。
         report = report_task(ctx)
         if report is not None and ctx.scope.role == "patient":
-            return await deliver_report(request, handler, report)
+            return await deliver_report(request, handler, report, self.memory_service)
         try:
             await ctx.llm_budget.take()
         except DomainError as exc:
@@ -248,6 +249,7 @@ class RoleContextMiddleware(AgentMiddleware):
                     private_blocks.remove(block)
                     prompt = prompt.replace(block, "")
                     ctx.health_session.visible.clear()
+                    ctx.health_session.report_items.clear()
                     token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         basic = patient_basic_prompt(ctx)
         if (
@@ -256,6 +258,16 @@ class RoleContextMiddleware(AgentMiddleware):
         ):
             prompt = prompt.replace("\n" + basic, "")
             basic = ""
+            token_estimate = estimate_tokens({**model_input, "prompt": prompt})
+        if profile.role == "patient" and has_report_analysis(ctx):
+            prompt = await with_report_context(
+                ctx,
+                self.memory_service,
+                prompt,
+                private_blocks,
+                lambda text: estimate_tokens({**model_input, "prompt": text}),
+                generated=False,
+            )
             token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         context_seq = None
         if active():
@@ -598,6 +610,7 @@ class SingleAgentRuntime:
         finally:
             CURRENT_RUN.reset(token)
             ctx.memory_read = None
+            ctx.report_style = ""
             ctx.preference_read_hit = False
             ctx.memory_receipts.clear()
             ctx.memory_attempts.clear()

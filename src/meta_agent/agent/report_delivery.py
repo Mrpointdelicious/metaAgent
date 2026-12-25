@@ -1,4 +1,7 @@
-"""普通患者报告的终态交付。解读轮只接收同一份已核验报告的可见文字。"""
+"""
+创建日期：2026-12-24
+文件功能：普通患者报告的终态交付，解读的事实依据限于同一份已核验报告的可见文字。
+"""
 
 import asyncio
 import logging
@@ -6,6 +9,7 @@ import logging
 from langchain.agents.middleware import ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 
+from meta_agent.agent.report_context import with_report_context
 from meta_agent.application.composer import safe_text
 from meta_agent.archive.model import invoke_agent_model
 from meta_agent.archive.trace import capture
@@ -70,14 +74,23 @@ async def _visible_text(ctx, task: TaskResult) -> str:
     return text.strip() if len(text) <= 6000 else ""
 
 
-async def _interpret(request, handler, task: TaskResult) -> str:
+async def _interpret(request, handler, task: TaskResult, memory_service) -> str:
     ctx = request.runtime.context
     text = await _visible_text(ctx, task)
     if not text:
         return ""
     template = load_template("patient_report_interpretation")
-    prompt = template.text
-    estimate = estimate_tokens(prompt) + estimate_tokens(text)
+    private_blocks = []
+    text_tokens = estimate_tokens(text)
+    prompt = await with_report_context(
+        ctx,
+        memory_service,
+        template.text,
+        private_blocks,
+        lambda value: estimate_tokens(value) + text_tokens,
+        generated=True,
+    )
+    estimate = estimate_tokens(prompt) + text_tokens
     if estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens:
         return ""
     await ctx.llm_budget.take()
@@ -85,12 +98,18 @@ async def _interpret(request, handler, task: TaskResult) -> str:
     messages = [HumanMessage(content=text)]
     seq = capture(
         "context.built",
-        _prompt_bundle=PromptBundle(template),
+        _prompt_bundle=PromptBundle(
+            template,
+            extra=load_template("patient_report_style") if prompt != template.text else None,
+        ),
         before_count=len(request.messages),
         after_count=1,
         estimated_tokens=estimate,
         token_budget=ctx.settings.model_context_tokens,
-        source_blocks=[{"kind": "report_text", "included": True, "task_id": task.task_id}],
+        source_blocks=[
+            {"kind": "report_text", "included": True, "task_id": task.task_id},
+            {"kind": "dynamic_memory", "included": len(private_blocks) > 1},
+        ],
     )
     response = await invoke_agent_model(
         request.override(system_prompt=prompt, messages=messages, tools=[], tool_choice=None),
@@ -98,7 +117,7 @@ async def _interpret(request, handler, task: TaskResult) -> str:
         prompt,
         messages,
         [],
-        [],
+        private_blocks,
         seq,
     )
     if len(response.result) != 1 or not isinstance(response.result[0], AIMessage):
@@ -115,7 +134,7 @@ async def _interpret(request, handler, task: TaskResult) -> str:
     return safe_text(message.text.strip())
 
 
-async def deliver_report(request, handler, task: TaskResult) -> ModelResponse:
+async def deliver_report(request, handler, task: TaskResult, memory_service=None) -> ModelResponse:
     ctx = request.runtime.context
     if not wants_interpretation(ctx, task.outputs.get("arguments") or {}):
         return ModelResponse(result=[AIMessage(report_notice(task.outputs["tool_name"]))])
@@ -126,7 +145,7 @@ async def deliver_report(request, handler, task: TaskResult) -> ModelResponse:
         timeout = min(ctx.remaining - 1, ctx.settings.agent_model_timeout_seconds)
         if timeout > 0:
             async with asyncio.timeout(timeout):
-                answer = await _interpret(request, handler, task)
+                answer = await _interpret(request, handler, task, memory_service)
     except Exception as exc:
         logger.warning("patient report interpretation unavailable: %s", type(exc).__name__)
     task.outputs["interpretation_status"] = "succeeded" if answer else "unavailable"

@@ -15,9 +15,9 @@ DEFAULT_VERSION = "1.0.0"
 DEFAULT_PATIENT_VERSION = "1.0.1"
 DEFAULT_TEMPLATE_VERSIONS = {
     "patient": DEFAULT_PATIENT_VERSION,
-    "patient_report_interpretation": "1.0.1",
+    "patient_report_interpretation": "1.0.2",
 }
-REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation")
+REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation", "patient_report_style")
 PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")
 MEMORY_KEYS = (
     "memory_health_tool",

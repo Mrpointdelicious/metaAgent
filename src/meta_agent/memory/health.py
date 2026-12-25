@@ -145,16 +145,18 @@ def topics_for(query: str) -> tuple[str, ...]:
     return tuple(topic for topic, pattern in _TOPICS.items() if re.search(pattern, text))
 
 
-def _excluded(text: str) -> bool:
-    return any(
-        pattern.search(text)
-        for pattern in (_DECLINED, _NOT_SELF, _PRIVATE_OR_CONTROL, _OUT_OF_SCOPE)
-    )
+def excluded_from_recall(query: str, *, report: bool = False) -> bool:
+    """报告解读已有明确的业务范围，复用普通召回的本人、意愿及隐私边界。"""
+    text = _normalized(query)
+    patterns = (_DECLINED, _NOT_SELF, _PRIVATE_OR_CONTROL)
+    if not report:
+        patterns += (_OUT_OF_SCOPE,)
+    return any(pattern.search(text) for pattern in patterns)
 
 
 def embedding_allowed(text: str) -> bool:
     """存量自述补索引前也要执行外发检查，不能假定所有数据均由当前版本写入。"""
-    return bool(text.strip()) and not _excluded(_normalized(text))
+    return bool(text.strip()) and not excluded_from_recall(text)
 
 
 def recall_allowed(query: str) -> bool:

@@ -28,18 +28,23 @@ _STYLE = {
 }
 
 
+def render_response_style(snapshot: PreferenceSnapshot) -> str:
+    """只返回当前有效的文字表达偏好，供对话和报告解读共用。"""
+    style = [
+        _STYLE[item.content.key][item.content.value]
+        for item in snapshot.items
+        if item.content.key in _STYLE
+    ]
+    return f"<response_style>{'，'.join(style)}。</response_style>" if style else ""
+
+
 def render_preferences(
     snapshot: PreferenceSnapshot | None, recalled: tuple[Preference, ...] = ()
 ) -> str:
     if snapshot is None:
         state = "记忆暂时不可用。按本轮要求和默认风格交流，不主动提及。"
     else:
-        style = [
-            _STYLE[item.content.key][item.content.value]
-            for item in snapshot.items
-            if item.content.key in _STYLE
-        ]
-        state = f"<response_style>{'，'.join(style)}。</response_style>" if style else ""
+        state = render_response_style(snapshot)
         if recalled:
             data = json.dumps(
                 [pref.model_dump() for pref in recalled], ensure_ascii=False, separators=(",", ":")

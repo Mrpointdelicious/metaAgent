@@ -10,7 +10,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 from meta_agent.agent.context import bounded_history
 from meta_agent.application.patient_context import patient_basic_prompt
 from meta_agent.archive.trace import capture, protect
-from meta_agent.memory.context import project_preference_history
+from meta_agent.memory.context import project_preference_history, render_response_style
 from meta_agent.memory.schemas import EMOTION_VALUES, HEALTH_TOOL, memory_enabled
 from meta_agent.prompts.registry import PromptBundle, select_prompt
 
@@ -320,6 +320,7 @@ async def model_context(ctx, messages, memory_service) -> ModelContext:
             prompt += memory
         snapshot = getattr(ctx, "preference_snapshot", None) if preferences else None
         _set_voice(ctx, history, snapshot)
+        ctx.report_style = render_response_style(snapshot) if snapshot else ""
         if snapshot is not None:
             ctx.preference_snapshot = None
         if memory_service and memory_enabled(ctx, HEALTH_TOOL) and memory_service.health:

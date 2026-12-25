@@ -13,12 +13,14 @@ from uuid import UUID
 from meta_agent.archive.trace import capture, protect
 from meta_agent.contracts import fingerprint
 from meta_agent.memory.health import (
+    HealthRecord,
     HealthScope,
+    excluded_from_recall,
     patient_statement,
     recall_allowed,
     topics_for,
 )
-from meta_agent.memory.schemas import HEALTH_TOOL, PreferenceError, memory_enabled
+from meta_agent.memory.schemas import HEALTH_TOOL, MemoryReadArgs, PreferenceError, memory_enabled
 from meta_agent.orchestration.identity import owner_key
 from meta_agent.prompts.registry import load_template
 
@@ -43,6 +45,8 @@ class HealthSession:
     visible: dict[UUID, int] = field(default_factory=dict)
     task: asyncio.Task | None = field(default=None, repr=False)
     dirty: bool = False
+    report_items: list[dict] = field(default_factory=list, repr=False)
+    report_read: MemoryReadArgs | None = field(default=None, repr=False)
 
     async def close(self):
         if self.task is not None:
@@ -50,6 +54,8 @@ class HealthSession:
             await asyncio.gather(self.task, return_exceptions=True)
         self.vector = None
         self.visible.clear()
+        self.report_items.clear()
+        self.report_read = None
 
 
 def _scope(ctx):
@@ -73,6 +79,16 @@ def _rank(structured, semantic):
     return sorted(
         rows.values(), key=lambda row: (-scores[row.id], -row.updated_at.timestamp(), row.id)
     )[:3]
+
+
+def _report_item(row: HealthRecord) -> dict:
+    protect(row.item.statement)
+    return {
+        "kind": row.item.kind,
+        "source": "本人自述",
+        "recorded_at": row.updated_at.isoformat(),
+        "statement": row.item.statement,
+    }
 
 
 class HealthMemoryService:
@@ -120,6 +136,7 @@ class HealthMemoryService:
         session = ctx.health_session
         # 同批可能还要更正另一条已展示的记录，不能使其版本失效。
         session.visible.pop(memory_id, None)
+        session.report_items.clear()
         self._schedule(ctx, session)
 
     async def _semantic(self, ctx, session):
@@ -145,14 +162,45 @@ class HealthMemoryService:
             ctx.settings.patient_embedding_min_similarity,
         )
 
+    async def report_items(self, ctx) -> list[dict]:
+        """仅供本轮报告解读使用，不更新更正权限，不发起向量查询或补索引。"""
+        try:
+            if excluded_from_recall(ctx.query, report=True):
+                return []
+            session = self._session(ctx)
+            read = getattr(ctx, "memory_read", None)
+            if session.report_items and session.report_read == read:
+                return session.report_items
+            # 未指定回忆范围时只补充普通目标和习惯，健康自述按主轮已有召回或主动读取范围使用。
+            kinds = read.kinds if read is not None else ("goal", "routine")
+            if not kinds:
+                return []
+            budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
+            async with asyncio.timeout(budget):
+                rows = await self.repository.by_kind(
+                    session.scope, kinds, topic=read.topic if read is not None else None
+                )
+                if _scope(ctx) != session.scope:
+                    return []
+            session.report_read = read
+            session.report_items = [_report_item(row) for row in rows]
+            return session.report_items
+        except PreferenceError:
+            return []
+        except Exception:
+            logger.warning("patient report memory read unavailable")
+            return []
+
     async def model_context(self, ctx):
         if not memory_enabled(ctx, HEALTH_TOOL) or ctx.health_memory_unavailable:
             return ""
         try:
             session = self._session(ctx)
             session.visible.clear()
+            session.report_items.clear()
             # 主动回问按 Agent 指定的类别本地读取。交流风格已从独立快照注入。
             read = getattr(ctx, "memory_read", None)
+            session.report_read = read
             if read is not None and not read.kinds:
                 return ""
             if read is None and not recall_allowed(ctx.query):
@@ -195,13 +243,8 @@ class HealthMemoryService:
             session.visible = {row.id: row.version for row in rows}
         items = []
         for row in rows:
-            protect(row.item.statement)
-            item = {
-                "kind": row.item.kind,
-                "source": "本人自述",
-                "recorded_at": row.updated_at.isoformat(),
-                "statement": row.item.statement,
-            }
+            item = _report_item(row)
+            session.report_items.append(item.copy())
             if allow_correction:
                 item.update(id=str(row.id), version=row.version)
             items.append(item)
