@@ -625,6 +625,17 @@ def test_health_history_projection_preserves_m1_and_all_four_requested_habits():
             prompt = model.seen[-1][0].content
             assert all(text in prompt for text in items)
             assert "<patient_health_memory>" in prompt
+            receipt = next(
+                m
+                for m in model.seen[-1]
+                if isinstance(m, ToolMessage) and m.name == "read_patient_memory"
+            )
+            assert json.loads(receipt.content) == {
+                "status": "success",
+                "item_count": len(items),
+                "coverage": "complete",
+                "result_location": "patient_health_memory.items",
+            }
 
     asyncio.run(check())
 

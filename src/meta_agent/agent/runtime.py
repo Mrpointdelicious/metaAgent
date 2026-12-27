@@ -54,7 +54,7 @@ from meta_agent.domains.scene_instruction import (
     is_navigation_question,
 )
 from meta_agent.memory.acknowledgement import verified_answer
-from meta_agent.memory.context import without_health_calls
+from meta_agent.memory.context import project_read_summary, without_health_calls
 from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
@@ -281,6 +281,8 @@ class RoleContextMiddleware(AgentMiddleware):
             basic = ""
             token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         bundle = built.bundle if basic else replace(built.bundle, patient_basic=None)
+        if ctx.health_session:
+            ctx.health_session.read_summary = None
         if generated or (profile.role == "patient" and has_report_analysis(ctx)):
             before_report = prompt
             prompt = await with_report_context(
@@ -309,6 +311,11 @@ class RoleContextMiddleware(AgentMiddleware):
                 private_blocks.append(block)
                 prompt += block
                 token_estimate = estimate_tokens({**model_input, "prompt": prompt})
+        if read and read.kinds and ctx.health_session and ctx.health_session.read_summary:
+            messages = project_read_summary(messages, ctx.health_session.read_summary)
+            token_estimate = estimate_tokens(
+                {**model_input, "prompt": prompt, "messages": messages_to_dict(messages)}
+            )
         context_seq = None
         if active():
             selected = [t.name for t in tools]

@@ -38,6 +38,7 @@ class HealthSession:
     vectors: dict[str, list[float]] = field(default_factory=dict, repr=False)
     cache: dict[MemoryReadArgs, list[HealthRecord]] = field(default_factory=dict, repr=False)
     pages: dict[str, tuple[MemoryReadArgs, int]] = field(default_factory=dict, repr=False)
+    read_summary: dict | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
     dirty: bool = False
 
@@ -185,6 +186,12 @@ def _pack(ctx, session, rows, read, fits, info):
     _trace("context.memory", **info, **counts, read_status=status, reason=None)
     if block:
         protect(block)
+        session.read_summary = {
+            "status": status,
+            "item_count": len(items),
+            "coverage": "complete" if complete and not more else "partial",
+            "result_location": "patient_health_memory.items",
+        }
     return block
 
 

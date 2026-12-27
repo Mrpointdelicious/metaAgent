@@ -108,5 +108,27 @@ def project_preference_history(messages, *, hide_past_profile=False):
     return _without_tools(messages[:current], hidden) + messages[current:]
 
 
+def project_read_summary(messages, summary):
+    """模型看到本次实际装载结果。原始回执及持久化消息不存放私有正文。"""
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if isinstance(message, HumanMessage):
+            break
+        if isinstance(message, ToolMessage) and message.name == "read_patient_memory":
+            try:
+                receipt = json.loads(message.content)
+            except (ValueError, TypeError):
+                break
+            if not isinstance(receipt, dict) or receipt.get("status") != "succeeded":
+                break
+            content = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+            return [
+                *messages[:i],
+                message.model_copy(update={"content": content}),
+                *messages[i + 1 :],
+            ]
+    return messages
+
+
 def without_health_calls(messages):
     return _without_tools(messages, {HEALTH_TOOL, "read_patient_habits", "read_patient_memory"})
