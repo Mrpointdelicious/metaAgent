@@ -106,6 +106,8 @@ class TrustedScope:
 
     # 仅由成功的身份绑定产生，不接受 inputs 指定，不改变 M1 会话键。
     verified_patient_self: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # 仅来自身份解析响应。不接受聊天 inputs 指定，不参与会话、报告及医疗数据授权。
+    patient_memory_ref: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # 旧入口有时将学生等身份路由到默认角色。身份提示只能收紧权限。
     patient_entry: bool = field(default=True, kw_only=True, repr=False, compare=False)
 
@@ -183,9 +185,20 @@ class TrustedScope:
         data, query = body["data"], body["query_scope"]
         if body["status"] not in {"success", "partial"} or data.get("binding_status") != "resolved":
             raise DomainError("identity_unresolved", "无法确认患者身份。", outcome="unavailable")
+        memory_ref = data.get("patient_memory_ref")
+        if memory_ref is not None:
+            prefix = "patient_memory_v1_"
+            if not (
+                isinstance(memory_ref, str)
+                and memory_ref.startswith(prefix)
+                and len(memory_ref) == len(prefix) + 32
+                and all(ch in "0123456789abcdef" for ch in memory_ref[len(prefix) :])
+            ):
+                raise DomainError("invalid_contract", "患者记忆引用格式无效。")
         return replace(
             self,
             patient_ref=data["patient_ref"],
+            patient_memory_ref=memory_ref,
             scope_fingerprint=query["scope_fingerprint"],
             verified_patient_self=_patient_self_claim(
                 self.identity_context_token, self.end_user_id

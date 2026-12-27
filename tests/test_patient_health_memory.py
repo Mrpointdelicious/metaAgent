@@ -20,18 +20,20 @@ from pydantic import ValidationError
 
 from meta_agent.agent.tools import tool_allowed
 from meta_agent.app import create_app
+from meta_agent.contracts import DomainError
 from meta_agent.flows.default import Flow
 from meta_agent.memory.context import project_preference_history, without_health_calls
 from meta_agent.memory.health import topics_for
 from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, MemoryReadArgs, memory_enabled
 from meta_agent.memory.service import build_health_tool
 from meta_agent.orchestration.capabilities import bind_access_scope, denial
+from meta_agent.orchestration.identity import trusted_scope_from_inputs, validate_patient_envelope
 from meta_agent.prompts.registry import load_template
-from meta_agent.tools.demo import demo_response
+from meta_agent.tools.demo import attach_synthetic_scope, demo_response
 from tests.helpers.identity import patient_scope
 from tests.helpers.integration import context
 from tests.helpers.memory_identity import bound_patient
-from tests.helpers.runtime import Backend, request, runtime
+from tests.helpers.runtime import Backend, report_response, request, runtime
 from tests.helpers.settings import AppTestSettings
 from tests.test_archive_model import trace_for
 from tests.test_patient_memory import SCOPE, RecordingModel, activate, preference
@@ -761,3 +763,99 @@ def test_recall_filters_by_topic_before_limit_and_keeps_style_private():
 def test_read_scope_rejects_unrelated_topics_and_identity_overrides(args):
     with pytest.raises(ValidationError):
         MemoryReadArgs.model_validate(args)
+
+
+def test_patient_memory_ref_shares_habits_across_entries_without_sharing_reports():
+    ref = "patient_memory_v1_" + "a" * 32
+
+    def resolved(scope, memory_ref=ref):
+        body = demo_response("resolve_patient_identity", scope.patient_payload({}))
+        body["data"]["patient_memory_ref"] = memory_ref
+        bound = scope.bind(body)
+        assert bound.scope_hash == scope.scope_hash
+        assert bound.patient_payload({}) == scope.patient_payload({})
+        return bound
+
+    writer = resolved(S)
+    reader = resolved(
+        replace(
+            bound_patient(
+                patient_scope(
+                    S.tenant_id,
+                    "mobile-user",
+                    "mobile-login",
+                    identity_type="login_name",
+                    data_scope="current_tenant",
+                    current_business_id=7,
+                    space_id="hospital",
+                )
+            ),
+            client_id="secondary",
+        )
+    )
+    assert writer.patient_ref != reader.patient_ref and writer.scope_hash != reader.scope_hash
+    payload = writer.patient_payload({})
+    report = attach_synthetic_scope(report_response(payload), payload)
+    validate_patient_envelope(writer, report["tool_name"], report)
+    with pytest.raises(DomainError) as exc:
+        validate_patient_envelope(reader, report["tool_name"], report)
+    assert exc.value.code == "patient_scope_mismatch"
+
+    inputs = {
+        "patient_identity": S.patient_identity.model_dump(),
+        "identity_context_token": S.identity_context_token,
+        "patient_memory_ref": ref,
+    }
+    spoof = trusted_scope_from_inputs(inputs, S.end_user_id, S.tenant_id)
+    assert spoof.patient_memory_ref is None
+    legacy = spoof.bind(demo_response("resolve_patient_identity", spoof.patient_payload({})))
+    assert legacy.patient_memory_ref is None
+
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            saved = receipt(await talk(c, HABIT, "write", save(HABIT), scope=writer))
+            assert saved["code"] == "saved"
+            question = "我之前说过什么习惯？"
+            model = await talk(c, question, "read", read_memory("habits"), scope=reader)
+            assert HABIT in model.seen[-1][0].content
+            same = receipt(await talk(c, HABIT, "repeat", save(HABIT), scope=reader))
+            assert same["code"] == "unchanged" and same["memory_id"] == saved["memory_id"]
+            assert same["version"] == saved["version"] == 1
+            other = bound_patient(patient_scope(S.tenant_id, S.end_user_id, "333"))
+            for i, scope in enumerate(
+                (
+                    resolved(other, "patient_memory_v1_" + "b" * 32),
+                    replace(writer, tenant_id="another-platform"),
+                    legacy,
+                )
+            ):
+                model = await talk(c, question, f"isolated-{i}", read_memory("habits"), scope=scope)
+                assert "read_patient_memory" in model.seen_tools[0]
+                assert HABIT not in str(model.seen)
+
+    asyncio.run(check())
+
+
+def test_patient_memory_ref_adopts_only_the_current_legacy_binding():
+    body = demo_response("resolve_patient_identity", S.patient_payload({}))
+    body["data"]["patient_memory_ref"] = "patient_memory_v1_" + "c" * 32
+    bound = S.bind(body)
+    mobile = replace(bound, client_id="secondary")
+
+    async def check():
+        async with runtime(patient_memory_enabled=True) as (c, _):
+            saved = receipt(await talk(c, HABIT, "legacy", save(HABIT), scope=S))
+            question = "我平时有什么习惯？"
+            for rid, scope, found in (
+                ("before", mobile, False),
+                ("adopt", bound, True),
+                ("shared", mobile, True),
+                ("moved", S, False),
+            ):
+                model = await talk(c, question, rid, read_memory("habits"), scope=scope)
+                assert (HABIT in model.seen[-1][0].content) is found
+            same = receipt(await talk(c, HABIT, "after-adopt", save(HABIT), scope=mobile))
+            assert same["memory_id"] == saved["memory_id"]
+            assert same["code"] == "unchanged" and same["version"] == saved["version"]
+
+    asyncio.run(check())

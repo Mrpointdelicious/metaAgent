@@ -22,7 +22,7 @@ from meta_agent.memory.health import (
     topics_for,
 )
 from meta_agent.memory.schemas import HEALTH_TOOL, MemoryReadArgs, PreferenceError, memory_enabled
-from meta_agent.orchestration.identity import owner_key
+from meta_agent.orchestration.identity import TrustedScope, owner_key
 from meta_agent.prompts.registry import load_template
 
 logger = logging.getLogger(__name__)
@@ -61,6 +61,7 @@ class HealthSession:
     """仅存活于一次 Agent 运行。工具循环复用查询向量，每次注入仍重新读取源表。"""
 
     scope: HealthScope
+    legacy_checked: bool = False
     queried: bool = False
     vector: list[float] | None = field(default=None, repr=False)
     visible: dict[UUID, int] = field(default_factory=dict)
@@ -81,15 +82,31 @@ class HealthSession:
         self.read_failure = None
 
 
-def _scope(ctx):
-    if ctx.health_memory_unavailable or not memory_enabled(ctx, HEALTH_TOOL):
-        raise PreferenceError("health_memory_not_authorized")
-    scope = ctx.scope
+def legacy_health_scope(scope: TrustedScope) -> HealthScope:
+    """旧版身份接口及已核实来源的存量数据使用的三键。"""
     return HealthScope(
         owner_key(scope),
         fingerprint([scope.tenant_id, scope.patient_ref]),
         scope.patient_data_scope,
     )
+
+
+def health_scope(scope: TrustedScope) -> HealthScope:
+    """普通患者本人自述跨聊天入口共享，平台租户之间仍隔离。"""
+    if not scope.patient_memory_ref:
+        return legacy_health_scope(scope)
+    key = [scope.tenant_id, scope.patient_memory_ref]
+    return HealthScope(
+        fingerprint(["health-owner-v1", *key]),
+        fingerprint(["health-subject-v1", *key]),
+        fingerprint(["health-self-v1", *key]),
+    )
+
+
+def _scope(ctx):
+    if ctx.health_memory_unavailable or not memory_enabled(ctx, HEALTH_TOOL):
+        raise PreferenceError("health_memory_not_authorized")
+    return health_scope(ctx.scope)
 
 
 def _rank(structured, semantic):
@@ -127,6 +144,14 @@ class HealthMemoryService:
             raise PreferenceError("memory_owner_mismatch")
         return ctx.health_session
 
+    async def _adopt_legacy(self, ctx, session):
+        # 旧表未保存明文患者 ID。只迁移本次本人绑定能完整复现的旧三键。
+        if not session.legacy_checked and ctx.scope.patient_memory_ref:
+            await self.repository.adopt_legacy(legacy_health_scope(ctx.scope), session.scope)
+            if _scope(ctx) != session.scope:
+                raise PreferenceError("memory_owner_mismatch")
+            session.legacy_checked = True
+
     def _schedule(self, ctx, session):
         if not self.embedding or self.embedding.paused:
             return
@@ -148,11 +173,12 @@ class HealthMemoryService:
 
         session.task = asyncio.create_task(fill(), name="patient-memory-index")
 
-    def prepare(self, ctx, args):
+    async def prepare(self, ctx, args):
         session = self._session(ctx)
         if args.id is not None and session.visible.get(args.id) != args.content.expected_version:
             raise PreferenceError("memory_version_conflict")
         item = patient_statement(ctx, args)
+        await self._adopt_legacy(ctx, session)
         return session.scope, item
 
     def saved(self, ctx, memory_id):
@@ -205,6 +231,7 @@ class HealthMemoryService:
                 return ReportRecall("skipped", reason="no_health_categories")
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
+                await self._adopt_legacy(ctx, session)
                 rows = await self.repository.by_kind(
                     session.scope, kinds, topic=read.topic if read is not None else None
                 )
@@ -235,6 +262,7 @@ class HealthMemoryService:
                 return ""
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
+                await self._adopt_legacy(ctx, session)
                 if read is not None:
                     structured = await self.repository.by_kind(
                         session.scope, read.kinds, topic=read.topic
@@ -278,6 +306,17 @@ class HealthMemoryService:
             logger.warning("patient health memory read unavailable: %s", failure.reason)
             return ""
         if not rows:
+            if read is not None:
+                capture(
+                    "context.memory",
+                    phase="agent",
+                    source=ctx.settings.persistence_backend,
+                    read_status="empty",
+                    included=False,
+                    recalled_count=0,
+                    _state="metadata_only",
+                    _reason="patient_health_memory",
+                )
             return ""
         # 单纯回问无需更正记录，不向模型暴露可用于更新的标识。
         allow_correction = read is None or not read.memory_only

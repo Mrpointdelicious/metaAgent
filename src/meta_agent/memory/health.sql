@@ -27,8 +27,8 @@ CREATE INDEX IF NOT EXISTS ix_health_recall ON memory.patient_health_memory
     (owner_key, subject_key, scope_key, updated_at DESC, memory_id)
     WHERE state = 'active';
 
-COMMENT ON COLUMN memory.patient_health_memory.owner_key IS '租户、用户、角色和接入方的属主指纹';
-COMMENT ON COLUMN memory.patient_health_memory.subject_key IS '租户和已核验患者引用的指纹';
-COMMENT ON COLUMN memory.patient_health_memory.scope_key IS '当前授权范围 scope_hash 的 32 字节';
+COMMENT ON COLUMN memory.patient_health_memory.owner_key IS '平台租户和已核验患者本人的属主指纹，旧版按聊天属主';
+COMMENT ON COLUMN memory.patient_health_memory.subject_key IS '平台租户和患者记忆引用的指纹，旧版按授权患者引用';
+COMMENT ON COLUMN memory.patient_health_memory.scope_key IS '患者本人健康自述共享范围指纹，旧版按授权范围及空间';
 COMMENT ON COLUMN memory.patient_health_memory.source_ref IS '患者本人陈述原话所在轮次的 run_id';
 COMMENT ON COLUMN memory.patient_health_memory.review_at IS '到期停止召回，症状和用药必须填写';

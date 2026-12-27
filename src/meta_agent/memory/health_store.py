@@ -122,6 +122,15 @@ class InMemoryHealthRepository:
         _keys(scope)
         return [row for owner, row in self._rows.values() if owner == scope]
 
+    async def adopt_legacy(self, old: HealthScope, new: HealthScope) -> int:
+        seen = {(r.item.kind, _digest(r.item)) for r in self._rows_for(new)}
+        moved = 0
+        for row in self._rows_for(old):
+            if (row.item.kind, _digest(row.item)) not in seen:
+                self._rows[row.id] = (new, row)
+                moved += 1
+        return moved
+
     def _eligible(self, scope):
         return sorted(
             (r for r in self._rows_for(scope) if _active(r)),
@@ -243,6 +252,27 @@ def _record(row) -> HealthRecord:
 class PostgresHealthRepository:
     def __init__(self, pool):
         self.pool = pool
+
+    async def adopt_legacy(self, old: HealthScope, new: HealthScope) -> int:
+        """原位换归属，保留来源、版本、状态、复核期和向量。已有相同记录优先。"""
+        from psycopg.errors import UniqueViolation
+
+        target = _keys(new)
+        try:
+            async with self.pool.connection() as conn, conn.transaction():
+                cur = await conn.execute(
+                    "UPDATE memory.patient_health_memory h "
+                    "SET owner_key=%s,subject_key=%s,scope_key=%s "
+                    "WHERE h.owner_key=%s AND h.subject_key=%s AND h.scope_key=%s "
+                    "AND NOT EXISTS (SELECT 1 FROM memory.patient_health_memory n "
+                    "WHERE n.owner_key=%s AND n.subject_key=%s AND n.scope_key=%s "
+                    "AND n.kind=h.kind AND n.input_hash=h.input_hash)",
+                    (*target, *_keys(old), *target),
+                )
+                return cur.rowcount
+        except UniqueViolation:
+            # 两个旧入口同时遇到相同自述，保留已提交版本，其余记录下轮再迁。
+            return 0
 
     async def _setup(self, name):
         sql = files("meta_agent.memory").joinpath(name).read_text(encoding="utf-8")

@@ -241,7 +241,7 @@ class PatientMemoryService:
                 ctx.tool_slot(),
                 asyncio.timeout(min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)),
             ):
-                scope, item = self.health.prepare(ctx, args)
+                scope, item = await self.health.prepare(ctx, args)
                 store = PreferenceToolStore(self.health.repository, scope, args, health_item=item)
                 await handler(request.override(tool=build_health_tool(store)))
             result = store.change
