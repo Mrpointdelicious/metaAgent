@@ -178,7 +178,7 @@ def fit_tool_results(messages, limit, estimate):
     return projected
 
 
-def _snapshot_history(messages, ctx):
+async def _snapshot_history(messages, ctx):
     """只使用已通过 M1 版本校验的同会话快照。近期保留工具配对，较早轮使用已交付文本。"""
     turns = ctx.memory.turns
     if (
@@ -186,7 +186,7 @@ def _snapshot_history(messages, ctx):
         or not ordinary_patient_scope(ctx.scope)
         or ctx.record.metrics.get("branch", "default") != "default"
     ):
-        return messages
+        return await _refresh_evidence(messages, ctx)
     # 刚结束的一轮保留完整工具引用。更早的对话只需本人的问题与已交付回答。
     groups = turn_groups(messages)
     latest = groups[-1] if groups else []
@@ -200,16 +200,17 @@ def _snapshot_history(messages, ctx):
             and isinstance(latest[0], HumanMessage)
             and latest[0].id
             and latest[0].id == turn.get("turn_id")
-            and estimate_tokens(messages_to_dict(latest)) <= ctx.settings.agent_history_tokens
         ):
-            result.extend(latest)
-        else:
-            result.extend(
-                [
-                    HumanMessage(content=turn["user"], id=turn.get("turn_id")),
-                    AIMessage(content=turn["assistant"]),
-                ]
-            )
+            latest = await _refresh_evidence(latest, ctx)
+            if estimate_tokens(messages_to_dict(latest)) <= ctx.settings.agent_history_tokens:
+                result.extend(latest)
+                continue
+        result.extend(
+            [
+                HumanMessage(content=turn["user"], id=turn.get("turn_id")),
+                AIMessage(content=turn["assistant"]),
+            ]
+        )
     if active():
         capture(
             "transform",
@@ -228,8 +229,15 @@ async def fresh_history(
         messages = project_preference_history(
             messages, hide_past_profile=has_profile, completed=True
         )
-        messages = _snapshot_history(messages, ctx)
-    messages = bounded_history(messages, ctx.settings.agent_history_tokens)
+        messages = await _snapshot_history(messages, ctx)
+    else:
+        messages = await _refresh_evidence(messages, ctx)
+    return bounded_history(messages, ctx.settings.agent_history_tokens)
+
+
+async def _refresh_evidence(messages: list[BaseMessage], ctx) -> list[BaseMessage]:
+    """先替换失效回执再计算预算，避免旧大结果挤掉可用历史。"""
+    messages = list(messages)
     for index, message in enumerate(messages):
         if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
             continue
@@ -251,7 +259,7 @@ async def fresh_history(
                 evidence_id=payload.get("evidence_id"),
                 reason="publication_recheck",
             )
-            message.content = json.dumps(
+            content = json.dumps(
                 {
                     "tool_name": "search_knowledge",
                     "status": "expired",
@@ -259,6 +267,7 @@ async def fresh_history(
                 },
                 ensure_ascii=False,
             )
+            messages[index] = message.model_copy(update={"content": content})
             continue
         eid = payload.get("evidence_id") if isinstance(payload, dict) else None
         if eid and await ctx.repository.evidence(ctx.scope.scope_hash, eid) is None:
@@ -269,7 +278,7 @@ async def fresh_history(
                 evidence_id=eid,
                 reason="expired",
             )
-            message.content = json.dumps(
+            content = json.dumps(
                 {
                     "tool_name": payload.get("tool_name"),
                     "status": "expired",
@@ -277,4 +286,5 @@ async def fresh_history(
                 },
                 ensure_ascii=False,
             )
+            messages[index] = message.model_copy(update={"content": content})
     return messages

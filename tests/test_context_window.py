@@ -55,7 +55,10 @@ def test_snapshot_rebuilds_missing_pairs_and_preserves_only_current_valid_tool_c
                 tool_call("read_patient_memory", call_id="read"),
                 ToolMessage("旧记忆", tool_call_id="read", name="read_patient_memory"),
                 tool_call("get_patient_consultation", call_id="clinical"),
-                ToolMessage('{"evidence_id":"expired"}', tool_call_id="clinical"),
+                ToolMessage(
+                    json.dumps({"evidence_id": "expired", "data": "x" * 110000}),
+                    tool_call_id="clinical",
+                ),
                 AIMessage(content="回答7"),
             ]
             recent = [
@@ -63,7 +66,9 @@ def test_snapshot_rebuilds_missing_pairs_and_preserves_only_current_valid_tool_c
                 AIMessage(content="旧草稿"),
                 *latest,
             ]
+            assert cost(latest) > ctx.settings.agent_history_tokens
             result = await fresh_history(recent, ctx, patient_history=True, has_profile=True)
+            assert cost(latest) > ctx.settings.agent_history_tokens  # 不改动原始回执
             assert [m.content for m in result if isinstance(m, AIMessage) and m.content] == [
                 f"回答{i}" for i in range(8)
             ]
