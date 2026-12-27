@@ -6,20 +6,18 @@
 import asyncio
 import json
 import logging
-import re
 from dataclasses import dataclass, field
-from typing import Literal
-from uuid import UUID
+from time import monotonic
+from uuid import UUID, uuid4
 
 from meta_agent.archive.trace import capture, protect
+from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import fingerprint
 from meta_agent.memory.health import (
     HealthRecord,
     HealthScope,
-    excluded_from_recall,
+    embedding_allowed,
     patient_statement,
-    recall_allowed,
-    topics_for,
 )
 from meta_agent.memory.schemas import HEALTH_TOOL, MemoryReadArgs, PreferenceError, memory_enabled
 from meta_agent.orchestration.identity import TrustedScope, owner_key
@@ -28,58 +26,30 @@ from meta_agent.prompts.registry import load_template
 logger = logging.getLogger(__name__)
 HEALTH_INSTRUCTIONS = load_template("memory_health_tool").text
 
-# 含链接或凭证的混合输入不能发送到向量服务。
-_PRIVATE = re.compile(
-    r"https?://|www\.|bearer\s|token|access[_-]?grant|api[_-]?key|password|"
-    r"验证码|密码|身份证|手机号|\d{11,}|[\w.-]+@[\w.-]+",
-    re.I,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class ReportRecall:
-    """自述只进入私有上下文。Trace 只记录来源、状态和数量。"""
-
-    status: Literal["success", "reused", "empty", "skipped", "timeout", "error"]
-    source: str = "none"
-    items: list[dict] = field(default_factory=list, repr=False)
-    reason: str | None = None
-
-
-def _read_failure(exc: Exception, source: str) -> ReportRecall:
-    # 不记录异常原文，异常可能含 SQL 参数或患者自述。
-    if isinstance(exc, PreferenceError):
-        return ReportRecall("skipped", reason="scope_denied")
-    if isinstance(exc, TimeoutError):
-        return ReportRecall("timeout", source, reason="read_timeout")
-    reason = "type_error" if isinstance(exc, TypeError) else "read_failed"
-    return ReportRecall("error", source, reason=reason)
-
 
 @dataclass
 class HealthSession:
-    """仅存活于一次 Agent 运行。工具循环复用查询向量，每次注入仍重新读取源表。"""
+    """一次主 Agent 运行内复用查询和游标，换会话、写入或授权失效后不复用结果。"""
 
     scope: HealthScope
     legacy_checked: bool = False
-    queried: bool = False
-    vector: list[float] | None = field(default=None, repr=False)
     visible: dict[UUID, int] = field(default_factory=dict)
+    saved: dict[UUID, HealthRecord] = field(default_factory=dict, repr=False)
+    vectors: dict[str, list[float]] = field(default_factory=dict, repr=False)
+    cache: dict[MemoryReadArgs, list[HealthRecord]] = field(default_factory=dict, repr=False)
+    pages: dict[str, tuple[MemoryReadArgs, int]] = field(default_factory=dict, repr=False)
     task: asyncio.Task | None = field(default=None, repr=False)
     dirty: bool = False
-    report_items: list[dict] = field(default_factory=list, repr=False)
-    report_read: MemoryReadArgs | None = field(default=None, repr=False)
-    read_failure: ReportRecall | None = field(default=None, repr=False)
 
     async def close(self):
-        if self.task is not None:
+        if self.task and not self.task.done():
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
-        self.vector = None
         self.visible.clear()
-        self.report_items.clear()
-        self.report_read = None
-        self.read_failure = None
+        self.saved.clear()
+        self.vectors.clear()
+        self.cache.clear()
+        self.pages.clear()
 
 
 def legacy_health_scope(scope: TrustedScope) -> HealthScope:
@@ -109,26 +79,113 @@ def _scope(ctx):
     return health_scope(ctx.scope)
 
 
-def _rank(structured, semantic):
-    """按两路名次合并，语义结果优先补足主题之外的相关记录。"""
+def _rank(structured, semantic, recent):
+    """按三路名次合并，语义结果优先补足主题之外的相关记录。"""
     rows, scores = {}, {}
-    for candidates in (structured, semantic):
+    for candidates in (structured, semantic, recent):
         for rank, row in enumerate(candidates, 1):
             rows[row.id] = row
             scores[row.id] = scores.get(row.id, 0) + 1 / (60 + rank)
     return sorted(
         rows.values(), key=lambda row: (-scores[row.id], -row.updated_at.timestamp(), row.id)
-    )[:3]
+    )
 
 
-def _report_item(row: HealthRecord) -> dict:
+def _context_item(row: HealthRecord) -> dict:
     protect(row.item.statement)
     return {
         "kind": row.item.kind,
+        "topic": row.item.topic,
         "source": "本人自述",
         "recorded_at": row.updated_at.isoformat(),
         "statement": row.item.statement,
     }
+
+
+def _trace(event, **fields):
+    capture(event, **fields, _state="metadata_only", _reason="patient_health_memory")
+
+
+def _render(items, status, complete, cursor):
+    payload = {
+        "status": status,
+        "coverage": "complete" if complete else "partial",
+        "has_more": bool(cursor) or status == "budget_exceeded",
+        "next_cursor": cursor,
+        "items": items,
+    }
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    return (
+        "\n<patient_health_memory>\n"
+        + load_template("memory_health_context").text
+        + data
+        + "\n</patient_health_memory>"
+    )
+
+
+def _pack(ctx, session, rows, read, fits, info):
+    """以完整条目为界。续查时保留前页，始终以模型实际可用空间为上限。"""
+    settings = ctx.settings
+    complete = read is not None and read.mode == "complete"
+    page_budget = settings.patient_memory_context_tokens
+    if complete:
+        page_budget = settings.patient_memory_review_tokens
+    elif info["phase"] == "report" or (read and read.memory_only):
+        page_budget = settings.patient_memory_recall_tokens
+    base = read.model_copy(update={"cursor": None}) if read else None
+    page = session.pages.get(read.cursor) if read and read.cursor else None
+    page_number = page[1] if page else 1
+    budget = page_budget * page_number
+    # 已经展示并允许更正的记录才带版本和标识；解读及回问不暴露内部编号。
+    editable = bool(read and not read.memory_only and info["phase"] != "report")
+    items = []
+    used = estimate_tokens(_render([], "success", False, None))
+    for row in rows:
+        item = _context_item(row)
+        if editable:
+            item.update(id=str(row.id), version=row.version)
+        cost = estimate_tokens(item)
+        if used + cost > budget:
+            break
+        items.append(item)
+        used += cost
+
+    token = uuid4().hex
+    context_full = False
+    while True:
+        more = len(items) < len(rows)
+        status = (
+            "success" if items and not context_full else ("budget_exceeded" if rows else "empty")
+        )
+        cursor = token if more and items and read and not context_full else None
+        block = _render(items, status, complete and not more, cursor)
+        over_page = estimate_tokens(block) > budget
+        if not over_page and (fits is None or fits(block)):
+            break
+        if not items:
+            block = ""
+            status = "budget_exceeded"
+            break
+        # 仅超出本页预算时仍可续读。模型剩余空间耗尽时才停止翻页。
+        if not over_page:
+            context_full = True
+        items.pop()
+    if cursor:
+        session.pages[cursor] = (base, page_number + 1)
+    if editable:
+        session.visible = {row.id: row.version for row in rows[: len(items)]}
+    counts = dict(
+        recalled_count=len(rows),
+        injected_count=len(items),
+        budget_excluded_count=len(rows) - len(items),
+        included=bool(items),
+        estimated_tokens=estimate_tokens(block) if block else 0,
+    )
+    _trace("memory.context", **info, **counts, page=page_number, token_budget=budget)
+    _trace("context.memory", **info, **counts, read_status=status, reason=None)
+    if block:
+        protect(block)
+    return block
 
 
 class HealthMemoryService:
@@ -181,169 +238,155 @@ class HealthMemoryService:
         await self._adopt_legacy(ctx, session)
         return session.scope, item
 
-    def saved(self, ctx, memory_id):
+    def saved(self, ctx, record: HealthRecord):
         session = ctx.health_session
-        # 同批可能还要更正另一条已展示的记录，不能使其版本失效。
-        session.visible.pop(memory_id, None)
-        session.report_items.clear()
+        session.visible.pop(record.id, None)
+        session.saved[record.id] = record
+        session.cache.clear()
+        session.pages.clear()
         self._schedule(ctx, session)
 
-    async def _semantic(self, ctx, session):
-        if not self.embedding or self.embedding.paused or _PRIVATE.search(ctx.query):
-            return []
-        if not session.queried:
-            session.queried = True
-            # 当前患者尚无可检索向量时只补索引，避免向外部服务发送本轮问题。
-            available = await self.repository.has_vectors(
-                session.scope, self.embedding.model_key, self.embedding.dim
-            )
-            if _scope(ctx) != session.scope:
-                raise PreferenceError("memory_owner_mismatch")
-            self._schedule(ctx, session)
-            if available:
-                session.vector = await self.embedding.query(ctx.query)
-        if session.vector is None:
-            return []
-        return await self.repository.search(
-            session.scope,
-            self.embedding.model_key,
-            session.vector,
-            ctx.settings.patient_embedding_min_similarity,
-        )
-
-    async def report_items(self, ctx) -> ReportRecall:
-        """仅供本轮报告解读使用，不更新更正权限，不发起向量查询或补索引。"""
-        source = ctx.settings.persistence_backend
+    async def _semantic(self, ctx, session, read, budget):
+        """只编码主 Agent 生成的主题摘要。向量不可用时继续使用结构化结果。"""
+        if not self.embedding or self.embedding.paused:
+            return [], "unavailable"
+        query = read.query or ""
+        if not embedding_allowed(query) or query == ctx.query.strip():
+            return [], "skipped"
         try:
-            if excluded_from_recall(ctx.query, report=True):
-                return ReportRecall("skipped", reason="excluded")
-            if ctx.health_memory_unavailable:
-                if ctx.health_session and ctx.health_session.read_failure:
-                    return ctx.health_session.read_failure
-                return ReportRecall("skipped", reason="unavailable")
-            session = self._session(ctx)
-            read = getattr(ctx, "memory_read", None)
-            if session.report_items and session.report_read == read:
-                return ReportRecall("reused", "session", session.report_items)
-            # 未指定回忆范围时只补充普通目标和习惯，健康自述按主轮已有召回或主动读取范围使用。
-            kinds = read.kinds if read is not None else ("goal", "routine")
-            if not kinds:
-                return ReportRecall("skipped", reason="no_health_categories")
-            budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
-            async with asyncio.timeout(budget):
-                await self._adopt_legacy(ctx, session)
-                rows = await self.repository.by_kind(
-                    session.scope, kinds, topic=read.topic if read is not None else None
+            async with asyncio.timeout(
+                min(budget / 2, ctx.settings.patient_embedding_timeout_seconds)
+            ):
+                available = await self.repository.has_vectors(
+                    session.scope,
+                    self.embedding.model_key,
+                    self.embedding.dim,
+                    kinds=read.allowed_kinds,
                 )
                 if _scope(ctx) != session.scope:
                     raise PreferenceError("memory_owner_mismatch")
-            session.report_read = read
-            session.report_items = [_report_item(row) for row in rows]
-            return ReportRecall("success" if rows else "empty", source, session.report_items)
-        except Exception as exc:
-            failure = _read_failure(exc, source)
-            if failure.status != "skipped":
-                logger.warning("patient report memory read unavailable: %s", failure.reason)
-            return failure
+                self._schedule(ctx, session)
+                if not available:
+                    return [], "unindexed"
+                if query not in session.vectors:
+                    session.vectors[query] = await self.embedding.query(query)
+                rows = await self.repository.search(
+                    session.scope,
+                    self.embedding.model_key,
+                    session.vectors[query],
+                    kinds=read.allowed_kinds,
+                )
+                return rows, "success"
+        except TimeoutError:
+            return [], "timeout"
+        except Exception:
+            return [], "unavailable"
 
-    async def model_context(self, ctx):
-        if not memory_enabled(ctx, HEALTH_TOOL) or ctx.health_memory_unavailable:
+    async def _retrieve(self, ctx, session, read, budget):
+        if read in session.cache:
+            return session.cache[read]
+        started = monotonic()
+        fields = dict(
+            mode=read.mode, categories=read.categories, include_clinical=read.include_clinical
+        )
+        _trace("memory.request", **fields)
+        if read.mode == "complete":
+            structured = await self.repository.by_kind(session.scope, read.kinds, topic=read.topic)
+            rows, semantic, recent, status = structured, [], [], "skipped"
+        else:
+            # 一次有序查询同时提供首选类别和近期补充，不漏掉未生成向量的自述。
+            async with asyncio.TaskGroup() as group:
+                vector = group.create_task(self._semantic(ctx, session, read, budget))
+                recent = await self.repository.by_kind(session.scope, read.allowed_kinds)
+            semantic, status = vector.result()
+            structured = [
+                r
+                for r in recent
+                if r.item.kind in read.kinds and (not read.topic or r.item.topic == read.topic)
+            ]
+            rows = _rank(structured, semantic, recent)
+        _trace("memory.structured", count=len(structured), recent_count=len(recent))
+        _trace("memory.semantic", count=len(semantic), status=status)
+        if status in {"timeout", "unavailable"}:
+            _trace("memory.degraded", reason=status, fallback="structured")
+        _trace(
+            "memory.merge",
+            **fields,
+            merged_count=len(rows),
+            structured_count=len(structured),
+            semantic_count=len(semantic),
+            recent_count=len(recent),
+            elapsed_ms=round(1000 * (monotonic() - started), 2),
+        )
+        session.cache[read] = rows
+        return rows
+
+    async def _candidates(self, ctx, session, reads, budget):
+        await self._adopt_legacy(ctx, session)
+        # 补查的结果优先，保留本轮已要求的不同范围，不重复注入同一记录。
+        selected = {}
+        cached = any(r in session.cache for r in reads)
+        for read in reads:
+            if read.kinds:
+                for row in await self._retrieve(ctx, session, read, budget):
+                    selected.setdefault(row.id, row)
+        if not reads:
+            selected.update(session.saved)
+        if _scope(ctx) != session.scope:
+            raise PreferenceError("memory_owner_mismatch")
+        rows = list(selected.values())
+        # 候选可能来自向量索引或同轮缓存。注入前必须仍是当前患者的有效版本。
+        if rows and (self.embedding or not reads or len(reads) > 1 or cached):
+            rows = await self.repository.current(session.scope, rows)
+        if _scope(ctx) != session.scope:
+            raise PreferenceError("memory_owner_mismatch")
+        return rows
+
+    async def model_context(self, ctx, *, fits=None, report_mode=None):
+        """普通对话、直接解读、出图后解读共用同一读取及装载路径。"""
+        if not memory_enabled(ctx, HEALTH_TOOL):
             return ""
+        read = ctx.memory_read
+        reads = list(
+            dict.fromkeys(
+                r.model_copy(update={"cursor": None}) if r.cursor else r
+                for r in reversed(ctx.memory_reads or ([read] if read else []))
+            )
+        )
+        if not any(r.kinds for r in reads) and not (
+            not reads and ctx.health_session and ctx.health_session.saved
+        ):
+            return ""
+        phase = "report" if report_mode else "agent"
+        info = dict(
+            phase=phase,
+            mode=report_mode or (read.mode if read else "saved"),
+            source=ctx.settings.persistence_backend,
+        )
         try:
             session = self._session(ctx)
             session.visible.clear()
-            session.report_items.clear()
-            # 主动回问按 Agent 指定的类别本地读取。交流风格已从独立快照注入。
-            read = getattr(ctx, "memory_read", None)
-            session.report_read = read
-            if read is not None and not read.kinds:
-                return ""
-            if read is None and not recall_allowed(ctx.query):
-                return ""
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
-                await self._adopt_legacy(ctx, session)
-                if read is not None:
-                    structured = await self.repository.by_kind(
-                        session.scope, read.kinds, topic=read.topic
-                    )
-                    semantic = []
-                else:
-                    topics = topics_for(ctx.query)
-                    structured = (
-                        await self.repository.relevant(session.scope, topics) if topics else []
-                    )
-                    try:
-                        # P2 不得耗尽 P1 的剩余预算。
-                        async with asyncio.timeout(
-                            min(budget / 2, ctx.settings.patient_embedding_timeout_seconds)
-                        ):
-                            semantic = await self._semantic(ctx, session)
-                    except Exception:
-                        logger.warning("patient semantic recall unavailable")
-                        semantic = []
-                if _scope(ctx) != session.scope:
-                    raise PreferenceError("memory_owner_mismatch")
-                rows = _rank(structured, semantic)
-                if rows and self.embedding:
-                    rows = await self.repository.current(session.scope, rows)
+                rows = await self._candidates(ctx, session, reads, budget)
+            return _pack(ctx, session, rows, read, fits, info)
         except Exception as exc:
             ctx.health_memory_unavailable = True
-            failure = _read_failure(exc, ctx.settings.persistence_backend)
-            if ctx.health_session:
-                ctx.health_session.read_failure = failure
-            capture(
+            reason = "read_timeout" if isinstance(exc, TimeoutError) else "read_failed"
+            if isinstance(exc, TypeError):
+                reason = "type_error"
+            _trace(
                 "context.memory",
-                phase="agent",
-                source=failure.source,
-                read_status=failure.status,
-                reason=failure.reason,
+                **info,
+                read_status="timeout" if isinstance(exc, TimeoutError) else "error",
                 included=False,
                 recalled_count=0,
-                _state="metadata_only",
-                _reason="patient_health_memory",
+                injected_count=0,
+                reason=reason,
             )
-            logger.warning("patient health memory read unavailable: %s", failure.reason)
-            return ""
-        if not rows:
-            if read is not None:
-                capture(
-                    "context.memory",
-                    phase="agent",
-                    source=ctx.settings.persistence_backend,
-                    read_status="empty",
-                    included=False,
-                    recalled_count=0,
-                    _state="metadata_only",
-                    _reason="patient_health_memory",
-                )
-            return ""
-        # 单纯回问无需更正记录，不向模型暴露可用于更新的标识。
-        allow_correction = read is None or not read.memory_only
-        if allow_correction:
-            session.visible = {row.id: row.version for row in rows}
-        items = []
-        for row in rows:
-            item = _report_item(row)
-            session.report_items.append(item.copy())
-            if allow_correction:
-                item.update(id=str(row.id), version=row.version)
-            items.append(item)
-        capture(
-            "context.memory",
-            phase="agent",
-            source=ctx.settings.persistence_backend,
-            read_status="success",
-            recalled_count=len(items),
-            included=True,
-            count=len(items),
-            _state="metadata_only",
-            _reason="patient_health_memory",
-        )
-        data = json.dumps(items, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
-        return (
-            "\n<patient_health_memory>\n"
-            + load_template("memory_health_context").text
-            + data
-            + "\n</patient_health_memory>"
-        )
+            _trace("memory.degraded", reason=reason)
+            logger.warning("patient health memory read unavailable: %s", reason)
+            if isinstance(exc, PreferenceError) or not ctx.scope.has_patient:
+                return ""
+            block = _render([], "unavailable", False, None)
+            return block if fits is None or fits(block) else ""

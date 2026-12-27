@@ -67,7 +67,7 @@ class Scrubber:
             self.omitted.append(path)
         return MASK
 
-    def clean(self, obj, path="", depth=0):
+    def clean(self, obj, path="", depth=0, *, memory_read=False):
         if depth > 32:
             return self._omit(path)
         if isinstance(obj, BaseModel):
@@ -75,29 +75,43 @@ class Scrubber:
         if isinstance(obj, dict):
             result = {}
             is_memory = bool(_MEMORY.search(str(obj.get("name", ""))[:128]))
+            # 只处理记忆读取的调用和回执，不掩盖其他业务查询或工具定义。
+            memory_read = memory_read or "read_patient_memory" in (
+                obj.get("name"),
+                obj.get("tool_name"),
+                obj.get("tool"),
+            )
             for k, v in obj.items():
                 key = str(k)
                 normalized = re.sub(r"[^a-z0-9]", "", key.lower())
                 child = f"{path}/{key}"
-                if _PRIVATE.search(normalized) or (
-                    is_memory
-                    and normalized
-                    in {
-                        "args",
-                        "arguments",
-                        "content",
-                        "input",
-                        "proposedargs",
-                        "validatedargs",
-                    }
-                ):
+                private_read = (
+                    memory_read
+                    and v is not None
+                    and normalized in {"query", "cursor", "nextcursor"}
+                )
+                private_write = is_memory and normalized in {
+                    "args",
+                    "arguments",
+                    "content",
+                    "input",
+                    "proposedargs",
+                    "validatedargs",
+                }
+                if private_read or private_write or _PRIVATE.search(normalized):
                     result[key] = self._omit(child)
                 else:
-                    result[key] = self.clean(v, child, depth + 1)
+                    result[key] = self.clean(
+                        v, child, depth + 1, memory_read=memory_read and normalized != "schema"
+                    )
             return result
         if isinstance(obj, (list, tuple, set, frozenset)):
-            return [self.clean(v, f"{path}/{i}", depth + 1) for i, v in enumerate(obj)]
+            return [
+                self.clean(v, f"{path}/{i}", depth + 1, memory_read=memory_read)
+                for i, v in enumerate(obj)
+            ]
         if isinstance(obj, str):
+            raw_read_args = memory_read and path.rsplit("/", 1)[-1] in {"args", "arguments"}
             stripped = obj.lstrip()
             if stripped.startswith(("{", "[")):
                 try:
@@ -106,9 +120,12 @@ class Scrubber:
                     pass
                 else:
                     start = len(self.omitted)
-                    clean = self.clean(parsed, path, depth + 1)
-                    if len(self.omitted) > start or clean != parsed:
+                    clean = self.clean(parsed, path, depth + 1, memory_read=memory_read)
+                    if raw_read_args or len(self.omitted) > start or clean != parsed:
                         return json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+            if raw_read_args:
+                # 无法解析的供应商原始参数也可能带有查询原文或分页游标。
+                return self._omit(path)
             value = obj
             content = any(
                 k in path.split("/")

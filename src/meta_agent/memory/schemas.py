@@ -54,7 +54,9 @@ ALLOWED_VALUES = {
 PreferenceKey = Literal["language", "answer_length", "answer_format", "tone", "emotion"]
 LifestyleTopic = Literal["activity", "sleep", "diet", "other"]
 ClinicalTopic = Literal["condition", "allergy", "symptom", "medication"]
-PersonalCategory = Literal["preferences", "habits", "goals"]
+MemoryCategory = Literal["preference", "routine", "goal", ClinicalTopic]
+_LEGACY_PERSONAL = {"preferences": "preference", "habits": "routine", "goals": "goal"}
+_CLINICAL = get_args(ClinicalTopic)
 
 
 class Preference(BaseModel):
@@ -101,43 +103,81 @@ class Preference(BaseModel):
 
 
 class MemoryReadArgs(BaseModel):
-    """只提供读取范围。患者、租户、空间和读取内容由本轮可信上下文决定。"""
+    """Agent 指定检索意图。患者及授权边界仅来自本轮可信上下文。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 
-    category: Literal[PersonalCategory, "health", "all"]
-    topic: Literal[PreferenceKey, "voice", LifestyleTopic, ClinicalTopic] | None = Field(
-        default=None, description="单类内按需缩小范围。voice 合查语气和音色情感"
+    query: str | None = Field(
+        default=None, max_length=240, description="用于语义检索的短摘要，省略身份信息和凭证"
     )
-    also: PersonalCategory | None = Field(
-        default=None, description="明确同时问两类非医疗信息时指定第二类，不与 topic 或 all 合用"
+    categories: tuple[MemoryCategory, ...] = Field(
+        default=(), description="可多选。相关检索时优先，完整回顾时限定范围。留空查允许的类别"
+    )
+    mode: Literal["relevant", "complete"] = Field(
+        default="relevant", description="通常查相关记忆，明确要求完整回顾时用 complete"
+    )
+    include_clinical: bool = Field(
+        default=False, strict=True, description="本轮需要本人医疗自述时开启"
+    )
+    topic: Literal[PreferenceKey, "voice", LifestyleTopic, ClinicalTopic] | None = Field(
+        default=None, description="按需细分主题。preference 下的 voice 合查语气和音色情感"
+    )
+    cursor: str | None = Field(
+        default=None, min_length=1, description="继续读取时原样使用本轮返回的游标"
     )
     memory_only: bool = Field(
         default=True, strict=True, description="同轮还需要业务操作或建议时为 false"
     )
 
-    @model_validator(mode="after")
-    def validate_topic(self):
-        if self.also is not None and (
-            self.category not in get_args(PersonalCategory)
-            or self.category == self.also
-            or self.topic is not None
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_scope(cls, value):
+        """旧工具调用只查指定类别。将它们映射为精确范围，不向新模型暴露旧参数。"""
+        if not isinstance(value, dict) or "category" not in value:
+            return value
+        if value.keys() - {"category", "also", "topic", "memory_only"}:
+            raise ValueError("invalid_memory_categories")
+        data = value.copy()
+        category, also, topic = data.pop("category"), data.pop("also", None), data.get("topic")
+        if also is not None and (
+            not isinstance(also, str)
+            or also not in _LEGACY_PERSONAL
+            or category == also
+            or topic is not None
         ):
             raise ValueError("invalid_memory_categories")
-        topics = {
-            "preferences": (*get_args(PreferenceKey), "voice"),
-            "habits": get_args(LifestyleTopic),
-            "goals": get_args(LifestyleTopic),
-            "health": get_args(ClinicalTopic),
-            "all": (),
-        }
-        if self.topic is not None and self.topic not in topics[self.category]:
+        if category == "health" and also is None:
+            if topic is not None and topic not in _CLINICAL:
+                raise ValueError("invalid_memory_topic")
+            data["include_clinical"] = True
+            data["categories"] = (topic,) if topic else _CLINICAL
+        elif category == "all" and also is None and topic is None:
+            data["categories"] = tuple(_LEGACY_PERSONAL.values())
+        elif isinstance(category, str) and category in _LEGACY_PERSONAL:
+            data["categories"] = tuple(_LEGACY_PERSONAL[k] for k in (category, also) if k)
+        else:
+            raise ValueError("invalid_memory_categories")
+        return {**data, "mode": "complete"}
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if not self.include_clinical and any(k in _CLINICAL for k in self.categories):
+            raise ValueError("clinical_scope_required")
+        if self.topic is None:
+            return self
+        if self.topic in get_args(LifestyleTopic):
+            valid = bool(self.categories) and set(self.categories) <= {"routine", "goal"}
+        elif self.topic in _CLINICAL:
+            valid = self.categories == (self.topic,)
+        else:
+            valid = self.categories == ("preference",)
+        if not valid:
             raise ValueError("invalid_memory_topic")
         return self
 
     @property
     def preference_keys(self) -> tuple[str, ...]:
-        if self.category not in ("preferences", "all") and self.also != "preferences":
+        if self.categories and "preference" not in self.categories:
             return ()
         if self.topic == "voice":
             return ("tone", "emotion")
@@ -145,13 +185,20 @@ class MemoryReadArgs(BaseModel):
 
     @property
     def kinds(self) -> tuple[str, ...]:
-        if self.category == "health":
-            return (self.topic,) if self.topic else get_args(ClinicalTopic)
-        return tuple(
-            kind
-            for category, kind in (("habits", "routine"), ("goals", "goal"))
-            if self.category in (category, "all") or self.also == category
-        )
+        """优先查询的本人自述类别，回复风格单独读取。"""
+        if not self.categories:
+            return self._permitted
+        return tuple(dict.fromkeys(k for k in self.categories if k != "preference"))
+
+    @property
+    def _permitted(self) -> tuple[str, ...]:
+        return ("routine", "goal", *_CLINICAL) if self.include_clinical else ("routine", "goal")
+
+    @property
+    def allowed_kinds(self) -> tuple[str, ...]:
+        if self.mode == "complete" or not self.kinds:
+            return self.kinds
+        return self._permitted
 
 
 class MemoryArgs(BaseModel):

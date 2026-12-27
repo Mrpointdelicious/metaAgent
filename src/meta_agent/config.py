@@ -187,6 +187,9 @@ class Settings(BaseSettings):
     agent_system_prompt: str = Field(default="", repr=False)
     # 普通患者长期偏好及获授权的本人自述。向量配置留空时保留主题查询。
     patient_memory_enabled: bool = False
+    patient_memory_context_tokens: int = Field(default=2048, ge=128)
+    patient_memory_recall_tokens: int = Field(default=4096, ge=128)
+    patient_memory_review_tokens: int = Field(default=8192, ge=128)
     patient_memory_timeout_seconds: float = Field(default=3.0, ge=0.1, le=30)
     patient_embedding_url: str = ""
     patient_embedding_api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
@@ -194,7 +197,6 @@ class Settings(BaseSettings):
     patient_embedding_revision: str = Field(default="", max_length=128)
     patient_embedding_dim: int = Field(default=1024, ge=1, le=16000)
     patient_embedding_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
-    patient_embedding_min_similarity: float = Field(default=0.65, ge=0, le=1)
 
     persistence_backend: Literal["memory", "postgres"] = "memory"
     postgres_dsn: str = ""

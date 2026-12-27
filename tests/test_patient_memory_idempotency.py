@@ -17,7 +17,11 @@ from meta_agent.memory.health_store import InMemoryHealthRepository, PostgresHea
 from meta_agent.memory.schemas import PreferenceError
 from tests.helpers.runtime import runtime
 from tests.infrastructure.test_health_store import DSN, GOAL, _save, _scope
-from tests.test_patient_health_memory import VECTORS, receipt, save, talk
+from tests.test_patient_health_memory import VECTORS, read_memory, receipt, save, talk
+
+
+def before_edit():
+    return read_memory("habits", memory_only=False)
 
 
 def test_repeated_statement_keeps_receipt_version_and_embedding_until_corrected(monkeypatch):
@@ -35,25 +39,30 @@ def test_repeated_statement_keeps_receipt_version_and_embedding_until_corrected(
 
             for i, action in enumerate(
                 [
-                    save(old, topic="sleep"),
-                    save(old, previous=first, topic="sleep"),
-                    save(old[:-1], previous=first, topic="sleep"),
+                    save(old, topic="sleep", call_id="retry"),
+                    save(old, previous=first, topic="sleep", call_id="retry"),
+                    save(old[:-1], previous=first, topic="sleep", call_id="retry"),
                 ]
             ):
-                repeated = receipt(await talk(c, query, f"retry-{i}", action))
+                repeated = receipt(await talk(c, query, f"retry-{i}", before_edit(), action))
                 assert repeated == dict(
                     first, code="unchanged", change="unchanged", previous_version=1
                 )
-            # 本轮问题可独立生成查询向量，但已入库的相同原句不应重复编码。
-            assert all(set(call.args[0]) == {query} for call in encoder.await_args_list)
+            encoder.assert_not_awaited()
 
             changed = receipt(
-                await talk(c, "更正一下，" + new, "edit", save(new, previous=first, topic="sleep"))
+                await talk(
+                    c,
+                    "更正一下，" + new,
+                    "edit",
+                    before_edit(),
+                    save(new, previous=first, topic="sleep", call_id="edit"),
+                )
             )
             assert changed == dict(first, version=2, previous_version=1, change="updated")
             assert any(new in call.args[0] for call in encoder.await_args_list)
-            recalled = await talk(c, "我平常午休多长时间？", "read")
-            prompt = recalled.seen[0][0].content
+            recalled = await talk(c, "我平常午休多长时间？", "read", read_memory("habits"))
+            prompt = recalled.seen[-1][0].content
             assert new in prompt and old not in prompt
 
     asyncio.run(check())
@@ -63,8 +72,6 @@ def test_unchanged_receipt_can_repair_missing_vector(monkeypatch):
     async def check():
         async with runtime(**VECTORS) as (c, _):
             health = c.patient_memory.health
-            # 隔离查询阶段的自动补索引，仅验证写入后的重试。
-            monkeypatch.setattr(health, "_semantic", AsyncMock(return_value=[]))
             encoder = AsyncMock(side_effect=TimeoutError)
             monkeypatch.setattr(health.embedding, "_encode", encoder)
             text = "我平时吃低盐饮食"
@@ -74,7 +81,13 @@ def test_unchanged_receipt_can_repair_missing_vector(monkeypatch):
             encoder.return_value = [[1, 0]]
             for rid in ("retry", "indexed"):
                 repeated = receipt(
-                    await talk(c, text, rid, save(text, previous=first, topic="diet"))
+                    await talk(
+                        c,
+                        text,
+                        rid,
+                        before_edit(),
+                        save(text, previous=first, topic="diet", call_id="retry"),
+                    )
                 )
                 assert repeated["code"] == "unchanged" and repeated["version"] == 1
             encoder.assert_awaited_once_with([text])

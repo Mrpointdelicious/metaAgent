@@ -188,7 +188,14 @@ def test_unchanged_receipt_does_not_confirm_another_write():
             await c.application.execute(request(HABIT, scope=S))
             saved = receipt(original)
             assert saved["code"] == "saved"
-            repeat = activate(c, [save(HABIT, previous=saved), AIMessage("[[memory_result]]")])
+            repeat = activate(
+                c,
+                [
+                    read_memory("habits", memory_only=False),
+                    save(HABIT, previous=saved, call_id="save"),
+                    AIMessage("[[memory_result]]"),
+                ],
+            )
             run = await c.application.execute(request(HABIT, "r2", scope=S))
             assert receipt(repeat)["code"] == "unchanged"
             text = answers(run.record).removeprefix("[Answer:]")

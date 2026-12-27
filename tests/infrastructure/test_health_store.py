@@ -132,11 +132,39 @@ async def _vectors(repo, scope, row):
     return fresh
 
 
+async def _recall_range(repo, scope):
+    model = "synthetic:scope:2d"
+    kinds = ("routine",)
+    # 医疗自述与查询向量最接近，但不能占用日常习惯的候选名额。
+    allergy = await _save(repo, scope, HealthItem("allergy", "allergy", "我对芒果过敏", "run-e"))
+    assert await repo.index(scope, allergy, model, [1, 0])
+    assert not await repo.has_vectors(scope, model, 2, kinds=kinds)
+    habits = []
+    for i in range(13):
+        item = HealthItem("routine", "diet", f"饮食习惯 {i}", f"run-{i}")
+        habit = await _save(repo, scope, item)
+        assert await repo.index(scope, habit, model, [i - 6, 1])
+        habits.append(habit)
+
+    rows = await repo.by_kind(scope, kinds, topic="diet")
+    assert {row.id for row in rows} == {row.id for row in habits}
+    assert await repo.relevant(scope, ("diet",)) == rows
+    assert await repo.by_kind(scope, kinds, topic="diet", limit=4) == rows[:4]
+    assert await repo.has_vectors(scope, model, 2, kinds=kinds)
+    assert not await repo.has_vectors(scope, model, 2, kinds=())
+    assert await repo.search(scope, model, [1, 0], kinds=()) == []
+    assert await repo.search(scope, model, [1, 0], kinds=kinds) == habits[::-1]
+    assert await repo.search(scope, model, [1, 0], kinds=kinds, limit=1) == [habits[-1]]
+    assert await repo.search(scope, model, [1, 0], 0.99) == [allergy]
+    assert await repo.search(_scope(), model, [1, 0], kinds=kinds) == []
+
+
 def test_memory_health_store():
     async def check():
         repo = InMemoryHealthRepository()
         scope = _scope()
         await _vectors(repo, scope, await _sources(repo, scope))
+        await _recall_range(repo, scope)
 
     asyncio.run(check())
 
@@ -210,6 +238,7 @@ def test_postgres_health_store(vector):
                     assert await cur.fetchone() is None
                 assert not await repo.index(scope, refreshed, MODEL, [0, 1])
                 assert await repo.current(scope, [refreshed]) == []
+                await _recall_range(repo, scope)
             finally:
                 async with pool.connection() as conn:
                     await conn.execute(

@@ -23,7 +23,6 @@ from meta_agent.app import create_app
 from meta_agent.contracts import DomainError
 from meta_agent.flows.default import Flow
 from meta_agent.memory.context import project_preference_history, without_health_calls
-from meta_agent.memory.health import topics_for
 from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, MemoryReadArgs, memory_enabled
 from meta_agent.memory.service import build_health_tool
 from meta_agent.orchestration.capabilities import bind_access_scope, denial
@@ -49,6 +48,7 @@ VECTORS = dict(
 )
 HABIT = "我平时只能在晚饭后锻炼"
 PARAPHRASE = "我想恢复体能，怎么安排时间才容易坚持？"
+ACTIVITY_QUERY = "日常锻炼的时间和习惯"
 
 
 def save(statement, kind="routine", previous=None, *, topic=None, eligible=True, call_id="call-1"):
@@ -72,6 +72,22 @@ def save(statement, kind="routine", previous=None, *, topic=None, eligible=True,
 
 def read_memory(category, **kwargs):
     return tool_call("read_patient_memory", {"category": category, **kwargs})
+
+
+def recall_activity(query=ACTIVITY_QUERY, *, memory_only=True):
+    return tool_call(
+        "read_patient_memory",
+        {"categories": ["routine"], "query": query, "memory_only": memory_only},
+        call_id="activity-read",
+    )
+
+
+def recall_allergy(*, memory_only=True):
+    return tool_call(
+        "read_patient_memory",
+        {"categories": ["allergy"], "include_clinical": True, "memory_only": memory_only},
+        call_id="allergy-read",
+    )
 
 
 def receipt(model):
@@ -178,8 +194,10 @@ def test_health_memory_via_patient_chat(settings, auth_headers, monkeypatch, sig
             [
                 save(HABIT),
                 AIMessage("已保存。"),
+                recall_activity(),
                 AIMessage("已找到。"),
                 AIMessage("无记录。"),
+                *([] if signed else [recall_activity(memory_only=False)]),
                 AIMessage("无记录。"),
             ]
         )
@@ -231,7 +249,11 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
             assert first in saved.seen[-1][0].content
             ambiguous = "我还对花生过敏"
             more = await talk(
-                c, ambiguous, "add", save(ambiguous, "allergy", result, eligible=False)
+                c,
+                ambiguous,
+                "add",
+                recall_allergy(memory_only=False),
+                save(ambiguous, "allergy", result, eligible=False),
             )
             assert receipt(more)["status"] == "error"
             assert "confirmation_required" not in str(saved.seen)
@@ -239,12 +261,19 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
             assert repeat == dict(result, code="unchanged", change="unchanged", previous_version=1)
             corrected = "我没有青霉素过敏史"
             second = await talk(
-                c, "更正一下，" + corrected, "c", save(corrected, "allergy", result)
+                c,
+                "更正一下，" + corrected,
+                "c",
+                recall_allergy(memory_only=False),
+                save(corrected, "allergy", result),
             )
             updated = receipt(second)
             assert updated["memory_id"] == result["memory_id"] and updated["version"] == 2
+            assert first in second.seen[1][0].content
             assert first not in second.seen[-1][0].content
-            stale = await talk(c, first, "d", save(first, "allergy", result))
+            stale = await talk(
+                c, first, "d", recall_allergy(memory_only=False), save(first, "allergy", result)
+            )
             assert receipt(stale)["code"] == "memory_version_conflict"
 
             for i, other in enumerate(
@@ -267,18 +296,22 @@ def test_health_write_no_confirmation_scoped_recall_update_and_m2():
                     replace(S, role="clinician"),
                 )
             ):
-                model = await talk(c, "我之前说过什么过敏情况？", f"p{i}", scope=other)
+                denied = other is SCOPE or other.role != "patient"
+                actions = () if denied else (recall_allergy(),)
+                model = await talk(c, "我之前说过什么过敏情况？", f"p{i}", *actions, scope=other)
                 assert corrected not in str(model.seen)
-                if other is SCOPE or other.role != "patient":
+                if denied:
                     assert HEALTH_TOOL not in model.seen_tools[0]
+                    assert "read_patient_memory" not in model.seen_tools[0]
 
             ctx = context(c, "我之前说过什么过敏情况？", scope=bind_access_scope(S, c.settings))
             trace = trace_for(ctx)
-            model = activate(c, [AIMessage("按已知情况答复。")])
+            model = activate(c, [recall_allergy(), AIMessage("按已知情况答复。")])
             with trace.bind():
                 await Flow(c.application).execute(ctx)
-            assert corrected in model.seen[0][0].content
-            assert "本人自述" in model.seen[0][0].content
+            assert corrected not in model.seen[0][0].content
+            assert corrected in model.seen[-1][0].content
+            assert "本人自述" in model.seen[-1][0].content
             raw = json.dumps(trace.records, ensure_ascii=False)
             assert corrected not in raw and "<patient_health_memory>" not in raw
             assert "[restricted_memory]" in raw
@@ -308,8 +341,8 @@ def test_rejected_tool_arguments_do_not_write_even_if_model_calls_tool():
                 ]
             ):
                 assert receipt(await talk(c, query, str(i), call))["status"] == "error"
-            reader = await talk(c, "我有糖尿病史吗？", "read")
-            assert "<patient_health_memory>" not in reader.seen[0][0].content
+            reader = await talk(c, "我有糖尿病史吗？", "read", read_memory("health"))
+            assert '"statement":"我有糖尿病"' not in reader.seen[-1][0].content
 
     asyncio.run(check())
 
@@ -340,27 +373,39 @@ def test_live_semantic_recall_once_per_turn_and_failure_fallback():
             assert receipt(written)["status"] == "success"
             assert HABIT in calls  # 与持久化的摘要相同，不从本轮问题补回标点。
             calls.clear()
-            assert not topics_for(PARAPHRASE)
-            model = await talk(c, PARAPHRASE, "semantic", tool_call(TOOL_NAME, preference()))
-            assert calls == [PARAPHRASE]
-            assert len(model.seen) == 2
-            for step in model.seen:
+            model = await talk(
+                c,
+                PARAPHRASE,
+                "semantic",
+                recall_activity(memory_only=False),
+                tool_call(TOOL_NAME, preference()),
+            )
+            assert calls == [ACTIVITY_QUERY]
+            assert len(model.seen) == 3
+            assert HABIT not in model.seen[0][0].content
+            for step in model.seen[1:]:
                 assert HABIT in step[0].content
             calls.clear()
-            other = await talk(c, PARAPHRASE, "space", scope=replace(S, space_id="new"))
+            other = await talk(
+                c, PARAPHRASE, "space", recall_activity(), scope=replace(S, space_id="new")
+            )
             assert HABIT not in str(other.seen)
-            calls.clear()
+            assert not calls
             for i, query in enumerate(
-                ("你好", "帮我打开聊天记录", "下载健康报告", "运动 token=123")
+                ("你好", "帮我打开聊天记录", "下载健康报告", "运动 token=123", PARAPHRASE)
             ):
                 model = await talk(c, query, f"skip{i}")
                 assert HABIT not in str(model.seen)
+            for i, summary in enumerate((None, "", PARAPHRASE, "运动 token=123", "密码为1234")):
+                local = await talk(c, PARAPHRASE, f"local{i}", recall_activity(summary))
+                assert HABIT in local.seen[-1][0].content
+            complete = await talk(c, PARAPHRASE, "complete", read_memory("habits"))
+            assert HABIT in complete.seen[-1][0].content
             assert not calls
             emb.query = AsyncMock(side_effect=TimeoutError)
-            fallback = await talk(c, "平常怎么锻炼？", "fallback")
-            assert HABIT in fallback.seen[0][0].content
-            missing = await talk(c, PARAPHRASE, "timeout")
-            assert HABIT not in missing.seen[0][0].content
+            fallback = await talk(c, PARAPHRASE, "fallback", recall_activity())
+            emb.query.assert_awaited_once_with(ACTIVITY_QUERY)
+            assert HABIT in fallback.seen[-1][0].content
 
     asyncio.run(check())
 
@@ -373,10 +418,9 @@ def test_recalled_habit_is_not_a_general_knowledge_question(monkeypatch):
             habit = "我每天晚饭后散步半小时来提升体能"
             await talk(c, habit, "save", save(habit))
             query = "我每天晚饭后花半小时提升体能的生活习惯是什么？"
-            assert not topics_for(query)
-            personal = await talk(c, query, "personal", read_memory("habits"))
+            personal = await talk(c, query, "personal", recall_activity())
             prompt = personal.seen[0][0].content
-            assert habit in prompt and load_template("memory_knowledge").text in prompt
+            assert habit not in prompt and load_template("memory_knowledge").text in prompt
             assert "本轮用户输入是介绍" not in prompt
             assert "search_knowledge" not in personal.seen_tools[-1]
             assert habit in personal.seen[-1][0].content
@@ -416,16 +460,16 @@ def test_siliconflow_outage_is_invisible_to_agent_and_preserves_p1(caplog):
             emb._client = mock
             assert receipt(await talk(c, HABIT, "seed", save(HABIT)))["status"] == "success"
             question = "我平时怎么锻炼？"
-            fallback = await talk(c, question, "offline")
-            assert emb.paused and HABIT in fallback.seen[0][0].content
+            fallback = await talk(c, question, "offline", recall_activity())
+            assert emb.paused and HABIT in fallback.seen[-1][0].content
             assert {HEALTH_TOOL, TOOL_NAME}.issubset(fallback.seen_tools[0])
             assert HABIT not in str((await talk(c, PARAPHRASE, "no-semantic")).seen)
             second = "我通常晚上十点睡觉"
             saved = await talk(c, second, "save", save(second, topic="sleep"))
             assert receipt(saved)["status"] == "success"
-            reader = await talk(c, "我平时几点睡觉？", "read")
-            assert second in reader.seen[0][0].content
-            assert calls == [[HABIT], [question]]
+            reader = await talk(c, "我平时几点睡觉？", "read", recall_activity("就寝时间"))
+            assert second in reader.seen[-1][0].content
+            assert calls == [[HABIT], [ACTIVITY_QUERY]]
             prompt = str([m.seen for m in (fallback, saved, reader)])
             for marker in ("30001", "private provider error", "synthetic-embedding-key"):
                 assert marker not in prompt and marker not in caplog.text
@@ -535,8 +579,8 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
             c = await create_container(settings)
             try:
                 c.application.backend = Backend()
-                model = await talk(c, PARAPHRASE, "pg-read", scope=scope)
-                assert HABIT in model.seen[0][0].content
+                model = await talk(c, PARAPHRASE, "pg-read", recall_activity(), scope=scope)
+                assert HABIT in model.seen[-1][0].content
                 recall = await talk(
                     c,
                     "我有哪些运动习惯？",
@@ -553,8 +597,8 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
                     "UPDATE memory.patient_health_memory SET state='inactive' WHERE memory_id=%s",
                     (memory_id,),
                 )
-                model = await talk(c, PARAPHRASE, "pg-hidden", scope=scope)
-                assert HABIT not in model.seen[0][0].content
+                model = await talk(c, PARAPHRASE, "pg-hidden", recall_activity(), scope=scope)
+                assert HABIT not in str(model.seen)
             finally:
                 await c.close()
                 await conn.execute(
@@ -564,7 +608,7 @@ def test_postgres_agent_round_trip_and_vector_after_restart(monkeypatch):
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
 
 
-def test_health_history_projection_preserves_m1_and_capped_context():
+def test_health_history_projection_preserves_m1_and_all_four_requested_habits():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
             items = [f"我每周散步{n}次" for n in range(1, 5)]
@@ -576,16 +620,16 @@ def test_health_history_projection_preserves_m1_and_capped_context():
                 assert history.turns[-1]["user"] == text
                 assert history.turns[-1]["assistant"] == "明白了。"
                 assert HEALTH_TOOL not in str(history.agent_messages)
-            model = await talk(c, "运动习惯怎么样？", "limit")
-            prompt = model.seen[0][0].content
-            assert items[0] not in prompt
-            assert all(text in prompt for text in items[1:])
+            read = tool_call("read_patient_memory", {"mode": "complete", "categories": ["routine"]})
+            model = await talk(c, "请列出全部运动习惯。", "all-four", read)
+            prompt = model.seen[-1][0].content
+            assert all(text in prompt for text in items)
             assert "<patient_health_memory>" in prompt
 
     asyncio.run(check())
 
 
-def test_unavailable_vector_index_runs_topics_without_an_embedding_request(monkeypatch):
+def test_unavailable_vector_index_keeps_explicit_structured_recall(monkeypatch):
     from meta_agent.memory.health_store import InMemoryHealthRepository
 
     async def unavailable(self):
@@ -597,8 +641,8 @@ def test_unavailable_vector_index_runs_topics_without_an_embedding_request(monke
         async with runtime(**VECTORS) as (c, _):
             assert c.patient_memory.health.embedding is None
             assert receipt(await talk(c, HABIT, "write", save(HABIT)))["status"] == "success"
-            model = await talk(c, "我平时怎么锻炼？", "read")
-            assert HABIT in model.seen[0][0].content
+            model = await talk(c, "我平时怎么锻炼？", "read", recall_activity())
+            assert HABIT in model.seen[-1][0].content
 
     asyncio.run(check())
 
@@ -622,12 +666,17 @@ def test_scoped_recall_keeps_the_available_source_when_the_other_is_down(monkeyp
             await talk(c, "以后说简短点", "length", tool_call(TOOL_NAME, preference()))
             with monkeypatch.context() as patch:
                 failed = AsyncMock(side_effect=RuntimeError("private failure"))
-                patch.setattr(c.patient_memory.health.repository, "relevant", failed)
+                patch.setattr(c.patient_memory.health.repository, "by_kind", failed)
                 model = await talk(
                     c, "聊运动时我喜欢什么回复方式？", "style", read_memory("preferences")
                 )
+                failed.assert_not_awaited()
+                assert '"value":"short"' in model.seen[-1][0].content
+                model = await talk(
+                    c, "习惯和回复偏好呢？", "mixed", read_memory("habits", also="preferences")
+                )
                 failed.assert_awaited_once()
-                assert HEALTH_TOOL not in model.seen_tools[0]
+                assert HABIT not in str(model.seen)
                 assert '"value":"short"' in model.seen[-1][0].content
                 assert "private failure" not in str(model.seen)
             failed = AsyncMock(side_effect=RuntimeError("private failure"))
@@ -657,7 +706,8 @@ def test_agent_can_request_only_own_habits_in_fresh_conversation_without_embeddi
                 assert fact not in model.seen[0][0].content
                 assert fact in model.seen[-1][0].content
                 assert private not in model.seen[-1][0].content
-                assert "read_patient_memory" not in model.seen_tools[-1]
+                assert "read_patient_memory" in model.seen_tools[-1]
+                assert {TOOL_NAME, HEALTH_TOOL}.isdisjoint(model.seen_tools[-1])
                 assert all(fact not in str(m.content) for m in model.seen[-1][1:])
             other = await talk(
                 c,
@@ -702,7 +752,7 @@ def test_agent_can_recall_style_and_habits_without_disclosing_medical_facts():
                 assert ('"key":"answer_length","value":"short"' in prompt) == explicit
                 assert ('"key":"tone","value":"warm"' in prompt) == explicit
                 assert {fact for fact in (habit, goal, allergy) if fact in prompt} == expected
-                assert "read_patient_memory" not in model.seen_tools[-1]
+                assert "read_patient_memory" in model.seen_tools[-1]
                 assert {TOOL_NAME, HEALTH_TOOL}.isdisjoint(model.seen_tools[-1])
                 assert "search_knowledge" not in model.seen_tools[-1]
                 assert all(habit not in str(m.content) for m in model.seen[-1][1:])
@@ -725,7 +775,7 @@ def test_agent_can_recall_style_and_habits_without_disclosing_medical_facts():
     asyncio.run(check())
 
 
-def test_recall_filters_by_topic_before_limit_and_keeps_style_private():
+def test_complete_recall_filters_by_topic_and_keeps_style_private():
     async def check():
         async with runtime(patient_memory_enabled=True) as (c, _):
             diet = "我下午习惯喝豆浆。"

@@ -49,9 +49,14 @@ def test_legacy_text_preserved(key):
 @pytest.mark.parametrize("key", registry.MEMORY_KEYS)
 def test_memory_templates_have_no_role_or_style_branch(key):
     template = load_template(key)
-    assert template.version == (
-        "1.0.1" if key in {"memory_health_guidance", "memory_read_tool"} else "1.0.0"
-    )
+    retrieval = {
+        "memory_health_guidance",
+        "memory_health_context",
+        "memory_preference_context",
+        "memory_read",
+        "memory_read_tool",
+    }
+    assert template.version == ("1.1.0" if key in retrieval else "1.0.0")
     assert load_template(key, "1.0.0").version == "1.0.0"
     assert key not in registry.PROMPT_KEYS
     assert template.text.strip() and template.text == template.preference_text

@@ -225,7 +225,7 @@ def tool_allowed(ctx, name):
     read = getattr(ctx, "memory_read", None)
     if name in MEMORY_TOOLS and read is not None and read.memory_only:
         return False
-    if name == "read_patient_memory" and (read is not None or not _memory_read_available(ctx)):
+    if name == "read_patient_memory" and not _memory_read_available(ctx):
         return False
     if name == MEMORY_TOOL_NAME and (not memory_enabled(ctx) or ctx.preference_unavailable):
         return False
@@ -406,16 +406,20 @@ async def _adapter(ctx, name, args, tid):
     if name == "read_patient_memory":
         # 工具消息仅确认读取范围，不把患者数据放入工具回执、历史或 Trace。
         read = MemoryReadArgs.model_validate(args)
+        if read.cursor:
+            session = ctx.health_session
+            page = session.pages.get(read.cursor) if session else None
+            if page is None:
+                raise DomainError("invalid_cursor", "请重新选择本轮要读取的范围。")
+            read = page[0].model_copy(update={"cursor": read.cursor})
         if not _memory_read_available(ctx, read):
             raise DomainError(
                 "memory_not_available", "当前无法确认所问内容。", outcome="unavailable"
             )
         async with ctx.tool_slot():
-            if ctx.memory_read is not None:
-                raise DomainError(
-                    "already_requested", "本轮已请求读取记忆。", outcome="unsupported"
-                )
             ctx.memory_read = read
+            if read not in ctx.memory_reads:
+                ctx.memory_reads.append(read)
         return TaskResult(
             task_id=tid,
             message="已请求按所选范围读取。请依据本轮私有上下文回答。",

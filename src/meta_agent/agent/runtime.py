@@ -140,19 +140,11 @@ class RoleContextMiddleware(AgentMiddleware):
                 hospital_ops=route.hospital_ops and "hospital.metrics" in profile.capabilities,
             )
         with span("context", "agent_context"):
-            built = await model_context(
-                ctx, request.messages, self.memory_service, generated_report=generated
-            )
+            built = await model_context(ctx, request.messages, self.memory_service)
         # 两个记忆数据源在组装上下文时分别确认可用性，再按本轮状态选择工具。
         tools = available_tools(ctx, request.tools)
         if generated:
-            already_read = any(
-                task.outputs.get("tool_name") == "read_patient_memory"
-                for task in ctx.record.results.values()
-            )
-            tools = [
-                tool for tool in tools if tool.name == "read_patient_memory" and not already_read
-            ]
+            tools = [tool for tool in tools if tool.name == "read_patient_memory"]
         if self.memory_service is None:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
         if self.memory_service is None or self.memory_service.health is None:
@@ -280,14 +272,6 @@ class RoleContextMiddleware(AgentMiddleware):
             ],
         }
         token_estimate = estimate_tokens(model_input)
-        if token_estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens:
-            for block in private_blocks.copy():
-                if block.startswith("\n<patient_health_memory>"):
-                    private_blocks.remove(block)
-                    prompt = prompt.replace(block, "")
-                    ctx.health_session.visible.clear()
-                    ctx.health_session.report_items.clear()
-                    token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         basic = patient_basic_prompt(ctx)
         if (
             basic
@@ -312,6 +296,19 @@ class RoleContextMiddleware(AgentMiddleware):
             elif generated and prompt == before_report:
                 raise DomainError("agent_context_overflow", "报告解读上下文预算不足。")
             token_estimate = estimate_tokens({**model_input, "prompt": prompt})
+        elif profile.role == "patient" and self.memory_service and self.memory_service.health:
+            # 在业务证据、工具和历史都就绪后，按实际余量装入私有记忆。
+            limit = ctx.settings.model_context_tokens - ctx.settings.planner_max_tokens
+            block = await self.memory_service.health.model_context(
+                ctx,
+                fits=lambda block: (
+                    estimate_tokens({**model_input, "prompt": prompt + block}) <= limit
+                ),
+            )
+            if block:
+                private_blocks.append(block)
+                prompt += block
+                token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         context_seq = None
         if active():
             selected = [t.name for t in tools]
@@ -664,6 +661,7 @@ class SingleAgentRuntime:
         finally:
             CURRENT_RUN.reset(token)
             ctx.memory_read = None
+            ctx.memory_reads.clear()
             ctx.preference_read_hit = False
             ctx.memory_receipts.clear()
             ctx.memory_attempts.clear()

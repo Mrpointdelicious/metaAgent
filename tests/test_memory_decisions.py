@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from meta_agent.memory.schemas import HEALTH_TOOL, TOOL_NAME, PreferenceError
 from tests.helpers.runtime import answers, request, runtime
 from tests.test_health_statements import claim
-from tests.test_patient_health_memory import S, receipt, save, talk
+from tests.test_patient_health_memory import S, read_memory, receipt, save, talk
 from tests.test_patient_memory import activate, preference
 from tests.test_single_agent import tool_call
 
@@ -85,8 +85,8 @@ def test_failed_tool_closes_for_turn_even_if_model_rewrites_arguments(monkeypatc
             again = await talk(c, fact, "new-run", save(fact, topic="diet"))
             assert receipt(again)["code"] == "saved"
             write.assert_awaited_once()
-            read = await talk(c, "我的饮食习惯？", "read")
-            assert fact in read.seen[0][0].content
+            read = await talk(c, "我的饮食习惯？", "read", read_memory("habits"))
+            assert fact in read.seen[-1][0].content
 
     asyncio.run(check())
 

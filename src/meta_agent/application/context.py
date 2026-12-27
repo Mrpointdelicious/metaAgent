@@ -88,7 +88,8 @@ class RunContext:
     # Runtime-only preference access; never serialized into conversation history or evidence.
     preference_owner: str | None = None
     preference_snapshot: Any = field(default=None, repr=False)
-    memory_read: "MemoryReadArgs | None" = None
+    memory_read: "MemoryReadArgs | None" = field(default=None, repr=False)
+    memory_reads: list["MemoryReadArgs"] = field(default_factory=list, repr=False)
     preference_read_hit: bool = False
     preference_unavailable: bool = False
     health_session: "HealthSession | None" = field(default=None, repr=False)

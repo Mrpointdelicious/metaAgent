@@ -126,8 +126,8 @@ def _without_write_proof(ctx, *, english=False) -> str:
     if (
         read is not None
         and read.memory_only
-        and read.category == "preferences"
-        and not read.also
+        and read.preference_keys
+        and not read.kinds
         and not ctx.memory_attempts
         and not ctx.memory_rejections
         and not ctx.memory_receipts

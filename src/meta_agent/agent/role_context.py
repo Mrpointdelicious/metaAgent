@@ -11,7 +11,7 @@ from meta_agent.agent.context import bounded_history
 from meta_agent.application.patient_context import patient_basic_prompt
 from meta_agent.archive.trace import capture, protect
 from meta_agent.memory.context import project_preference_history
-from meta_agent.memory.schemas import EMOTION_VALUES, HEALTH_TOOL, memory_enabled
+from meta_agent.memory.schemas import EMOTION_VALUES, memory_enabled
 from meta_agent.prompts.registry import PromptBundle, select_prompt
 
 # 语言档识别：query 关键词 -> language 档。en/方言档映射表在 events/dify.py。
@@ -298,7 +298,7 @@ class ModelContext:
     preferences: bool
 
 
-async def model_context(ctx, messages, memory_service, *, generated_report=False) -> ModelContext:
+async def model_context(ctx, messages, memory_service) -> ModelContext:
     profile = ctx.profile
     history = bounded_history(messages, ctx.settings.agent_history_tokens)
     private_blocks = []
@@ -322,18 +322,6 @@ async def model_context(ctx, messages, memory_service, *, generated_report=False
         _set_voice(ctx, history, snapshot)
         if snapshot is not None:
             ctx.preference_snapshot = None
-        # 出图后的解读由 report_items 复用本轮召回或按指定范围补读，不再发起向量检索。
-        if (
-            not generated_report
-            and memory_service
-            and memory_enabled(ctx, HEALTH_TOOL)
-            and memory_service.health
-        ):
-            block = await memory_service.health.model_context(ctx)
-            if block:
-                private_blocks.append(block)
-                protect(block)
-                prompt += block
         # 不将旧记忆工具调用及回执带入问诊或记忆已禁用的模型输入。
         basic = patient_basic_prompt(ctx)
         # 有本轮档案快照时，不把旧查询回执作为第二份档案送给模型。

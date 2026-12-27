@@ -116,7 +116,7 @@ async def report_messages(ctx, task: TaskResult, messages) -> list:
 
 
 def finish_interpretation(task: TaskResult, response: ModelResponse | None) -> ModelResponse:
-    """只允许主模型继续一次本人记忆查询，失败时保留图片，不重跑生成工具。"""
+    """出图后主模型可以继续查询本人记忆，失败时保留图片，不重跑生成工具。"""
     message = response.result[0] if response and len(response.result) == 1 else None
     if isinstance(message, AIMessage) and not message.invalid_tool_calls:
         if message.tool_calls:

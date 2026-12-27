@@ -155,7 +155,8 @@ class PatientMemoryService:
             ctx.preference_owner = owner
             ctx.preference_snapshot = snapshot
             read = getattr(ctx, "memory_read", None)
-            keys = read.preference_keys if read is not None else ()
+            reads = getattr(ctx, "memory_reads", ()) or ([read] if read else [])
+            keys = {key for selected in reads for key in selected.preference_keys}
             recalled = tuple(item.content for item in snapshot.items if item.content.key in keys)
             block = render_preferences(snapshot, recalled)
             ctx.preference_read_hit = bool(recalled)
@@ -248,7 +249,7 @@ class PatientMemoryService:
             if result is None:
                 return tool_result(request, "invalid_memory_arguments")
             # 仍尝试补齐上次失败的索引。backfill 只会编码缺失或版本、摘要失效的向量。
-            self.health.saved(ctx, result.record.id)
+            self.health.saved(ctx, result.record)
             return tool_result(
                 request,
                 "unchanged" if result.change == "unchanged" else "saved",

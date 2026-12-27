@@ -15,11 +15,14 @@ DEFAULT_VERSION = "1.0.0"
 DEFAULT_PATIENT_VERSION = "1.0.1"
 DEFAULT_TEMPLATE_VERSIONS = {
     "patient": DEFAULT_PATIENT_VERSION,
-    "memory_health_guidance": "1.0.1",
-    "memory_read_tool": "1.0.1",
-    "patient_report_delivery": "1.0.1",
+    "memory_health_guidance": "1.1.0",
+    "memory_health_context": "1.1.0",
+    "memory_preference_context": "1.1.0",
+    "memory_read": "1.1.0",
+    "memory_read_tool": "1.1.0",
+    "patient_report_delivery": "1.1.0",
     "patient_report_interpretation": "1.0.2",
-    "patient_report_style": "1.0.2",
+    "patient_report_style": "1.1.0",
 }
 REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation", "patient_report_style")
 PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")

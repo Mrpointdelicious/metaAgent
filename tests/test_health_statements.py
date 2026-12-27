@@ -1,6 +1,6 @@
 """
 创建日期：2026-12-17
-文件功能：验证健康自述来源、工具契约、自动保存条件、复核期及召回意图。
+文件功能：验证健康自述来源、工具契约、自动保存条件、复核期及摘要外发边界。
 """
 
 from datetime import UTC, datetime, timedelta
@@ -13,9 +13,8 @@ from pydantic import ValidationError
 from meta_agent.memory.health import (
     HealthArgs,
     HealthItem,
+    embedding_allowed,
     patient_statement,
-    recall_allowed,
-    topics_for,
 )
 from meta_agent.memory.schemas import PreferenceError
 
@@ -73,11 +72,9 @@ def test_standalone_save_request_is_optional(query):
     assert claim(query, "allergy", "我对花生过敏").statement == "我对花生过敏"
 
 
-def test_explicit_routine_and_semantic_followup():
+def test_explicit_routine_keeps_the_topic_chosen_by_the_agent():
     item = claim("请记住，我平时只能在晚饭后锻炼。", "routine", "我平时只能在晚饭后锻炼")
     assert item.topic == "activity"
-    query = "我想恢复体能，怎么安排时间才容易坚持？"
-    assert recall_allowed(query) and not topics_for(query)
 
 
 @pytest.mark.parametrize(
@@ -130,21 +127,6 @@ def test_decline_applies_to_the_whole_turn(refusal):
     query = f"{text}。{refusal}。"
     with pytest.raises(PreferenceError, match="patient_declined_memory"):
         claim(query, "routine", text, basis="declined")
-    assert not recall_allowed(query)
-
-
-@pytest.mark.parametrize(
-    "query",
-    [
-        "我对花生过敏。不可以保存在这里。",
-        "我有高血压。不要把我的病史写进档案。",
-        "我外婆有高血压",
-        "我在看高血压的书",
-        "我预约了高血压门诊",
-    ],
-)
-def test_declined_and_nonpatient_inputs_never_go_to_embedding(query):
-    assert not recall_allowed(query)
 
 
 @pytest.mark.parametrize(
@@ -157,7 +139,7 @@ def test_declined_and_nonpatient_inputs_never_go_to_embedding(query):
     ],
 )
 def test_private_inputs_never_write_or_go_to_embedding(query, statement):
-    assert not recall_allowed(query)
+    assert not embedding_allowed(query)
     with pytest.raises(PreferenceError):
         claim(query, "condition", statement)
 
@@ -174,6 +156,7 @@ def test_private_inputs_never_write_or_go_to_embedding(query, statement):
     ],
 )
 def test_private_source_is_rejected_even_if_agent_selected_it(query, kind, selected):
+    assert not embedding_allowed(query)
     with pytest.raises(PreferenceError) as failure:
         claim(query, kind, selected)
     assert query not in str(failure.value)
@@ -204,28 +187,7 @@ def test_closed_payload_requires_an_id_and_version_only_for_updates():
             HealthArgs.model_validate(invalid)
 
 
-def test_recall_allows_health_paraphrases_without_a_literal_topic():
-    assert topics_for("最近睡眠和运动如何？") == ("activity", "sleep")
-    assert recall_allowed("我以前说过哪些过敏？")
-    assert recall_allowed("我的生活习惯需要调整吗？")
-    assert topics_for("我的生活习惯需要调整吗？") == ()
-
-
-@pytest.mark.parametrize(
-    "query",
-    [
-        "",
-        "你好",
-        "今天的天气怎么样",
-        "我父亲最近头痛怎么办",
-        "带我去康复训练室",
-        "训练室在哪一层",
-        "我上次的步数报告呢",
-        "打开运动聊天记录",
-        "睡眠文件怎么上传",
-        "不要使用记忆，介绍一下饮食",
-        "我的健康账户密码是12345678",
-    ],
-)
-def test_unrelated_or_sensitive_requests_do_not_authorize_recall(query):
-    assert not recall_allowed(query)
+def test_embedding_checks_summary_data_without_requiring_predefined_topic_words():
+    assert embedding_allowed("怎样安排时间才容易坚持")
+    for unsafe in ("", "  ", "健康账户密码是12345678", "https://example.org"):
+        assert not embedding_allowed(unsafe)

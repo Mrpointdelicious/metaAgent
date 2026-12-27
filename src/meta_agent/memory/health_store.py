@@ -172,17 +172,24 @@ class InMemoryHealthRepository:
         self._rows[result.id] = (scope, result)
         return HealthWriteResult(result, "updated" if previous else "created")
 
-    async def relevant(self, scope, topics: tuple[str, ...], limit=12) -> list[HealthRecord]:
+    async def relevant(
+        self, scope, topics: tuple[str, ...], limit: int | None = None
+    ) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if r.item.topic in topics][:limit]
 
     async def by_kind(
-        self, scope: HealthScope, kinds: tuple[str, ...], *, topic: str | None = None
+        self,
+        scope: HealthScope,
+        kinds: tuple[str, ...],
+        *,
+        topic: str | None = None,
+        limit: int | None = None,
     ) -> list[HealthRecord]:
         return [
             r
             for r in self._eligible(scope)
             if r.item.kind in kinds and (topic is None or r.item.topic == topic)
-        ][:3]
+        ][:limit]
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:
         return _unchanged(rows, self._eligible(scope))
@@ -196,10 +203,13 @@ class InMemoryHealthRepository:
     async def missing(self, scope, model_key: str, limit=3) -> list[HealthRecord]:
         return [r for r in self._eligible(scope) if self._embedding(r, model_key) is None][:limit]
 
-    async def has_vectors(self, scope, model_key: str, dim: int) -> bool:
+    async def has_vectors(
+        self, scope, model_key: str, dim: int, *, kinds: tuple[str, ...] | None = None
+    ) -> bool:
         return any(
             len(vector) == dim
             for row in self._eligible(scope)
+            if kinds is None or row.item.kind in kinds
             if (vector := self._embedding(row, model_key)) is not None
         )
 
@@ -213,16 +223,25 @@ class InMemoryHealthRepository:
         return True
 
     async def search(
-        self, scope, model_key: str, embedding: list[float], threshold: float, limit=12
+        self,
+        scope,
+        model_key: str,
+        embedding: list[float],
+        threshold: float | None = None,
+        limit: int | None = None,
+        *,
+        kinds: tuple[str, ...] | None = None,
     ) -> list[HealthRecord]:
         query = _vector(model_key, embedding)
         matches = []
         for row in self._eligible(scope):
+            if kinds is not None and row.item.kind not in kinds:
+                continue
             vector = self._embedding(row, model_key)
             if vector is None or len(vector) != len(query):
                 continue
             score = math.sumprod(vector, query) / (math.hypot(*vector) * math.hypot(*query))
-            if score >= threshold:
+            if threshold is None or score >= threshold:
                 matches.append((score, row))
         matches.sort(key=lambda pair: -pair[0])
         return [row for _, row in matches[:limit]]
@@ -243,6 +262,13 @@ _ELIGIBLE_VECTORS = (
     f"JOIN memory.agent_memory_embedding e ON {_MATCH} "
     f"WHERE {_VALID} AND e.embedding_dim=%s"
 )
+
+
+def _eligible_vectors(scope, model_key, dim, kinds):
+    params = (model_key, *_keys(scope), dim)
+    if kinds is None:
+        return _ELIGIBLE_VECTORS, params
+    return _ELIGIBLE_VECTORS + " AND h.kind=ANY(%s)", (*params, list(kinds))
 
 
 def _record(row) -> HealthRecord:
@@ -376,7 +402,9 @@ class PostgresHealthRepository:
             cur = await conn.execute(sql, params)
             return [_record(row) for row in await cur.fetchall()]
 
-    async def relevant(self, scope, topics: tuple[str, ...], limit=12) -> list[HealthRecord]:
+    async def relevant(
+        self, scope, topics: tuple[str, ...], limit: int | None = None
+    ) -> list[HealthRecord]:
         if not topics:
             return []
         return await self._read(
@@ -386,9 +414,13 @@ class PostgresHealthRepository:
         )
 
     async def by_kind(
-        self, scope: HealthScope, kinds: tuple[str, ...], *, topic: str | None = None
+        self,
+        scope: HealthScope,
+        kinds: tuple[str, ...],
+        *,
+        topic: str | None = None,
+        limit: int | None = None,
     ) -> list[HealthRecord]:
-        # 在最近三条的上限之前筛选，避免其他主题把较早的匹配项挤掉。
         topic_filter = " AND h.topic=%s" if topic is not None else ""
         params = (*_keys(scope), list(kinds))
         if topic is not None:
@@ -396,7 +428,7 @@ class PostgresHealthRepository:
         return await self._read(
             f"SELECT {_FIELDS} FROM memory.patient_health_memory h "
             f"WHERE {_VALID} AND h.kind=ANY(%s)" + topic_filter + _ORDER,
-            (*params, 3),
+            (*params, limit),
         )
 
     async def current(self, scope, rows: list[HealthRecord]) -> list[HealthRecord]:
@@ -417,12 +449,12 @@ class PostgresHealthRepository:
             (*_keys(scope), model_key, limit),
         )
 
-    async def has_vectors(self, scope, model_key: str, dim: int) -> bool:
+    async def has_vectors(
+        self, scope, model_key: str, dim: int, *, kinds: tuple[str, ...] | None = None
+    ) -> bool:
+        eligible, params = _eligible_vectors(scope, model_key, dim, kinds)
         async with self.pool.connection() as conn:
-            cur = await conn.execute(
-                f"SELECT EXISTS (SELECT 1 {_ELIGIBLE_VECTORS})",
-                (model_key, *_keys(scope), dim),
-            )
+            cur = await conn.execute(f"SELECT EXISTS (SELECT 1 {eligible})", params)
             return (await cur.fetchone())[0]
 
     async def index(self, scope, row: HealthRecord, model_key: str, embedding: list[float]) -> bool:
@@ -458,15 +490,28 @@ class PostgresHealthRepository:
             return True
 
     async def search(
-        self, scope, model_key: str, embedding: list[float], threshold: float, limit=12
+        self,
+        scope,
+        model_key: str,
+        embedding: list[float],
+        threshold: float | None = None,
+        limit: int | None = None,
+        *,
+        kinds: tuple[str, ...] | None = None,
     ) -> list[HealthRecord]:
         query = _vector(model_key, embedding)
+        eligible, params = _eligible_vectors(scope, model_key, len(query), kinds)
+        params += (json.dumps(query),)
+        score_filter = ""
+        if threshold is not None:
+            score_filter = " WHERE score BETWEEN %s AND 1"
+            params += (threshold,)
         # 先物化同一授权范围和维度的候选，防止优化器提前计算不同维度向量的距离。
         return await self._read(
-            f"WITH eligible AS MATERIALIZED (SELECT {_FIELDS},e.embedding {_ELIGIBLE_VECTORS}), "
+            f"WITH eligible AS MATERIALIZED (SELECT {_FIELDS},e.embedding {eligible}), "
             "ranked AS (SELECT *,1-(embedding OPERATOR(public.<=>) %s::public.vector) AS score "
             "FROM eligible) "
-            f"SELECT {_FIELDS} FROM ranked h WHERE score BETWEEN %s AND 1 "
+            f"SELECT {_FIELDS} FROM ranked h{score_filter} "
             "ORDER BY score DESC,h.updated_at DESC,h.memory_id LIMIT %s",
-            (model_key, *_keys(scope), len(query), json.dumps(query), threshold, limit),
+            (*params, limit),
         )
