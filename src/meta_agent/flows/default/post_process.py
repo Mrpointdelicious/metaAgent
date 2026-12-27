@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from meta_agent.agent.report_delivery import REPORT_TOOLS, report_notice, report_task
 from meta_agent.archive.model import answer_version
+from meta_agent.archive.trace import capture
 from meta_agent.domains.chat_history import build as build_chat_history_url
 from meta_agent.domains.hospital import render_hospital_markdown
 from meta_agent.tools.ai_webapi import normalize_artifact_url
@@ -71,6 +72,7 @@ def post_process(
     # TODO: 替换成你 Dify 里 main() 的完整逻辑（下面先把指令命令前置到答复前）。
     # 场景/医生指令段（[ScenePoint:]/[DoctorRecommend:]）已在工具返回时作为独立 message
     # 实时下发（见 agent.tools.invoke_tool），此处不再拼进最终答复。
+    original_answer = answer
     rules = []
     command = ""
     if not command:
@@ -161,6 +163,19 @@ def post_process(
         "query_context": "",
         "evidence_count": str(len(collected)),
     }
+    if patient_report is not None and patient_report.outputs.get("interpretation_status"):
+        status = patient_report.outputs["interpretation_status"]
+        capture(
+            "transform",
+            stage="report_interpretation",
+            task_id=patient_report.task_id,
+            delivery="generate_and_interpret",
+            status=status,
+            answer_source="main_agent" if status == "succeeded" else "fallback",
+            evidence_source="report_text",
+            artifact_attached=bool(cweb),
+            answer_preserved=answer == original_answer,
+        )
     answer_version(
         "post_process",
         result["answer"],

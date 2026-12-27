@@ -9,17 +9,21 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from meta_agent.agent.report_context import with_report_context
 from meta_agent.application.conversations import owner_key
+from meta_agent.contracts import utcnow
 from meta_agent.flows.default import Flow
-from meta_agent.memory.schemas import MemoryArgs
+from meta_agent.memory.health import HealthItem, HealthRecord
+from meta_agent.memory.health_store import PostgresHealthRepository
+from meta_agent.memory.schemas import MemoryArgs, MemoryReadArgs
 from meta_agent.orchestration.capabilities import bind_access_scope
 from tests.helpers.identity import patient_scope
 from tests.helpers.integration import context
 from tests.helpers.memory_identity import bound_patient
 from tests.helpers.runtime import answers, request, runtime
-from tests.test_archive_model import trace_for
+from tests.test_archive_model import payloads, trace_for
 from tests.test_patient_health_memory import HABIT, S, receipt, save, talk
 from tests.test_patient_memory import activate, preference
 from tests.test_patient_report_delivery import EXPLANATION, REPORT_TEXT, SETTINGS, _prepare
@@ -44,6 +48,10 @@ def _interpret(analysis, report, args, picture):
     if picture:
         return tool_call(report, {**args, "delivery": "generate_and_interpret"})
     return tool_call(analysis, args if "report_count" in args else {})
+
+
+def _report_trace(trace):
+    return [v for v in payloads(trace, "context.memory") if v.get("phase") == "report"]
 
 
 @pytest.mark.parametrize("domain", ["irego", "iretour", "irecog", "assessment"])
@@ -80,7 +88,11 @@ def test_personalized_interpretation_uses_existing_model_turn(domain, trend, pic
             assert S.identity_context_token not in text
             if picture:
                 assert REPORT_TEXT in text and "-private" not in text
-                assert not any(isinstance(m, ToolMessage) for m in final)
+                assert any(isinstance(m, HumanMessage) and m.content == query for m in final)
+                assert any(
+                    isinstance(m, ToolMessage) and m.name == report and REPORT_TEXT in m.content
+                    for m in final
+                )
             else:
                 assert any(isinstance(m, ToolMessage) and m.name == analysis for m in final)
             history = await c.repository.conversation(run.context.scope.thread_id("c1"))
@@ -153,7 +165,11 @@ def test_report_private_context_redacted_in_trace(picture):
             raw = json.dumps(trace.records, ensure_ascii=False)
             assert "[restricted_memory]" in raw
             assert HABIT not in raw and STYLE not in raw
-            assert ctx.report_style == "" and ctx.health_session is None
+            (event,) = _report_trace(trace)
+            assert event["mode"] == ("generate_and_interpret" if picture else "direct")
+            assert event["read_status"] == "success" and event["included"]
+            assert event["recalled_count"] == event["injected_count"] == 1
+            assert ctx.preference_snapshot is None and ctx.health_session is None
 
     asyncio.run(check())
 
@@ -172,6 +188,38 @@ def test_report_memory_unavailable_preserves_interpretation_and_style(monkeypatc
             assert run.record.status == "succeeded" and EXPLANATION in answers(run.record)
             assert len(model.seen) == 2 and STYLE in model.seen[-1][0].content
             assert HABIT not in str(model.seen[-1])
+
+    asyncio.run(check())
+
+
+def test_main_agent_can_read_memory_after_generation_without_exposing_other_evidence():
+    async def check():
+        async with runtime(**SETTINGS, patient_memory_enabled=True) as (c, backend):
+            await _remember(c)
+            analysis, report, args = _prepare(backend)
+            read = {"category": "habits", "topic": "activity", "memory_only": False}
+            model = activate(
+                c,
+                [
+                    tool_call(analysis, {}, "analysis"),
+                    tool_call(report, {**args, "delivery": "generate_and_interpret"}, "report"),
+                    tool_call("read_patient_memory", read, "memory"),
+                    AIMessage(EXPLANATION),
+                ],
+            )
+            query = "帮我生成报告并结合运动习惯解读"
+            run = await c.application.execute(request(query, scope=S))
+            assert EXPLANATION in answers(run.record) and "[Cweb]" in answers(run.record)
+            assert backend.started[report] == 1 and len(model.seen) == 4
+            assert ["read_patient_memory"] in model.seen_tools
+            final = model.seen[-1]
+            assert [m.name for m in final if isinstance(m, ToolMessage)] == [
+                report,
+                "read_patient_memory",
+            ]
+            assert query in str(final) and REPORT_TEXT in str(final) and HABIT in str(final)
+            assert "-private" not in str(final) and "access_grant=" not in str(final)
+            assert run.context.memory_read is None
 
     asyncio.run(check())
 
@@ -197,10 +245,83 @@ def test_generated_report_reuses_current_recall_and_all_text_preferences(monkeyp
             await c.application.execute(request(query, scope=S))
             by_kind.assert_not_awaited()
             final = model.seen[-1][0].content
-            assert query in final and final.count(HABIT) == 1
+            assert any(isinstance(m, HumanMessage) and m.content == query for m in model.seen[-1])
+            assert final.count(HABIT) == 1
             style = final.partition("<response_style>")[2].partition("</response_style>")[0]
             for item in ("回答简短些", "使用英文", "语气温和", "分点表达"):
                 assert item in style
-            assert "amaze" not in final and "recalled_preferences" not in final
+            assert "amaze" not in final and "<recalled_preferences>" not in final
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("topic", [None, "activity"])
+def test_report_postgres_topic_binding_and_budget_trace(monkeypatch, topic):
+    async def check():
+        async with runtime(**SETTINGS, patient_memory_enabled=True) as (c, _):
+            ctx = context(c, "请解读报告", scope=bind_access_scope(S, c.settings))
+            ctx.settings = c.settings.model_copy(update={"persistence_backend": "postgres"})
+            if topic:
+                ctx.memory_read = MemoryReadArgs(category="habits", topic=topic, memory_only=False)
+            item = HealthItem("routine", "activity", HABIT, "private-source")
+            row = HealthRecord(uuid4(), item, 1, utcnow())
+            # 替换 SQL 执行层，保留真实 by_kind 方法签名及按主题筛选的参数顺序。
+            repo = PostgresHealthRepository(None)
+            read = AsyncMock(return_value=[row])
+            monkeypatch.setattr(repo, "_read", read)
+            monkeypatch.setattr(c.patient_memory.health, "repository", repo)
+            trace = trace_for(ctx)
+            blocks = []
+            with trace.bind():
+                first = await with_report_context(
+                    ctx, c.patient_memory, "prompt", blocks, len, generated=False
+                )
+                clipped = await with_report_context(
+                    ctx,
+                    c.patient_memory,
+                    "prompt",
+                    [],
+                    lambda text: ctx.settings.model_context_tokens if HABIT in text else len(text),
+                    generated=True,
+                )
+            read.assert_awaited_once()
+            sql, params = read.await_args.args
+            assert ("AND h.topic=%s" in sql) == bool(topic)
+            assert params[3:] == ((["routine"], topic, 3) if topic else (["goal", "routine"], 3))
+            assert HABIT in first and HABIT not in clipped
+            sent, dropped = _report_trace(trace)
+            assert sent["source"] == "postgres" and sent["read_status"] == "success"
+            assert sent["injected_count"] == 1 and dropped["recalled_count"] == 1
+            assert dropped["read_status"] == "budget_exceeded" and not dropped["included"]
+            assert dropped["injected_count"] == 0 and HABIT not in str(trace.records)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "reason"),
+    [
+        (None, "empty", None),
+        (TimeoutError, "timeout", "read_timeout"),
+        (TypeError, "error", "type_error"),
+    ],
+)
+def test_report_trace_distinguishes_empty_and_failed_reads(monkeypatch, error, status, reason):
+    async def check():
+        async with runtime(**SETTINGS, patient_memory_enabled=True) as (c, _):
+            ctx = context(c, "请解读报告", scope=bind_access_scope(S, c.settings))
+            read = AsyncMock(
+                return_value=[], side_effect=error("private-detail") if error else None
+            )
+            monkeypatch.setattr(c.patient_memory.health.repository, "by_kind", read)
+            trace = trace_for(ctx)
+            with trace.bind():
+                prompt = await with_report_context(
+                    ctx, c.patient_memory, "prompt", [], len, generated=True
+                )
+            (event,) = _report_trace(trace)
+            assert RULES in prompt and event["read_status"] == status and event["reason"] == reason
+            assert event["injected_count"] == event["recalled_count"] == 0
+            assert not trace.gaps and "private-detail" not in str(trace.records)
 
     asyncio.run(check())

@@ -3,23 +3,16 @@
 文件功能：普通患者报告的终态交付，解读的事实依据限于同一份已核验报告的可见文字。
 """
 
-import asyncio
-import logging
+import json
 
 from langchain.agents.middleware import ModelResponse
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from meta_agent.agent.report_context import with_report_context
 from meta_agent.application.composer import safe_text
-from meta_agent.archive.model import invoke_agent_model
-from meta_agent.archive.trace import capture
-from meta_agent.context.budget import estimate_tokens
 from meta_agent.contracts import TaskResult
 from meta_agent.medical_tools.registry import PATIENT_ENDPOINTS
 from meta_agent.memory.schemas import ordinary_patient_scope
-from meta_agent.prompts.registry import PromptBundle, load_template
 
-logger = logging.getLogger(__name__)
 REPORT_TOOLS = frozenset(name for name in PATIENT_ENDPOINTS if name.startswith("generate_"))
 
 
@@ -74,85 +67,63 @@ async def _visible_text(ctx, task: TaskResult) -> str:
     return text.strip() if len(text) <= 6000 else ""
 
 
-async def _interpret(request, handler, task: TaskResult, memory_service) -> str:
-    ctx = request.runtime.context
+async def report_messages(ctx, task: TaskResult, messages) -> list:
+    """投影主 Agent 的消息副本，报告正文只替换本次已校验制品的回执。"""
     text = await _visible_text(ctx, task)
     if not text:
-        return ""
-    template = load_template("patient_report_interpretation")
-    private_blocks = []
-    text_tokens = estimate_tokens(text)
-    prompt = await with_report_context(
-        ctx,
-        memory_service,
-        template.text,
-        private_blocks,
-        lambda value: estimate_tokens(value) + text_tokens,
-        generated=True,
-    )
-    estimate = estimate_tokens(prompt) + text_tokens
-    if estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens:
-        return ""
-    await ctx.llm_budget.take()
-    ctx.record.metrics.setdefault("agent_context_estimated_tokens", []).append(estimate)
-    messages = [HumanMessage(content=text)]
-    seq = capture(
-        "context.built",
-        _prompt_bundle=PromptBundle(
-            template,
-            extra=load_template("patient_report_style") if prompt != template.text else None,
-        ),
-        before_count=len(request.messages),
-        after_count=1,
-        estimated_tokens=estimate,
-        token_budget=ctx.settings.model_context_tokens,
-        source_blocks=[
-            {"kind": "report_text", "included": True, "task_id": task.task_id},
-            {"kind": "dynamic_memory", "included": len(private_blocks) > 1},
-        ],
-    )
-    response = await invoke_agent_model(
-        request.override(system_prompt=prompt, messages=messages, tools=[], tool_choice=None),
-        handler,
-        prompt,
-        messages,
-        [],
-        private_blocks,
-        seq,
-    )
-    if len(response.result) != 1 or not isinstance(response.result[0], AIMessage):
-        return ""
-    message = response.result[0]
-    ctx.record.metrics.setdefault("agent_model_steps", []).append(
-        {"call": ctx.llm_budget.calls, "tools": []}
-    )
-    if message.usage_metadata:
-        ctx.llm_budget.usage.append(dict(message.usage_metadata))
-    if message.tool_calls or message.invalid_tool_calls:
-        return ""
-    # 只交付纯文本，报告内的控制标记不能变成前端指令。
-    return safe_text(message.text.strip())
+        return []
+    current = max(i for i, m in enumerate(messages) if isinstance(m, HumanMessage))
+    # 保留承接对话，移除既往工具和本轮的候选列表、内部分析及其他业务回执。
+    projected = [
+        m
+        for m in messages[: current + 1]
+        if isinstance(m, HumanMessage)
+        or (isinstance(m, AIMessage) and not m.tool_calls and not m.invalid_tool_calls)
+    ]
+    calls = {}
+    found = False
+    for message in messages[current + 1 :]:
+        if isinstance(message, AIMessage):
+            calls.update({call["id"]: call for call in message.tool_calls})
+            continue
+        if not isinstance(message, ToolMessage):
+            continue
+        call = calls.get(message.tool_call_id)
+        if not call or call["name"] != message.name:
+            continue
+        if message.name == task.outputs["tool_name"] and not found:
+            try:
+                receipt = json.loads(message.content)
+            except (TypeError, ValueError):
+                continue
+            if receipt.get("evidence_id") != task.outputs["artifact"]["evidence_id"]:
+                continue
+            found = True
+            args = {"delivery": "generate_and_interpret"}
+            content = text
+        elif found and message.name == "read_patient_memory":
+            args = call["args"]
+            content = message.content
+        else:
+            continue
+        projected.extend(
+            [
+                AIMessage(content="", tool_calls=[{**call, "args": args}]),
+                ToolMessage(content=content, name=message.name, tool_call_id=message.tool_call_id),
+            ]
+        )
+    return projected if found else []
 
 
-async def deliver_report(request, handler, task: TaskResult, memory_service=None) -> ModelResponse:
-    ctx = request.runtime.context
-    if not wants_interpretation(ctx, task.outputs.get("arguments") or {}):
-        return ModelResponse(result=[AIMessage(report_notice(task.outputs["tool_name"]))])
-
-    answer = ""
-    try:
-        # 留出图片交付和持久化的时间。解读失败时不重跑出图工具。
-        timeout = min(ctx.remaining - 1, ctx.settings.agent_model_timeout_seconds)
-        if timeout > 0:
-            async with asyncio.timeout(timeout):
-                answer = await _interpret(request, handler, task, memory_service)
-    except Exception as exc:
-        logger.warning("patient report interpretation unavailable: %s", type(exc).__name__)
-    task.outputs["interpretation_status"] = "succeeded" if answer else "unavailable"
-    capture(
-        "transform",
-        stage="report_interpretation",
-        task_id=task.task_id,
-        status=task.outputs["interpretation_status"],
-    )
-    return ModelResponse(result=[AIMessage(answer or "报告已生成，暂时无法解读，请先查看图片。")])
+def finish_interpretation(task: TaskResult, response: ModelResponse | None) -> ModelResponse:
+    """只允许主模型继续一次本人记忆查询，失败时保留图片，不重跑生成工具。"""
+    message = response.result[0] if response and len(response.result) == 1 else None
+    if isinstance(message, AIMessage) and not message.invalid_tool_calls:
+        if message.tool_calls:
+            return response
+        if message.text.strip():
+            task.outputs["interpretation_status"] = "succeeded"
+            cleaned = message.model_copy(update={"content": safe_text(message.text.strip())})
+            return ModelResponse(result=[cleaned])
+    task.outputs["interpretation_status"] = "unavailable"
+    return ModelResponse(result=[AIMessage("报告已生成，暂时无法解读，请先查看图片。")])

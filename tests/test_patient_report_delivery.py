@@ -13,6 +13,9 @@ from tests.test_patient_memory import SCOPE, activate
 from tests.test_single_agent import tool_call
 
 IMAGE = "https://images.example.test/report.png?access_grant=fresh"
+SHARED_IMAGE = (
+    "https://images.example.test/api/ai/shared-reports/artifact-private/content?access_grant=longterm"
+)
 REPORT_TEXT = "本次训练时长为十五分钟。"
 EXPLANATION = "这份报告显示您训练了十五分钟。"
 SETTINGS = dict(
@@ -96,7 +99,7 @@ def test_delivery_only_uses_the_verified_report(domain, trend, interpret):
             generation = calls[1][1]
             assert generation["expected_source_snapshot"] == "snapshot-private"
             answer = answers(run.record)
-            assert answer.startswith(f"[Cweb]{IMAGE}[Answer:]")
+            assert answer.startswith(f"[Cweb]{SHARED_IMAGE}[Answer:]")
             if interpret:
                 assert generation["include_report_text"] is True
                 assert len(model.seen) == 2
@@ -130,8 +133,22 @@ def test_interpretation_failure_preserves_the_picture(with_text):
             assert run.record.status == "partial"
             assert len(model.seen) == (2 if with_text else 1)
             text = answers(run.record)
-            assert text.startswith(f"[Cweb]{IMAGE}[Answer:]") and "解读" in text
+            assert text.startswith(f"[Cweb]{SHARED_IMAGE}[Answer:]") and "解读" in text
             assert "private model error" not in text and backend.started[report] == 1
+
+    asyncio.run(check())
+
+
+def test_generated_report_rejects_second_generation_and_keeps_picture():
+    async def check():
+        async with runtime(**SETTINGS) as (c, backend):
+            _, report, args = _prepare(backend)
+            call = {**args, "delivery": "generate_and_interpret"}
+            activate(c, [tool_call(report, call, "first"), tool_call(report, call, "second")])
+            run = await c.application.execute(request("生成报告并解读", scope=SCOPE))
+            assert run.record.status == "partial"
+            assert answers(run.record).startswith(f"[Cweb]{SHARED_IMAGE}[Answer:]")
+            assert backend.started[report] == 1
 
     asyncio.run(check())
 

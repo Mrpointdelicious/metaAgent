@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from typing import Literal
 from uuid import UUID
 
 from meta_agent.archive.trace import capture, protect
@@ -35,6 +36,26 @@ _PRIVATE = re.compile(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class ReportRecall:
+    """自述只进入私有上下文。Trace 只记录来源、状态和数量。"""
+
+    status: Literal["success", "reused", "empty", "skipped", "timeout", "error"]
+    source: str = "none"
+    items: list[dict] = field(default_factory=list, repr=False)
+    reason: str | None = None
+
+
+def _read_failure(exc: Exception, source: str) -> ReportRecall:
+    # 不记录异常原文，异常可能含 SQL 参数或患者自述。
+    if isinstance(exc, PreferenceError):
+        return ReportRecall("skipped", reason="scope_denied")
+    if isinstance(exc, TimeoutError):
+        return ReportRecall("timeout", source, reason="read_timeout")
+    reason = "type_error" if isinstance(exc, TypeError) else "read_failed"
+    return ReportRecall("error", source, reason=reason)
+
+
 @dataclass
 class HealthSession:
     """仅存活于一次 Agent 运行。工具循环复用查询向量，每次注入仍重新读取源表。"""
@@ -47,6 +68,7 @@ class HealthSession:
     dirty: bool = False
     report_items: list[dict] = field(default_factory=list, repr=False)
     report_read: MemoryReadArgs | None = field(default=None, repr=False)
+    read_failure: ReportRecall | None = field(default=None, repr=False)
 
     async def close(self):
         if self.task is not None:
@@ -56,6 +78,7 @@ class HealthSession:
         self.visible.clear()
         self.report_items.clear()
         self.report_read = None
+        self.read_failure = None
 
 
 def _scope(ctx):
@@ -162,34 +185,39 @@ class HealthMemoryService:
             ctx.settings.patient_embedding_min_similarity,
         )
 
-    async def report_items(self, ctx) -> list[dict]:
+    async def report_items(self, ctx) -> ReportRecall:
         """仅供本轮报告解读使用，不更新更正权限，不发起向量查询或补索引。"""
+        source = ctx.settings.persistence_backend
         try:
             if excluded_from_recall(ctx.query, report=True):
-                return []
+                return ReportRecall("skipped", reason="excluded")
+            if ctx.health_memory_unavailable:
+                if ctx.health_session and ctx.health_session.read_failure:
+                    return ctx.health_session.read_failure
+                return ReportRecall("skipped", reason="unavailable")
             session = self._session(ctx)
             read = getattr(ctx, "memory_read", None)
             if session.report_items and session.report_read == read:
-                return session.report_items
+                return ReportRecall("reused", "session", session.report_items)
             # 未指定回忆范围时只补充普通目标和习惯，健康自述按主轮已有召回或主动读取范围使用。
             kinds = read.kinds if read is not None else ("goal", "routine")
             if not kinds:
-                return []
+                return ReportRecall("skipped", reason="no_health_categories")
             budget = min(ctx.remaining, ctx.settings.patient_memory_timeout_seconds)
             async with asyncio.timeout(budget):
                 rows = await self.repository.by_kind(
                     session.scope, kinds, topic=read.topic if read is not None else None
                 )
                 if _scope(ctx) != session.scope:
-                    return []
+                    raise PreferenceError("memory_owner_mismatch")
             session.report_read = read
             session.report_items = [_report_item(row) for row in rows]
-            return session.report_items
-        except PreferenceError:
-            return []
-        except Exception:
-            logger.warning("patient report memory read unavailable")
-            return []
+            return ReportRecall("success" if rows else "empty", source, session.report_items)
+        except Exception as exc:
+            failure = _read_failure(exc, source)
+            if failure.status != "skipped":
+                logger.warning("patient report memory read unavailable: %s", failure.reason)
+            return failure
 
     async def model_context(self, ctx):
         if not memory_enabled(ctx, HEALTH_TOOL) or ctx.health_memory_unavailable:
@@ -231,9 +259,23 @@ class HealthMemoryService:
                 rows = _rank(structured, semantic)
                 if rows and self.embedding:
                     rows = await self.repository.current(session.scope, rows)
-        except Exception:
+        except Exception as exc:
             ctx.health_memory_unavailable = True
-            logger.warning("patient health memory read unavailable")
+            failure = _read_failure(exc, ctx.settings.persistence_backend)
+            if ctx.health_session:
+                ctx.health_session.read_failure = failure
+            capture(
+                "context.memory",
+                phase="agent",
+                source=failure.source,
+                read_status=failure.status,
+                reason=failure.reason,
+                included=False,
+                recalled_count=0,
+                _state="metadata_only",
+                _reason="patient_health_memory",
+            )
+            logger.warning("patient health memory read unavailable: %s", failure.reason)
             return ""
         if not rows:
             return ""
@@ -250,6 +292,10 @@ class HealthMemoryService:
             items.append(item)
         capture(
             "context.memory",
+            phase="agent",
+            source=ctx.settings.persistence_backend,
+            read_status="success",
+            recalled_count=len(items),
             included=True,
             count=len(items),
             _state="metadata_only",

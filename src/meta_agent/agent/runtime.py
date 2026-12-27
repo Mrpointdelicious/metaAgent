@@ -3,6 +3,7 @@
 文件功能：运行LangChain单Agent循环，通过中间件控制患者上下文与调用预算。
 """
 
+import asyncio
 import inspect
 import logging
 import re
@@ -10,13 +11,20 @@ from dataclasses import replace
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, messages_from_dict, messages_to_dict
 
 from meta_agent.adapters.text import model_text
 from meta_agent.agent.context import bounded_history, fresh_history
 from meta_agent.agent.report_context import has_report_analysis, with_report_context
-from meta_agent.agent.report_delivery import REPORT_TOOLS, deliver_report, report_task
+from meta_agent.agent.report_delivery import (
+    REPORT_TOOLS,
+    finish_interpretation,
+    report_messages,
+    report_notice,
+    report_task,
+    wants_interpretation,
+)
 from meta_agent.agent.role_context import model_context
 from meta_agent.agent.tools import (
     CURRENT_RUN,
@@ -95,17 +103,36 @@ class RoleContextMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         ctx = request.runtime.context
-        # 成功出图后只给独立解读轮补充表达上下文，不携带历史、档案和分析工具结果。
-        report = report_task(ctx)
-        if report is not None and ctx.scope.role == "patient":
-            return await deliver_report(request, handler, report, self.memory_service)
+        report = report_task(ctx) if ctx.scope.role == "patient" else None
+        if report is None:
+            return await self._main_model_call(request, handler)
+        if not wants_interpretation(ctx, report.outputs.get("arguments") or {}):
+            return ModelResponse(result=[AIMessage(report_notice(report.outputs["tool_name"]))])
+
+        # 出图后仍走同一个 Agent 循环。给图片交付和记录持久化留出时间。
+        try:
+            timeout = min(ctx.remaining - 1, ctx.settings.agent_model_timeout_seconds)
+            if timeout > 0:
+                async with asyncio.timeout(timeout):
+                    messages = await report_messages(ctx, report, request.messages)
+                    if messages:
+                        response = await self._main_model_call(
+                            request.override(messages=messages), handler, generated=True
+                        )
+                        return finish_interpretation(report, response)
+        except Exception as exc:
+            logger.warning("report interpretation unavailable: %s", type(exc).__name__)
+        return finish_interpretation(report, None)
+
+    async def _main_model_call(self, request, handler, *, generated=False):
+        ctx = request.runtime.context
         try:
             await ctx.llm_budget.take()
         except DomainError as exc:
             capture("decision", origin="rule", decision_kind="budget_denied", rule_id=exc.code)
             raise
         profile = ctx.profile
-        route = classify_business_query(ctx.query)
+        route = BusinessRoute() if generated else classify_business_query(ctx.query)
         if "patient.read" not in profile.capabilities:
             route = BusinessRoute(
                 scene=route.scene and "scene.act" in profile.capabilities,
@@ -113,9 +140,19 @@ class RoleContextMiddleware(AgentMiddleware):
                 hospital_ops=route.hospital_ops and "hospital.metrics" in profile.capabilities,
             )
         with span("context", "agent_context"):
-            built = await model_context(ctx, request.messages, self.memory_service)
+            built = await model_context(
+                ctx, request.messages, self.memory_service, generated_report=generated
+            )
         # 两个记忆数据源在组装上下文时分别确认可用性，再按本轮状态选择工具。
         tools = available_tools(ctx, request.tools)
+        if generated:
+            already_read = any(
+                task.outputs.get("tool_name") == "read_patient_memory"
+                for task in ctx.record.results.values()
+            )
+            tools = [
+                tool for tool in tools if tool.name == "read_patient_memory" and not already_read
+            ]
         if self.memory_service is None:
             tools = [tool for tool in tools if tool.name != MEMORY_TOOL_NAME]
         if self.memory_service is None or self.memory_service.health is None:
@@ -259,15 +296,21 @@ class RoleContextMiddleware(AgentMiddleware):
             prompt = prompt.replace("\n" + basic, "")
             basic = ""
             token_estimate = estimate_tokens({**model_input, "prompt": prompt})
-        if profile.role == "patient" and has_report_analysis(ctx):
+        bundle = built.bundle if basic else replace(built.bundle, patient_basic=None)
+        if generated or (profile.role == "patient" and has_report_analysis(ctx)):
+            before_report = prompt
             prompt = await with_report_context(
                 ctx,
                 self.memory_service,
                 prompt,
                 private_blocks,
                 lambda text: estimate_tokens({**model_input, "prompt": text}),
-                generated=False,
+                generated=generated,
             )
+            if prompt != before_report and bundle.extra is None:
+                bundle = replace(bundle, extra=load_template("patient_report_style"))
+            elif generated and prompt == before_report:
+                raise DomainError("agent_context_overflow", "报告解读上下文预算不足。")
             token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         context_seq = None
         if active():
@@ -304,11 +347,12 @@ class RoleContextMiddleware(AgentMiddleware):
                 estimated_tokens=token_estimate,
                 profile_version=profile.version,
                 # 未授权、未加载或预算裁剪时，不把未使用的档案模板记入本次输入。
-                _prompt_bundle=built.bundle if basic else replace(built.bundle, patient_basic=None),
+                _prompt_bundle=bundle,
                 _prompt_preferences=built.preferences,
                 source_blocks=[
                     {"kind": "system", "included": True},
                     {"kind": "dynamic_memory", "included": bool(private_blocks)},
+                    *([{"kind": "report_text", "included": True}] if generated else []),
                     {
                         "kind": "patient_profile",
                         "included": bool(basic),
@@ -340,6 +384,16 @@ class RoleContextMiddleware(AgentMiddleware):
         )
         for message in response.result:
             if isinstance(message, AIMessage):
+                if (
+                    generated
+                    and message.tool_calls
+                    and (
+                        len(message.tool_calls) != 1
+                        or not tools
+                        or message.tool_calls[0]["name"] != "read_patient_memory"
+                    )
+                ):
+                    raise DomainError("tool_not_allowed", "当前报告已生成。")
                 if message.usage_metadata:
                     ctx.llm_budget.usage.append(dict(message.usage_metadata))
                 ctx.record.metrics.setdefault("agent_model_steps", []).append(
@@ -610,7 +664,6 @@ class SingleAgentRuntime:
         finally:
             CURRENT_RUN.reset(token)
             ctx.memory_read = None
-            ctx.report_style = ""
             ctx.preference_read_hit = False
             ctx.memory_receipts.clear()
             ctx.memory_attempts.clear()

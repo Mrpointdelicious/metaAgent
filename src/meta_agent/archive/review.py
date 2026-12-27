@@ -17,7 +17,7 @@ from meta_agent.contracts import OutboundEvent, RunRecord
 from meta_agent.events.dify import history_text, settled_events
 
 QUESTIONS = {
-    "Q1": {"context.loaded", "context.built", "model.input"},
+    "Q1": {"context.loaded", "context.built", "context.memory", "model.input"},
     "Q2": {"decision", "plan.compiled", "model.output", "tool.begin"},
     "Q3": {
         "tool.begin",
