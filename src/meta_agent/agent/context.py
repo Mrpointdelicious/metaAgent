@@ -4,12 +4,21 @@
 """
 
 import json
+from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage, messages_to_dict
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+    messages_to_dict,
+)
 
 from meta_agent.archive.trace import active, capture
 from meta_agent.context.budget import estimate_tokens
+from meta_agent.memory.context import project_preference_history
+from meta_agent.memory.schemas import ordinary_patient_scope
 from meta_agent.prompts.registry import load_template
 
 # 兼容旧调用方直接导入，子代理运行时按配置选版。
@@ -82,16 +91,36 @@ def turn_groups(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
     return groups
 
 
-def bounded_history(messages: list[BaseMessage], budget: int) -> list[BaseMessage]:
-    all_groups = turn_groups(messages)
-    groups = all_groups[-6:]
-    while (
-        len(groups) > 1
-        and estimate_tokens(messages_to_dict([m for g in groups for m in g])) > budget
-    ):
-        groups.pop(0)
-    result = [m for group in groups for m in group]
-    if active() and len(messages) > len(result):
+def bounded_history(
+    messages: list[BaseMessage],
+    budget: int,
+    *,
+    fits: Callable[[list[BaseMessage]], bool] | None = None,
+    separate_current: bool = False,
+) -> list[BaseMessage]:
+    """在预算内保留连续的最近整轮。最后一组（可能是正在执行的工具链）不拆分。"""
+    groups = turn_groups(messages)
+    if len(groups) < 2:
+        return messages
+
+    def within(candidate):
+        if fits is not None:
+            return fits(candidate)
+        prior = candidate[: -len(groups[-1])] if separate_current else candidate
+        return estimate_tokens(messages_to_dict(prior)) <= budget
+
+    if within(messages):
+        return messages
+    # 对轮次边界二分，避免长会话反复序列化全部历史。
+    low, high = 1, len(groups) - 1
+    while low < high:
+        mid = (low + high) // 2
+        if within([m for group in groups[mid:] for m in group]):
+            high = mid
+        else:
+            low = mid + 1
+    result = [m for group in groups[low:] for m in group]
+    if active():
         capture(
             "transform",
             stage="bounded_history",
@@ -101,16 +130,106 @@ def bounded_history(messages: list[BaseMessage], budget: int) -> list[BaseMessag
             dropped_groups=[
                 {
                     "index": i,
-                    "count": len(g),
-                    "reason": "max_turns" if i < len(all_groups) - 6 else "token_budget",
+                    "count": len(group),
+                    "reason": "model_budget" if fits else "token_budget",
                 }
-                for i, g in enumerate(all_groups[: len(all_groups) - len(groups)])
+                for i, group in enumerate(groups[:low])
             ],
         )
     return result
 
 
-async def fresh_history(messages: list[BaseMessage], ctx) -> list[BaseMessage]:
+def fit_tool_results(messages, limit, estimate):
+    """历史已让出空间后，只缩小本轮通用工具的模型副本，保留调用配对与证据引用。"""
+    projected = list(messages)
+    size = estimate(projected)
+    candidates = sorted(
+        (
+            (len(m.content), i)
+            for i, m in enumerate(messages)
+            if isinstance(m, ToolMessage) and isinstance(m.content, str)
+        ),
+        reverse=True,
+    )
+    for _, i in candidates:
+        if size <= limit:
+            break
+        message = messages[i]
+        try:
+            body = json.loads(message.content)
+        except ValueError:
+            continue
+        if not isinstance(body, dict) or not body.get("tool_name") or not body.get("evidence_id"):
+            continue
+        target = max(0, estimate_tokens(body) - (size - limit))
+        compact = compact_result(body, target)
+        text = json.dumps(compact, ensure_ascii=False)
+        if len(text) >= len(message.content):
+            continue
+        projected[i] = message.model_copy(update={"content": text})
+        size = estimate(projected)
+        capture(
+            "transform",
+            stage="tool_context_fit",
+            evidence_id=body["evidence_id"],
+            token_budget=target,
+            truncated=True,
+        )
+    return projected
+
+
+def _snapshot_history(messages, ctx):
+    """只使用已通过 M1 版本校验的同会话快照。近期保留工具配对，较早轮使用已交付文本。"""
+    turns = ctx.memory.turns
+    if (
+        not turns
+        or not ordinary_patient_scope(ctx.scope)
+        or ctx.record.metrics.get("branch", "default") != "default"
+    ):
+        return messages
+    # 刚结束的一轮保留完整工具引用。更早的对话只需本人的问题与已交付回答。
+    groups = turn_groups(messages)
+    latest = groups[-1] if groups else []
+    result = []
+    for turn in turns:
+        if not turn.get("user") or not turn.get("assistant"):
+            continue
+        if (
+            turn is turns[-1]
+            and latest
+            and isinstance(latest[0], HumanMessage)
+            and latest[0].id
+            and latest[0].id == turn.get("turn_id")
+            and estimate_tokens(messages_to_dict(latest)) <= ctx.settings.agent_history_tokens
+        ):
+            result.extend(latest)
+        else:
+            result.extend(
+                [
+                    HumanMessage(content=turn["user"], id=turn.get("turn_id")),
+                    AIMessage(content=turn["assistant"]),
+                ]
+            )
+    if active():
+        capture(
+            "transform",
+            stage="snapshot_history",
+            snapshot_turns=len(turns),
+            prior_groups=len(groups),
+            projected_count=len(result),
+        )
+    return result
+
+
+async def fresh_history(
+    messages: list[BaseMessage], ctx, *, patient_history=False, has_profile=False
+) -> list[BaseMessage]:
+    if patient_history:
+        messages = project_preference_history(
+            messages, hide_past_profile=has_profile, completed=True
+        )
+        messages = _snapshot_history(messages, ctx)
+    messages = bounded_history(messages, ctx.settings.agent_history_tokens)
     for index, message in enumerate(messages):
         if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
             continue
@@ -158,4 +277,4 @@ async def fresh_history(messages: list[BaseMessage], ctx) -> list[BaseMessage]:
                 },
                 ensure_ascii=False,
             )
-    return bounded_history(messages, ctx.settings.agent_history_tokens)
+    return messages

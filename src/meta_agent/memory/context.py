@@ -96,7 +96,7 @@ def _without_tools(messages, names):
     return projected
 
 
-def project_preference_history(messages, *, hide_past_profile=False):
+def project_preference_history(messages, *, hide_past_profile=False, completed=False):
     """只过滤旧轮的调用与回执。当前循环仍需接收工具结果，原始历史保持不变。"""
     current = max(
         (i for i, message in enumerate(messages) if isinstance(message, HumanMessage)),
@@ -105,6 +105,8 @@ def project_preference_history(messages, *, hide_past_profile=False):
     hidden = MEMORY_TOOLS | {"read_patient_habits", "read_patient_memory"}
     if hide_past_profile:
         hidden = hidden | {"get_patient_profile"}
+    if completed:
+        return _without_tools(messages, hidden)
     return _without_tools(messages[:current], hidden) + messages[current:]
 
 

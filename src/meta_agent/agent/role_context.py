@@ -300,7 +300,10 @@ class ModelContext:
 
 async def model_context(ctx, messages, memory_service) -> ModelContext:
     profile = ctx.profile
-    history = bounded_history(messages, ctx.settings.agent_history_tokens)
+    basic = patient_basic_prompt(ctx) if profile.role == "patient" else ""
+    if profile.role == "patient":
+        messages = project_preference_history(messages, hide_past_profile=bool(basic))
+    history = bounded_history(messages, ctx.settings.agent_history_tokens, separate_current=True)
     private_blocks = []
     bundle = ctx.prompt_bundle or select_prompt(ctx.settings, profile.role)
     preferences = profile.role == "patient" and memory_service is not None and memory_enabled(ctx)
@@ -322,10 +325,6 @@ async def model_context(ctx, messages, memory_service) -> ModelContext:
         _set_voice(ctx, history, snapshot)
         if snapshot is not None:
             ctx.preference_snapshot = None
-        # 不将旧记忆工具调用及回执带入问诊或记忆已禁用的模型输入。
-        basic = patient_basic_prompt(ctx)
-        # 有本轮档案快照时，不把旧查询回执作为第二份档案送给模型。
-        history = project_preference_history(history, hide_past_profile=bool(basic))
         if basic:
             prompt += "\n" + basic
         if ctx.scope.identity_note:

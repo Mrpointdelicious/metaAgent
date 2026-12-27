@@ -340,7 +340,7 @@ def test_failed_report_dependencies_stop_generation_and_do_not_copy_rejected_pay
 
 def test_compact_result_has_precise_reference_and_changed_paths():
     async def check():
-        async with runtime() as (c, backend):
+        async with runtime(agent_tool_output_tokens=3000) as (c, backend):
             endpoint = "get_patient_consultation"
             result = demo_response(endpoint, {})
             result["data"]["note"] = "a" * 60000

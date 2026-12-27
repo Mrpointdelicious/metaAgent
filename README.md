@@ -576,7 +576,9 @@ docker compose --project-name metaagent-runtime up -d --wait meta_agent
 ### 持久化行为
 
 Agent Checkpoint 保存该次运行的模型消息和裁剪后的工具消息；完整工具 JSON 存在按作用域隔离的证据库。
-会话按患者和可信身份隔离，保留最近六轮，另受 `AGENT_HISTORY_TOKENS=8000` 限制，闲置24小时失效。
+会话按患者和可信身份隔离。普通患者 Agent 从版本一致的会话快照中读取已完成的问答，较早轮只使用展示文本，上一轮可保留经过时效检查的工具调用与回执。快照默认最多 100 轮，闲置 7 天失效，不从聊天留档回放。
+历史与单次工具结果的默认预算分别为 `META_AGENT__AGENT_HISTORY_TOKENS=32768` 和 `META_AGENT__AGENT_TOOL_OUTPUT_TOKENS=32768`。历史从最近的完整轮次向前选取，当前轮独立保留，最终输入仍需满足模型总预算及输出预留。hc202 的部署示例保留总预算 262144。
+M2 的 `context.built` 同时记录现有估算值和 LangChain 的 `langchain_estimated_tokens`，后者用于和同一模型调用的 `usage.input_tokens` 对照，不改变预算判定。
 工具消息关联的证据过期时会标记为需要重新查询，基本档案缓存5分钟。
 证据和运行默认30分钟，匿名运行审计7天。到期读拒绝并删除，每小时物理清理，运行删除同时删除 Checkpoint。
 重启后重复请求返回保守的中断快照，不自动重发动作或制品。

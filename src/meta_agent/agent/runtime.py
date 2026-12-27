@@ -15,7 +15,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, messages_from_dict, messages_to_dict
 
 from meta_agent.adapters.text import model_text
-from meta_agent.agent.context import bounded_history, fresh_history
+from meta_agent.agent.context import bounded_history, fit_tool_results, fresh_history
 from meta_agent.agent.report_context import has_report_analysis, with_report_context
 from meta_agent.agent.report_delivery import (
     REPORT_TOOLS,
@@ -43,7 +43,7 @@ from meta_agent.archive.model import (
     tool_trace,
 )
 from meta_agent.archive.trace import active, capture, span
-from meta_agent.context.budget import estimate_tokens
+from meta_agent.context.budget import estimate_langchain_input, estimate_tokens
 from meta_agent.contracts import DomainError, utcnow
 from meta_agent.domains.business_routing import BusinessRoute, classify_business_query
 from meta_agent.domains.chat_history import is_chat_history_query
@@ -271,15 +271,32 @@ class RoleContextMiddleware(AgentMiddleware):
                 for t in tools
             ],
         }
-        token_estimate = estimate_tokens(model_input)
+        limit = ctx.settings.model_context_tokens - ctx.settings.planner_max_tokens
+        # 先为当前请求、工具和报告留足空间。旧轮次只能使用剩余的总预算。
+        required_prompt = prompt
+        if generated:
+            required_prompt += "\n" + load_template("patient_report_style").text
+
+        def estimate(items):
+            return estimate_tokens(
+                {**model_input, "prompt": required_prompt, "messages": messages_to_dict(items)}
+            )
+
+        required = estimate_tokens({**model_input, "prompt": required_prompt})
+        if required > limit:
+            messages = bounded_history(messages, limit, fits=lambda items: estimate(items) <= limit)
+            required = estimate(messages)
         basic = patient_basic_prompt(ctx)
-        if (
-            basic
-            and token_estimate + ctx.settings.planner_max_tokens > ctx.settings.model_context_tokens
-        ):
+        if basic and required > limit:
             prompt = prompt.replace("\n" + basic, "")
+            required_prompt = required_prompt.replace("\n" + basic, "")
             basic = ""
-            token_estimate = estimate_tokens({**model_input, "prompt": prompt})
+            required = estimate(messages)
+        if required > limit and not generated:
+            messages = fit_tool_results(messages, limit, estimate)
+            required = estimate(messages)
+        model_input.update(prompt=prompt, messages=messages_to_dict(messages))
+        token_estimate = required
         bundle = built.bundle if basic else replace(built.bundle, patient_basic=None)
         if ctx.health_session:
             ctx.health_session.read_summary = None
@@ -300,7 +317,6 @@ class RoleContextMiddleware(AgentMiddleware):
             token_estimate = estimate_tokens({**model_input, "prompt": prompt})
         elif profile.role == "patient" and self.memory_service and self.memory_service.health:
             # 在业务证据、工具和历史都就绪后，按实际余量装入私有记忆。
-            limit = ctx.settings.model_context_tokens - ctx.settings.planner_max_tokens
             block = await self.memory_service.health.model_context(
                 ctx,
                 fits=lambda block: (
@@ -349,6 +365,12 @@ class RoleContextMiddleware(AgentMiddleware):
                 ),
                 token_budget=ctx.settings.model_context_tokens,
                 estimated_tokens=token_estimate,
+                # 以 context_ref → model_call_id 关联真实 input_tokens，仅供 M2 校准。
+                langchain_estimated_tokens=(
+                    estimate_langchain_input(prompt, messages, tools)
+                    if ctx.record.metrics.get("branch", "default") == "default"
+                    else None
+                ),
                 profile_version=profile.version,
                 # 未授权、未加载或预算裁剪时，不把未使用的档案模板记入本次输入。
                 _prompt_bundle=bundle,
@@ -547,10 +569,6 @@ class SingleAgentRuntime:
                 suffix=getattr(ctx.client, "prompt_suffix", ""),
             )
             try:
-                with span("context", "fresh_history"):
-                    messages = await fresh_history(
-                        messages_from_dict(ctx.memory.agent_messages), ctx
-                    )
                 ctx.patient_basic_scope = ""
                 if (
                     enrich_profile
@@ -559,7 +577,18 @@ class SingleAgentRuntime:
                 ):
                     ctx.patient_basic_scope = ctx.scope.patient_data_scope
                     await ensure_patient_basic(ctx, lambda: _fetch_patient_profile(ctx))
-                messages.append(HumanMessage(content=ctx.query))
+                with span("context", "fresh_history"):
+                    messages = await fresh_history(
+                        messages_from_dict(ctx.memory.agent_messages),
+                        ctx,
+                        patient_history=enrich_profile and ctx.profile.role == "patient",
+                        has_profile=bool(patient_basic_prompt(ctx)),
+                    )
+                messages.append(
+                    HumanMessage(
+                        content=ctx.query, id=ctx.record.run_id if enrich_profile else None
+                    )
+                )
                 stage_text = "正在结合记录回答。" if emit_answer else "正在调用相关接口。"
                 await ctx.emitter.emit("progress", {"stage": "agent", "text": stage_text})
                 with span("orchestration", goal_id), graph_trace(len(messages) - 1) as graph_run:

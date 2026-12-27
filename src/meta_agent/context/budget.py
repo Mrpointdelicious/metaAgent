@@ -9,6 +9,10 @@ import math
 import re
 from typing import Any
 
+from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import BaseTool
+
 from meta_agent.contracts import DomainError, FactView
 
 
@@ -17,6 +21,16 @@ def estimate_tokens(value: Any) -> int:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     non_ascii = sum(ord(char) > 127 for char in text)
     return math.ceil((len(text) - non_ascii) / 3) + non_ascii * 2 + 16
+
+
+def estimate_langchain_input(
+    prompt: str, messages: list[BaseMessage], tools: list[BaseTool]
+) -> int | None:
+    """按本次最终消息和完整工具定义估算。旁路计量失败不影响主模型调用。"""
+    try:
+        return count_tokens_approximately([SystemMessage(content=prompt), *messages], tools=tools)
+    except Exception:
+        return None
 
 
 class LLMBudget:
