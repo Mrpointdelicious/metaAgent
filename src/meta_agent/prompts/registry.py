@@ -19,7 +19,7 @@ DEFAULT_TEMPLATE_VERSIONS = {
     "memory_read_tool": "1.0.1",
     "patient_report_delivery": "1.0.1",
     "patient_report_interpretation": "1.0.2",
-    "patient_report_style": "1.0.1",
+    "patient_report_style": "1.0.2",
 }
 REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation", "patient_report_style")
 PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")

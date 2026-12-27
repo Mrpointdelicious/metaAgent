@@ -113,7 +113,7 @@ def test_report_end_to_end(settings, auth_headers, tmp_path, mode, interpret):
             and event["data"].get("prompt_key") == "patient"
             and event["data"].get("prompt_extra", {}).get("prompt_key") == "patient_report_style"
         ]
-        assert interpretation_versions == (["1.0.1"] if interpret else [])
+        assert interpretation_versions == (["1.0.2"] if interpret else [])
         assert not any(
             event["data"].get("prompt_key") == "patient_report_interpretation"
             for event in events
