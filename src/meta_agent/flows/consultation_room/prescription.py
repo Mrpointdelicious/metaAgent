@@ -942,7 +942,7 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
 
     conversation = client.encounter_summary()
 
-    # 病历信息（可选）：提取疾病用，缺失/不可用都按空继续。
+    # 可选病历缺失或暂不可用时继续，授权、预算等错误仍交给上层处理。
     patient_phone = _phone(ctx, "patientphone", "phone")
     medical_text = ""
     if not patient_phone:
@@ -965,6 +965,8 @@ async def _run_recommendation(ctx: RunContext, query: str, model: Any) -> str:
             )
             medical_text = medical_resp.text
         except DomainError as exc:
+            if exc.outcome != "unavailable":
+                raise
             logger.warning(
                 "prescription medical info unavailable, continuing with empty",
                 extra={

@@ -57,7 +57,8 @@ def test_memory_templates_have_no_role_or_style_branch(key):
         "memory_read_tool",
     }
     expected = "1.1.0" if key in retrieval else "1.0.0"
-    assert template.version == ("1.1.1" if key == "memory_read" else expected)
+    overrides = {"memory_read": "1.1.1", "memory_receipt": "1.0.1"}
+    assert template.version == overrides.get(key, expected)
     assert load_template(key, "1.0.0").version == "1.0.0"
     assert key not in registry.PROMPT_KEYS
     assert template.text.strip() and template.text == template.preference_text

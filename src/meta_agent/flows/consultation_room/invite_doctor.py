@@ -155,6 +155,7 @@ def parse_doctor_recommendation(arg1: Any, arg2: Any) -> dict[str, Any]:
 
 def parse_doctor_selection(text: str) -> dict[str, str]:
     """只接受医生选择协议中的正整数 ID，拒绝夹杂其他文本或无效 ID 的结果。"""
+    text = text if isinstance(text, str) else ""
     intent, _, payload = text.strip().partition("[")
     chosen_ids: list[int] = []
     if intent in {"选择邀请", "选择邀请全部"} and payload.endswith("]"):

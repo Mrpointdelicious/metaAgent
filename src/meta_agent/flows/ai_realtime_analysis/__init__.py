@@ -270,6 +270,13 @@ async def run_analysis(ctx: RunContext, query: str, model: Any) -> str:
             selected=["empty_event"],
             rule_id="meaningless_input",
         )
+        logger.info(
+            "dialogue analysis skipped, meaningless input",
+            extra={
+                "run_id": ctx.record.run_id,
+                "event_type": "analysis_skipped_meaningless",
+            },
+        )
         return wrap_empty_analysis_event()
 
     text = await _dialogue_analysis(ctx, extract_dialogue_text(query), model, patient_context)
