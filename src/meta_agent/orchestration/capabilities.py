@@ -17,7 +17,7 @@ from meta_agent.medical_tools.registry import (
 from meta_agent.memory.schemas import HEALTH_TOOL, health_memory_allowed, ordinary_patient_scope
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL
 from meta_agent.orchestration.identity import can_read_patient
-from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS
+from meta_agent.roles import FIXED_CLINICAL_CAPABILITIES, ROLE_AGENTS, WEARABLE_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -143,13 +143,14 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         and getattr(settings, "patient_history_restricted", True)
     ):
         return "role_denied"
-    # 患者记忆始终执行普通会话、患者授权和接入方校验，包括本地回退模式。
+    # 患者记忆和穿戴数据始终执行普通会话、患者授权和接入方校验，包括本地回退模式。
     capability = OPERATIONS.get(operation, operation)
     if capability == "patient.search" and (
         scope.role != "clinician" or not can_read_patient(scope)
     ):
         return "resource_denied"
-    if capability in {"patient.preference", "patient.health_memory"}:
+    self_only = capability == "patient.health_memory" or operation in WEARABLE_TOOLS
+    if capability == "patient.preference" or self_only:
         if not ordinary_patient_scope(scope):
             return "role_denied"
     elif getattr(settings, "disable_capability_policy", False):
@@ -174,7 +175,7 @@ def denial(scope, settings, operation, *, excluded=(), arguments=None):
         return "patient_required"
     if capability in {"patient.preference", "patient.health_memory"} and not scope.has_patient:
         return "patient_required"
-    if capability == "patient.health_memory" and not health_memory_allowed(scope, settings):
+    if self_only and not health_memory_allowed(scope, settings):
         return "patient_required"
     if (
         capability in {"patient.preference", "patient.health_memory"}

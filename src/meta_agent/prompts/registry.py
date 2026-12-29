@@ -98,7 +98,8 @@ def load_template(key: str, version: str | None = None) -> PromptTemplate:
     """仅在服务端选定的文件中解析偏好分支，不解释运行时插入的数据。"""
     if version is None:
         version = DEFAULT_TEMPLATE_VERSIONS.get(key, DEFAULT_VERSION)
-    if key not in (*PROMPT_KEYS, *MEMORY_KEYS, *REPORT_KEYS) or not _valid_version(version):
+    allowed = (*PROMPT_KEYS, *MEMORY_KEYS, *REPORT_KEYS, "wearable_health")
+    if key not in allowed or not _valid_version(version):
         raise ValueError(f"无效的提示词名称或版本：{key}@{version}")
     path = _ROOT.joinpath(key, f"{version}.md")
     try:

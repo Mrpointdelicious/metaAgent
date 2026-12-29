@@ -99,10 +99,14 @@ _COMMON_TOOLS = frozenset(
 )
 _HOSPITAL_TOOLS = frozenset({"query_hospital_directory", "query_hospital_operations"})
 _MEMORY_TOOLS = frozenset({"manage_patient_preference", "manage_patient_health_memory"})
+WEARABLE_TOOLS = frozenset(
+    {"get_wearable_health_summary", "get_wearable_health_metrics", "get_wearable_health_status"}
+)
 
 # 患者：本人数据 + 公共 + 医院 + 记忆 + 找医生。严禁 search_patient_by_name（按姓名查他人）。
 PATIENT_TOOLS = (
     _PATIENT_DATA_TOOLS
+    | WEARABLE_TOOLS
     | _COMMON_TOOLS
     | _HOSPITAL_TOOLS
     | _MEMORY_TOOLS
