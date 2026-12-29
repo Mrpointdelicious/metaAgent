@@ -8,7 +8,6 @@ import inspect
 import logging
 import re
 from dataclasses import replace
-from datetime import timedelta, timezone
 from typing import Any
 
 from langchain.agents import create_agent
@@ -60,7 +59,7 @@ from meta_agent.memory.schemas import HEALTH_TOOL, MEMORY_TOOLS
 from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.memory.service import build_health_tool, build_memory_tool, tool_result
 from meta_agent.prompts.registry import PromptTemplate, load_template, select_prompt
-from meta_agent.roles import ROLE_AGENTS, WEARABLE_TOOLS
+from meta_agent.roles import ROLE_AGENTS
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +156,7 @@ class RoleContextMiddleware(AgentMiddleware):
             tools = [tool for tool in tools if tool.name != "resolve_scene_instruction"]
         messages = built.history
         private_blocks = built.private_blocks
-        now = utcnow()
-        prompt = built.prompt + f"\n当前时间：{now.isoformat()}。"
+        prompt = built.prompt + f"\n当前时间：{utcnow().isoformat()}。"
         # 专门回问记忆时无需再搜知识库。混合请求仍保留其他业务工具。
         read = ctx.memory_read
         if read is not None:
@@ -251,14 +249,6 @@ class RoleContextMiddleware(AgentMiddleware):
         # 功能令牌的专属边界追加在通用约束之后：只能收窄能力，不能覆盖安全规则。
         if profile.role == "patient" and any(t.name in REPORT_TOOLS for t in tools):
             prompt += "\n" + load_template("patient_report_delivery").text
-        if profile.role == "patient" and (
-            any(t.name in WEARABLE_TOOLS for t in tools)
-            or any(
-                r.outputs.get("tool_name") in WEARABLE_TOOLS for r in ctx.record.results.values()
-            )
-        ):
-            today = now.astimezone(timezone(timedelta(hours=8))).date()
-            prompt += f"\n中国日期：{today}。\n" + load_template("wearable_health").text
         if built.bundle.suffix:
             prompt += "\n" + built.bundle.suffix
         if ctx.memory_rejections:

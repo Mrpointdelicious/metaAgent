@@ -3,10 +3,9 @@
 文件功能：定义Agent可见的业务工具参数，患者身份由系统注入。
 """
 
-from datetime import date
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import AfterValidator, Field, model_validator
+from pydantic import Field, model_validator
 
 from meta_agent.contracts import ActivityScope, StrictModel
 
@@ -26,45 +25,6 @@ class PatientNameArgs(StrictModel):
 class PatientPageArgs(StrictModel):
     page_number: int = Field(default=1, ge=1, le=100000)
     page_size: int = Field(default=5, ge=1, le=20)
-
-
-def _calendar_date(value: str) -> str:
-    if date.fromisoformat(value).isoformat() != value:
-        raise ValueError("日期请使用 YYYY-MM-DD")
-    return value
-
-
-WearableDate = Annotated[str, AfterValidator(_calendar_date)]
-WearableMetric = Literal[
-    "steps", "distance", "calories", "activity", "heart_rate", "sleep", "blood_oxygen", "stress"
-]
-
-
-class WearableStatusArgs(StrictModel):
-    provider: Literal["huawei"] = "huawei"
-
-
-class WearableSummaryArgs(WearableStatusArgs):
-    period: Literal["day", "week", "month"] = "day"
-    date: WearableDate | None = Field(default=None, description="周期内任一天 YYYY-MM-DD，默认今天")
-
-
-class WearableMetricsArgs(WearableStatusArgs):
-    metrics: list[WearableMetric] = Field(min_length=1, max_length=8)
-    start_date: WearableDate | None = None
-    end_date: WearableDate | None = None
-    granularity: Literal["day"] = "day"
-
-    @model_validator(mode="after")
-    def check_range(self):
-        if (self.start_date is None) != (self.end_date is None):
-            raise ValueError("起止日期应同时提供或同时省略")
-        if self.start_date and self.end_date:
-            delta = date.fromisoformat(self.end_date) - date.fromisoformat(self.start_date)
-            if not 0 <= delta.days < 31:
-                raise ValueError("按日查询应为连续 1 至 31 天，含首尾")
-        self.metrics = list(dict.fromkeys(self.metrics))
-        return self
 
 
 class HistoryArgs(StrictModel):

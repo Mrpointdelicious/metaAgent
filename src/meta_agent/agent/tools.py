@@ -38,9 +38,6 @@ from meta_agent.agent.schemas import (
     TourHistoryArgs,
     TourReportTrendArgs,
     TourTrendArgs,
-    WearableMetricsArgs,
-    WearableStatusArgs,
-    WearableSummaryArgs,
 )
 from meta_agent.application.patient_context import (
     PATIENT_BASIC_KEY,
@@ -75,7 +72,6 @@ from meta_agent.memory.schemas import TOOL_NAME as MEMORY_TOOL_NAME
 from meta_agent.orchestration.capabilities import denial, require_for_run
 from meta_agent.orchestration.identity import can_read_patient
 from meta_agent.prompts.registry import load_template
-from meta_agent.roles import WEARABLE_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -104,20 +100,7 @@ TOOL_SPECS = {
     ),
     "get_patient_rehab": (
         PatientPageArgs,
-        "查询当前患者康复计划及IReTour/IReGo训练历史摘要。不知道患者用过哪类康复训练设备时先查此工具。",
-    ),
-    "get_wearable_health_summary": (
-        WearableSummaryArgs,
-        "查询本人华为运动健康概览。以中国日期为准，按自然日、自然周（周一至周日）或自然月汇总。",
-    ),
-    "get_wearable_health_metrics": (
-        WearableMetricsArgs,
-        "查询本人华为手表、手环等按日指标或趋势。按需选择步数、距离、热量、活动、心率、睡眠、血氧、压力。"
-        "起止日期均为 YYYY-MM-DD，含首尾最多31天，均省略时查含今天的最近7天。",
-    ),
-    "get_wearable_health_status": (
-        WearableStatusArgs,
-        "查询本人华为运动健康绑定、授权和最近同步状态，用于查看连接情况或排查缺少记录的原因。",
+        "查询当前患者康复计划及IReTour/IReGo训练历史摘要。不知道患者用过哪类设备时先查此工具。",
     ),
     "get_iretour_patient_context": (
         EmptyArgs,
@@ -251,13 +234,6 @@ def tool_allowed(ctx, name):
     ):
         return False
     client = getattr(ctx, "client", None)
-    if name in WEARABLE_TOOLS:
-        metrics = getattr(getattr(ctx, "record", None), "metrics", {})
-        if (
-            getattr(client, "flow", "") not in ("", "default")
-            or metrics.get("branch", "default") != "default"
-        ):
-            return False
     return (
         (name in TOOL_SPECS or name in MEMORY_TOOLS)
         and (not client or client.allowed_tools is None or name in client.allowed_tools)

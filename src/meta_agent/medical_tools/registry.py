@@ -17,7 +17,6 @@ from meta_agent.medical_tools.contracts import (
     SceneArguments,
 )
 from meta_agent.medical_tools.errors import ToolError
-from meta_agent.roles import WEARABLE_TOOLS
 
 PATIENT_ENDPOINTS = frozenset(
     {
@@ -26,7 +25,6 @@ PATIENT_ENDPOINTS = frozenset(
         "get_patient_profile",
         "get_patient_consultation",
         "get_patient_rehab",
-        *WEARABLE_TOOLS,
         "get_irego_session_analysis",
         "get_irego_patient_history",
         "get_irego_longitudinal_analysis",

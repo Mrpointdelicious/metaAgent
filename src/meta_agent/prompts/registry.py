@@ -23,7 +23,6 @@ DEFAULT_TEMPLATE_VERSIONS = {
     "patient_report_delivery": "1.1.0",
     "patient_report_interpretation": "1.0.2",
     "patient_report_style": "1.1.0",
-    "wearable_health": "1.0.1",
 }
 REPORT_KEYS = ("patient_report_delivery", "patient_report_interpretation", "patient_report_style")
 PROMPT_KEYS = ("patient", "clinician", "student", "operator", "basic_command", "patient_basic")
@@ -99,8 +98,7 @@ def load_template(key: str, version: str | None = None) -> PromptTemplate:
     """仅在服务端选定的文件中解析偏好分支，不解释运行时插入的数据。"""
     if version is None:
         version = DEFAULT_TEMPLATE_VERSIONS.get(key, DEFAULT_VERSION)
-    allowed = (*PROMPT_KEYS, *MEMORY_KEYS, *REPORT_KEYS, "wearable_health")
-    if key not in allowed or not _valid_version(version):
+    if key not in (*PROMPT_KEYS, *MEMORY_KEYS, *REPORT_KEYS) or not _valid_version(version):
         raise ValueError(f"无效的提示词名称或版本：{key}@{version}")
     path = _ROOT.joinpath(key, f"{version}.md")
     try:
